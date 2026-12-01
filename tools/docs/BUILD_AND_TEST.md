@@ -12,7 +12,7 @@
 - Mesa Android build：`/root/mali-g2-project/driver/build-android-arm`
 - Vulkan headers：`/root/mali-g2-project/references/malibridge/third_party/Vulkan-Headers-1.4.341/include`
 
-现有 `driver/build-host` 和 `driver/build-android-arm` 已重新配置，可使用下方命令增量构建。
+2026-12-01 起，手机上原来的 PRoot 工作区（包括 `toolchain/` 和 `driver/build-*`）已删除。要重新在手机上构建，按下面「从零重建 PRoot 环境」操作；重建后就能用后面的命令增量构建。
 
 所有可重建输出统一写入 `build/`，不再写到仓库根目录。
 
@@ -24,6 +24,149 @@
 - `cpp_link_args` 还必须直接列出 NDK 的 `libc++_static.a` 和 `libc++abi.a`。否则 C++ 运行时符号（`_Znwm`、`__gxx_personality_v0` 等）会被 gralloc 桩 `libs-a12/libc++.so` 解析，驱动多出 `NEEDED libc++.so`，而这个库不在应用可加载的公共库里，Eden 创建设备时就会闪退（test8 出过这个问题）。构建完成后用 `llvm-readelf -d` 确认 NEEDED 列表里没有 `libc++.so`。
 - 修改 `src/panfrost/compiler` 中的结构体（如 `pan_shader_info`）后，必须先重编 `build-host` 的 `panfrost_compile` 并复制到 `build-host/bin`，再删除 `build-android-arm/src/panfrost/libpan/libpan_shaders_v*.[ch]` 重新生成，否则预编译着色器的元数据布局与驱动不一致。
 - 构建 Android 驱动前需重新生成 gralloc 桩：`android/gralloc/mkstubs.py`（见 `driver/build.sh`）。
+
+## 从零重建 PRoot 环境
+
+删除前的 `toolchain/` 里有这几样东西（2026-12-01 记录）：一个 Python venv（装了 Meson）、自己编译的 SPIRV-Tools、从 NDK 里摘出来的 libc++ 静态库，还有几个手写的包装脚本和配置文件。下面每一步都对应其中一项。版本号是原环境里的实际版本，主版本一致就行，次版本不用完全对上。所有路径都假定项目在 `/root/mali-g2-project`；换了位置的话，要同时改 `android-cross.ini`、两个链接脚本，以及 meson 参数里的绝对路径。
+
+### 1. Termux 与容器
+
+- 用 Play 商店版 Termux（root 采集方式见下文「Root 与崩溃记录」）。
+- Termux 侧安装：`pkg install proot-distro clang llvm`。原环境 Termux clang 为 21.1.8，用它交叉编译 Android 目标；同时要用到 Termux 的 `llvm-ar`、`llvm-strip`、`llvm-readelf`。
+- 容器装的是 Manjaro ARM（aarch64），原容器别名叫 `base`。有些文档和脚本里写死了 `.../proot-distro/containers/base/rootfs/...` 这个路径，所以建议沿用这个别名。
+
+### 2. 容器内系统包（pacman）
+
+```sh
+pacman -S --needed git python cmake ninja pkgconf zstd glslang \
+  llvm clang libclc spirv-llvm-translator spirv-tools \
+  python-mako python-yaml python-packaging
+```
+
+原版本：llvm/clang/libclc 16.0.6，spirv-llvm-translator 16.0.0，glslang 14.0.0，ninja 1.11.1，cmake 3.28.3。llvm、clang、libclc、spirv-llvm-translator 这四个必须是**同一主版本**。系统的 spirv-tools（2023.6）太旧，Mesa 不认，要按第 4 步另外编译一份。
+
+### 3. Meson venv
+
+```sh
+cd /root/mali-g2-project
+python3 -m venv --system-site-packages toolchain
+toolchain/bin/pip install meson==1.9.1
+```
+
+mako、pyyaml、packaging 直接用系统包，靠 `--system-site-packages` 引入。
+
+### 4. SPIRV-Tools（仅 host 构建用）
+
+原来是 2025.1.1 版，静态库，装在 `toolchain/deps/spirv-tools`。当时用的是哪份源码没有记录（`toolchain/` 下的索引文件列的是 Debian 源码包），按下面的方法从上游重新编译即可：
+
+```sh
+git clone --branch v2025.1 https://github.com/KhronosGroup/SPIRV-Tools /tmp/spirv-tools
+cd /tmp/spirv-tools && python3 utils/git-sync-deps   # 拉取配套的 SPIRV-Headers
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF \
+  -DCMAKE_INSTALL_PREFIX=/root/mali-g2-project/toolchain/deps/spirv-tools
+ninja -C build install
+```
+
+### 5. NDK libc++ 组件
+
+```sh
+python3 tools/fetch_ndk_components.py
+```
+
+这个脚本用 HTTP Range 请求，只从 NDK r29 的 ZIP 里下载 `libc++_static.a` 和 `libc++abi.a`（共约 10 MB），存到 `toolchain/ndk-r29-components/`，附带的 `manifest.json` 里有 SHA-256。
+
+### 6. 手写文件
+
+`toolchain/android-bin/clang`（`clang++` 同理，把两处 `clang` 换成 `clang++`），记得 `chmod +x`：
+
+```sh
+#!/bin/sh
+exec /data/data/com.termux/files/usr/bin/clang -no-canonical-prefixes --target=aarch64-linux-android31 "$@"
+```
+
+`toolchain/android-libcxx/libc++_shared.a` 和 `libc++_shared.so` 是两个内容相同的 GNU ld 链接脚本（原因见上文「重建要点」）：
+
+```text
+INPUT(/root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++_static.a /root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++abi.a)
+```
+
+`toolchain/android-cross.ini`：
+
+```ini
+[binaries]
+c = '/root/mali-g2-project/toolchain/android-bin/clang'
+cpp = '/root/mali-g2-project/toolchain/android-bin/clang++'
+ar = '/data/data/com.termux/files/usr/bin/llvm-ar'
+strip = '/data/data/com.termux/files/usr/bin/llvm-strip'
+pkg-config = 'pkg-config'
+
+[properties]
+pkg_config_libdir = ['/root/mali-g2-project/driver/build-android-arm/pkgconfig-empty']
+c_link_args = ['-L/root/mali-g2-project/toolchain/android-libcxx']
+cpp_link_args = ['-static-libstdc++', '-L/root/mali-g2-project/toolchain/android-libcxx', '/root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++_static.a', '/root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++abi.a']
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+```
+
+原来的 `toolchain/android-deps/`（Android 版 zlib 1.3.1）在当时的构建配置里已经没有用到，不用重建。
+
+### 7. 配置 build-host
+
+```sh
+cd /root/mali-g2-project/driver
+export PATH=/root/mali-g2-project/toolchain/bin:$PATH
+PKG_CONFIG_PATH=/root/mali-g2-project/toolchain/deps/spirv-tools/lib/pkgconfig \
+meson setup build-host \
+  -Dbuildtype=debugoptimized \
+  -Dmesa-clc=enabled -Dprecomp-compiler=enabled \
+  -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dplatforms= -Dllvm=enabled \
+  -Dgles1=disabled -Dgles2=disabled -Degl=disabled -Dglx=disabled -Dgbm=disabled \
+  -Dtools= -Dvideo-codecs= \
+  -Dallow-fallback-for=libdrm --force-fallback-for=libdrm,expat,zlib \
+  -Dlibdrm:default_library=static
+ninja -C build-host src/compiler/clc/mesa_clc src/compiler/spirv/vtn_bindgen2 \
+  src/panfrost/clc/panfrost_compile
+mkdir -p build-host/bin
+cp build-host/src/compiler/clc/mesa_clc build-host/src/compiler/spirv/vtn_bindgen2 \
+  build-host/src/panfrost/clc/panfrost_compile build-host/bin/
+```
+
+`subprojects/` 里只有 `*.wrap` 和 `packagefiles/` 纳入了 Git。libdrm、expat、zlib 的源码包在第一次 `meson setup` 时自动下载，所以需要联网。
+
+### 8. 配置 build-android-arm
+
+```sh
+cd /root/mali-g2-project/driver
+B=build-android-arm
+mkdir -p $B/pkgconfig-empty $B/gralloc
+cp -r android/gralloc/include android/gralloc/abi_override $B/gralloc/
+python3 android/gralloc/mkstubs.py /root/mali-g2-project/toolchain/android-bin/clang $B/gralloc/libs-a12
+PATH=$PWD/build-host/bin:/root/mali-g2-project/toolchain/bin:$PATH \
+meson setup $B --cross-file=/root/mali-g2-project/toolchain/android-cross.ini \
+  -Dbuildtype=debugoptimized -Db_ndebug=true \
+  -Dplatforms=android -Dplatform-sdk-version=31 -Dandroid-stub=true \
+  -Dandroid-strict=false -Dandroid-libbacktrace=disabled \
+  -Dvulkan-drivers=panfrost -Dgallium-drivers= -Dvulkan-layers= -Dtools= -Dvideo-codecs= \
+  -Dxclipse-gralloc-deps=$PWD/$B/gralloc \
+  -Dmesa-clc=system -Dprecomp-compiler=system -Dllvm=disabled \
+  -Dzstd=disabled -Dlmsensors=disabled -Dperfetto=false \
+  -Dglx=disabled -Dgbm=disabled -Degl=disabled -Dgles1=disabled -Dgles2=disabled \
+  -Dallow-fallback-for=libdrm,perfetto --force-fallback-for=expat,libdrm,zlib \
+  -Dlibdrm:default_library=static -Dexpat:default_library=static -Dzlib:default_library=static \
+  -Dc_link_args=-L/root/mali-g2-project/toolchain/android-libcxx \
+  "-Dcpp_link_args=['-static-libstdc++','-L/root/mali-g2-project/toolchain/android-libcxx','/root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++_static.a','/root/mali-g2-project/toolchain/ndk-r29-components/usr/lib/aarch64-linux-android/libc++abi.a']"
+```
+
+原配置在 cross file 和命令行里都写了一遍链接参数，命令行这份才确保会生效，所以不要省掉。配置好以后，按下文「构建 Android 驱动」编译，再检查 NEEDED 列表；第一次重建出来的库要先和 `tools/artifacts/test74` 里的对比，确认一致。
+
+### 9. 可选：视频分析依赖
+
+`tools/build/media-deps` 里是 PyAV 18.1.0 和 Pillow 13.0.0（当时因为 pacman 镜像返回 403，装不了 ffmpeg）。重建方法：`pip install --target tools/build/media-deps av==18.1.0 pillow==13.0.0`。
 
 ## 构建辅助程序
 

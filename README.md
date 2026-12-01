@@ -13,7 +13,7 @@
 | `references/eden/` | Eden Optimized 相关只读源码摘录 |
 | `references/eden-upstream/` | Eden 上游渲染器源码（不纳入 Git） |
 | `references/malibridge/` | Vulkan Headers 与 MaliBridge 外部参考，不纳入 Git |
-| `toolchain/` | 旧 PRoot 环境的 Meson、Android 依赖和编译工具，不纳入 Git，迁移后不再使用 |
+| `toolchain/` | 旧 PRoot 环境的 Meson、Android 依赖和编译工具，不纳入 Git，已于 2026-12-01 删除；重建方法见 [BUILD_AND_TEST.md](tools/docs/BUILD_AND_TEST.md#从零重建-proot-环境) |
 
 开发环境正在从手机 PRoot 迁移到 Windows（WSL2 构建）+ adb，见 [HANDOFF.md §6](tools/docs/HANDOFF.md)。设备端脚本在 `tools/device/`。
 
