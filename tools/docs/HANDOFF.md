@@ -79,6 +79,7 @@ Git 里有：驱动源码、`tools/` 下的源码和脚本、`tools/device/` 设
 | `tools/build/bin/` | 187 MB（整个 `build/`） | 建议迁。Android 版辅助程序（`vulkan_tiles`、`counter_percore`、`replay_nir_android` 等）可以直接推到设备上用，换了工具链之后也能重建 |
 | `references/malibridge/`、`references/eden-upstream/` | 22 MB | 可迁，也可以重新获取（来源见 `references/SOURCES.md`） |
 | `toolchain/`、`driver/build-*` | 1.2 GB | **不迁**，已随 PRoot 工作区删除（2026-12-01）。这些依赖 Termux clang 和 PRoot 路径，在 Windows 上用不了。要在手机上重建，见 [BUILD_AND_TEST.md「从零重建 PRoot 环境」](BUILD_AND_TEST.md#从零重建-proot-环境) |
+| Claude Code 项目记忆 `/root/.claude/projects/-root-mali-g2-project/memory/` | 6 个小文件 | **已迁**，复制到共享存储副本的 `tools/work/claude-memory/`。在新环境里复制到 `~/.claude/projects/<新项目路径改写后的目录名>/memory/`（例如 `/home/u/mali-g2-project` 对应 `-home-u-mali-g2-project`），否则新会话读不到 |
 | `/root/lor/LostOdysseyRecomp` | — | 不用迁。诊断分支 `diag/pipeline-stats`（`9850419`）已推到 GitHub |
 
 **2026-11-25 已完成搬迁**：仓库和上表中“要迁”“建议迁”“可迁”的本地数据，已复制到手机共享存储 `/storage/emulated/0/mali-g2-project`（约 521 MB）。复制方式是 `git clone` 加 tar，文件数和 `tools/artifacts` 的内容已核对一致。`references/eden-upstream` 只带了源码，没带它的 `.git`（PRoot 里的符号链接已损坏）。`origin` 已指向 GitHub，`core.filemode=false`。PC 上直接拉取：
