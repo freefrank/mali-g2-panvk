@@ -29,6 +29,13 @@
 DEBUG_GET_ONCE_NUM_OPTION(g2_hsr, "PANVK_G2_HSR", 0)
 
 #if PAN_ARCH >= 13
+
+/* PANVK_G2_LOG_RT / PANVK_G2_FLAGS0_XOR, read once: render target diagnostics. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_log_rt_opt, "PANVK_G2_LOG_RT", false)
+DEBUG_GET_ONCE_NUM_OPTION(g2_flags0_xor_opt, "PANVK_G2_FLAGS0_XOR", 0)
+static inline bool g2_log_rt(void) { return debug_get_option_g2_log_rt_opt(); }
+static inline uint32_t g2_flags0_xor(void) { return (uint32_t)debug_get_option_g2_flags0_xor_opt(); }
+
 static bool
 g2_can_pipeline_zs(const struct pan_fb_layout *fb)
 {
@@ -1537,6 +1544,12 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
          cfg.empty_tile_read_enable = fb->rt_count == 1;
       }
    }
+   /* PANVK_G2_FLAGS0_XOR: hex mask XORed into FRAGMENT_FLAGS_0, to compare
+    * with the vendor driver. Default 0. */
+   fbd_data.flags0.opaque[0] ^= g2_flags0_xor();
+   if (g2_log_rt())
+      mesa_logi("panvk-rt: flags0 %08x flags2 %08x", fbd_data.flags0.opaque[0],
+                fbd_data.flags2.opaque[0]);
 
    fbd_data.z_clear =
       util_bitpack_float(fb->z_format != PIPE_FORMAT_NONE && load && load &&
@@ -4536,6 +4549,8 @@ cs_emit_static_fragment_state(struct cs_builder *b,
       cfg.color_buffer_allocation = fb->tile_rt_alloc_B;
    }
    cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, FLAGS_1), flags1.opaque[0]);
+   if (g2_log_rt())
+      mesa_logi("panvk-rt: flags1 %08x", flags1.opaque[0]);
 
    /* If we don't know what provoking vertex mode the application wants yet,
     * leave space to patch it later */

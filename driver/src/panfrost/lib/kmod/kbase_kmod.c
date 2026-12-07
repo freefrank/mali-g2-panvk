@@ -60,6 +60,9 @@ DEBUG_GET_ONCE_BOOL_OPTION(kbase_g2_diagnostics, "PANVK_G2_DIAGNOSTICS", false)
 DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_set, "PANVK_KBASE_MEM_SET", 0)
 DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_clr, "PANVK_KBASE_MEM_CLR", 0)
 DEBUG_GET_ONCE_NUM_OPTION(kbase_flush_mode, "PANVK_KBASE_FLUSH_MODE", 0)
+/* Memory group of ordinary GPU read-write BOs on CSF, see BASE_MEM_GROUP_ID_SHIFT. 0 turns it
+ * off. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_group, "PANVK_G2_MEM_GROUP", 10)
 
 /* ---- kbase UAPI, recovered by measurement ------------------------------------------------- */
 
@@ -196,6 +199,16 @@ union kbase_ioctl_mem_import {
 /* CSF only: the r44p1 UAPI's bits 19 and 21. */
 #define BASE_MEM_CSF_EVENT            (1ull << 19)
 #define BASE_MEM_UNCACHED_GPU         (1ull << 21)
+
+/* Bits 22-25: the memory group, which the kernel's memory group manager turns into page
+ * attributes; on the XRing O3 it decides how the system level cache treats the pages. The vendor
+ * driver puts its images and transfer destination buffers in group 10 (0x280280f) and storage
+ * buffers in group 12, and leaves CPU-cached memory, the tiler heap and shader code in group 0.
+ * Writing a full-screen RGBA8 render target of noise into AFBC took 1.74 ms for 9 passes at
+ * 979 MHz in group 0 and 1.30 ms in group 10; vulkan_tiles with texelFetch went from 3.29 to
+ * 1.72 ms (vendor 1.60). */
+#define BASE_MEM_GROUP_ID_SHIFT 22
+#define BASE_MEM_GROUP_ID_MASK  (0xfull << BASE_MEM_GROUP_ID_SHIFT)
 
 struct kbase_sub;
 struct kbase_csf_dev;
@@ -607,6 +620,20 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
    if (kbase_dev->csf && !exec && !grow && (flags & PAN_KMOD_BO_FLAG_KBASE_SYNC))
       req.in.flags = 0xfull | BASE_MEM_SAME_VA | BASE_MEM_CSF_EVENT;
 
+   const uint64_t group = debug_get_option_kbase_mem_group() & 0xf;
+   const bool grouped = kbase_dev->csf && !exec && !grow && group &&
+                        !(flags & (PAN_KMOD_BO_FLAG_WB_MMAP | PAN_KMOD_BO_FLAG_GPU_UNCACHED |
+                                   PAN_KMOD_BO_FLAG_KBASE_SYNC)) &&
+                        !(req.in.flags & BASE_MEM_GROUP_ID_MASK);
+   if (grouped) {
+      union kbase_ioctl_mem_alloc grouped_req = req;
+      grouped_req.in.flags |= group << BASE_MEM_GROUP_ID_SHIFT;
+      if (!pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &grouped_req)) {
+         req = grouped_req;
+         goto allocated;
+      }
+   }
+
    if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_ALLOC, &req)) {
       mesa_loge("kbase: MEM_ALLOC of %" PRIu64 " pages, flags 0x%" PRIx64 ", failed (err=%d)",
                 pages, (uint64_t)req.in.flags, errno);
@@ -614,6 +641,7 @@ kbase_kmod_bo_alloc(struct pan_kmod_dev *dev, struct pan_kmod_vm *exclusive_vm, 
       return NULL;
    }
 
+allocated:
    bo->exec = exec;
    bo->anchor = NULL;
 

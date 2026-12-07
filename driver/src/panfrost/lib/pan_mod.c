@@ -249,17 +249,10 @@ pan_mod_afbc_test_props(const struct pan_kmod_dev_props *dprops,
        pan_afbc_superblock_width(iprops->modifier) != 16)
       return PAN_MOD_NOT_OPTIMAL;
 
-   /* Prefer YTR when available, except for textures on v15: Mali-G2 samples
-    * YTR AFBC at about half the rate of plain AFBC (a full-screen texelFetch
-    * of RGBA8 took 3.3 ms for 9 passes at 979 MHz with YTR, 2.0 ms without),
-    * while writing it is no faster. */
-   if (PAN_ARCH >= 15 && iusage && iusage->sampled) {
-      if (iprops->modifier & AFBC_FORMAT_MOD_YTR)
-         return PAN_MOD_NOT_OPTIMAL;
-   } else if (pan_afbc_can_ytr(iprops->format) &&
-              !(iprops->modifier & AFBC_FORMAT_MOD_YTR)) {
+   /* Prefer YTR when available. */
+   if (pan_afbc_can_ytr(iprops->format) &&
+       !(iprops->modifier & AFBC_FORMAT_MOD_YTR))
       return PAN_MOD_NOT_OPTIMAL;
-   }
 
    /* Packing/unpacking AFBC payload requires a COMPUTE job which we'd rather
     * avoid.

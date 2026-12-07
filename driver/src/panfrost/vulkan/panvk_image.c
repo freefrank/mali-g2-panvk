@@ -27,6 +27,7 @@
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/u_atomic.h"
+#include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_drm.h"
 
@@ -81,8 +82,6 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
       !!(image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT);
    iusage.legacy_scanout = wsi_info && wsi_info->scanout;
    iusage.wsi = wsi_info != NULL;
-   iusage.sampled = !!(image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
-                                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
 
    return iusage;
 }
@@ -222,8 +221,19 @@ panvk_image_can_use_mod(struct panvk_image *image,
       static int64_t afbc_drop = -1;
       if (afbc_drop < 0)
          afbc_drop = debug_get_num_option("PANVK_G2_AFBC_DROP", 0);
-      if (mod & afbc_drop & ~(uint64_t)AFBC_FORMAT_MOD_BLOCK_SIZE_MASK)
-         return false;
+      /* Knob bit 40 (0x10000000000) drops 16x16 superblocks, bit 41 32x8.
+       * Bit 42 limits the knob to images with TRANSFER_DST usage, bit 43 to
+       * images without it. */
+      const bool has_dst = image->vk.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+      if (!((afbc_drop >> 42 & 1) && !has_dst) &&
+          !((afbc_drop >> 43 & 1) && has_dst)) {
+         if (mod & afbc_drop & 0xffffffffull & ~(uint64_t)AFBC_FORMAT_MOD_BLOCK_SIZE_MASK)
+            return false;
+         if ((afbc_drop >> 40 & 1) && pan_afbc_superblock_width(mod) == 16)
+            return false;
+         if ((afbc_drop >> 41 & 1) && pan_afbc_superblock_width(mod) == 32)
+            return false;
+      }
 
       /* AFBC explicitly disabled. */
       if (PANVK_DEBUG(NO_AFBC) ||
@@ -358,8 +368,17 @@ panvk_image_get_mod_from_list(struct panvk_image *image,
             continue;
 
          if (!mod_count ||
-             drm_find_modifier(supported_mods[i], mods, mod_count))
+             drm_find_modifier(supported_mods[i], mods, mod_count)) {
+            static int log_mods = -1;
+            if (log_mods < 0)
+               log_mods = debug_get_bool_option("PANVK_G2_LOG_MODS", false);
+            if (log_mods)
+               mesa_logi("panvk-mod: fmt %d %ux%u usage 0x%x pass %u mod 0x%" PRIx64,
+                         image->vk.format, image->vk.extent.width,
+                         image->vk.extent.height, (unsigned)image->vk.usage, pass,
+                         supported_mods[i]);
             return supported_mods[i];
+         }
       }
    }
 

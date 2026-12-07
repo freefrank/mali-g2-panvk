@@ -13,6 +13,8 @@
 #include "pan_image.h"
 #include "pan_props.h"
 #include "pan_util.h"
+#include "util/log.h"
+#include "util/u_debug.h"
 
 static unsigned
 pan_bytes_per_pixel_tib(enum pipe_format format)
@@ -691,6 +693,28 @@ emit_rgb_rt_desc(const struct pan_fb_desc_info *info,
       GENX(pan_emit_default_color_attachment)(fb->rt_formats[rt], &desc);
    }
    pan_merge(rgb_rt, &desc, RGB_RENDER_TARGET);
+
+#if PAN_ARCH >= 15
+   /* PANVK_G2_RT_XOR0/1/2: hex masks XORed into words 0-2 of every colour
+    * render target descriptor, to compare fields with the vendor driver.
+    * PANVK_G2_LOG_RT logs the final descriptor words. Default off. */
+   static int64_t rt_xor[3] = {-1, -1, -1};
+   static int rt_log = -1;
+   if (rt_log < 0) {
+      rt_xor[0] = debug_get_num_option("PANVK_G2_RT_XOR0", 0);
+      rt_xor[1] = debug_get_num_option("PANVK_G2_RT_XOR1", 0);
+      rt_xor[2] = debug_get_num_option("PANVK_G2_RT_XOR2", 0);
+      rt_log = debug_get_bool_option("PANVK_G2_LOG_RT", false);
+   }
+   for (unsigned w = 0; w < 3; w++)
+      rgb_rt->opaque[w] ^= (uint32_t)rt_xor[w];
+   if (rt_log)
+      mesa_logi("panvk-rt: rt %u tile %u alloc %u: %08x %08x %08x %08x %08x %08x %08x %08x",
+                rt, fb->tile_size_px, fb->tile_rt_alloc_B, rgb_rt->opaque[0],
+                rgb_rt->opaque[1], rgb_rt->opaque[2], rgb_rt->opaque[3],
+                rgb_rt->opaque[8], rgb_rt->opaque[9], rgb_rt->opaque[10],
+                rgb_rt->opaque[11]);
+#endif
 }
 
 static void
