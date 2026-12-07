@@ -26,6 +26,14 @@ Policy marker: biblioklept
 
 **进行中**：HSR 预处理的游戏内 A/B。开关是 `debug.mesa.panvk.g2.hsr`，0 为默认，1 在 v15 开启 HSR prepass，2 在 1 的基础上把深度刚好占一半预算的 Z/S tile 也当作可流水化。离线 MSAA 48/48 通过，深度、discard、blend 和局部渲染也都通过。设备端脚本是 `tools/device/abtest6.sh`，按 hsr0 → hsr2 → hsr0 跑，**还没在游戏里跑过**。
 
+## 2.1 2026-12-07 夜间自动模式的结论（最新，优先看这里）
+
+- **memory group 是最大的单项收益**（`7767ec5`）。vendor 给图像和 TRANSFER_DST 缓冲分配内存时带 group 10（flags `0x280280f`），storage 缓冲 group 12，CPU-cached、tiler heap、着色器代码在 group 0。我们以前全在 group 0。现在 CSF 上普通读写 BO 默认 group 10（`PANVK_G2_MEM_GROUP`，0 关闭）。979 MHz 定频 vulkan_tiles：texelFetch 3.29 → 1.72 ms（vendor 1.60），写难压缩噪声 1.74 → 1.30 ms（vendor 0.84）。之前“BO 内存标志没差别”的结论只试了低位，没试 group 位。
+- `fcb1b38` 的“采样 YTR 慢”是误判，已撤回：慢的是往 AFBC 渲染目标写难压缩内容，纹理采样本身和 vendor 持平。
+- TOTKDroid 显存泄漏已修（`6e1d416`，WLS/TLS 全设备共享），稳定在约 1.5 GiB。跑游戏必须用 `tools/device/totkbench.sh`（带显存看门狗）。
+- vendor 命令流可以用 `tools/build/bin/libtrace_ioctl.so` 抓：`MALI_G2_TRACE_DIR=... MALI_G2_TRACE_KICKS=32 LD_PRELOAD=...`。分析脚本 `tools/trace_fragment.py`（找 RUN_FRAGMENT2 和渲染目标描述符；队列指针不在环形缓冲开头时，直接在小映射里搜操作码 14 再往回找 MOVE48 r38），分配标志直接解析 `ioctls.jsonl` 里 nr 59。
+- 平板无线调试端口会在断网后变化，用端口扫描找（30000–49999）。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
