@@ -1582,7 +1582,7 @@ panvk_shader_upload(struct panvk_device *dev,
 #if PAN_ARCH == 15
    /* debug.mesa.panvk.g2.dump.bin=1: write the code of every shader this process loads
     * (compiled or from a cache) to Download/panvk-bin/<stage>-<hash>.bin, for offline decoding
-    * with tools/v15_shaders.py (counts of buffer loads, conversions and moves). A 16-byte header
+    * with tools/v15_bin_stats.py (counts of buffer loads, conversions and moves). A 16-byte header
     * holds stage, code size, work registers and FAU words. Off by default. */
    static int g2_dump_bin = -1;
    if (g2_dump_bin < 0)

@@ -28,11 +28,24 @@ Policy marker: biblioklept
 
 ## 2.1 2026-12-07 夜间自动模式的结论（最新，优先看这里）
 
-- **memory group 是最大的单项收益**（`7767ec5`）。vendor 给图像和 TRANSFER_DST 缓冲分配内存时带 group 10（flags `0x280280f`），storage 缓冲 group 12，CPU-cached、tiler heap、着色器代码在 group 0。我们以前全在 group 0。现在 CSF 上普通读写 BO 默认 group 10（`PANVK_G2_MEM_GROUP`，0 关闭）。979 MHz 定频 vulkan_tiles：texelFetch 3.29 → 1.72 ms（vendor 1.60），写难压缩噪声 1.74 → 1.30 ms（vendor 0.84）。之前“BO 内存标志没差别”的结论只试了低位，没试 group 位。
+- **memory group**（`7767ec5`）在合成测试里收益明显，游戏里还没得到可靠的同场对比。vendor 给图像和 TRANSFER_DST 缓冲分配内存时带 group 10（flags `0x280280f`），storage 缓冲 group 12，CPU-cached、tiler heap、着色器代码在 group 0。我们以前全在 group 0。现在 CSF 上普通读写 BO 默认 group 10（`PANVK_G2_MEM_GROUP`，0 关闭）。979 MHz 定频 vulkan_tiles：texelFetch 3.29 → 1.72 ms（vendor 1.60），写难压缩噪声 1.74 → 1.30 ms（vendor 0.84）。之前“BO 内存标志没差别”的结论只试了低位，没试 group 位。
 - `fcb1b38` 的“采样 YTR 慢”是误判，已撤回：慢的是往 AFBC 渲染目标写难压缩内容，纹理采样本身和 vendor 持平。
 - TOTKDroid 显存泄漏已修（`6e1d416`，WLS/TLS 全设备共享），稳定在约 1.5 GiB。跑游戏必须用 `tools/device/totkbench.sh`（带显存看门狗）。
 - vendor 命令流可以用 `tools/build/bin/libtrace_ioctl.so` 抓：`MALI_G2_TRACE_DIR=... MALI_G2_TRACE_KICKS=32 LD_PRELOAD=...`。分析脚本 `tools/trace_fragment.py`（找 RUN_FRAGMENT2 和渲染目标描述符；队列指针不在环形缓冲开头时，直接在小映射里搜操作码 14 再往回找 MOVE48 r38），分配标志直接解析 `ioctls.jsonl` 里 nr 59。
 - 平板无线调试端口会在断网后变化，用端口扫描找（30000–49999）。
+
+## 2.2 2026-12-08 TOTK 计数器、UBO、HSR
+
+- **跑分场景是标题菜单**。`totkbench.sh` 用 `LARECOMP_NO_LAUNCHER=1` 启动后停在“继续游戏”菜单（动态背景），之前所有 TOTK FPS、计数器、着色器统计都来自这个画面。点触屏不生效，进游戏的输入方式见本节最后一条。
+- **同场对比**（979 MHz 锁频，`totkab.sh`，每次 40 s 采样）：vendor 28.57 FPS，grp2 21.30，ytr1 19.78（这次 ytr1 平均只到 938 MHz，不能算 group 的收益）。截图里我们和 vendor 画面一致。
+- **HSR 预处理关闭**：`debug.mesa.panvk.g2.hsr=1/2` 在游戏里确实生效（FRAG_WARPS_PRE_PASS 非零），但每帧只剔除约 15 万个 quad，主通道却被预处理卡住约 3000 万周期，20.73 / 20.43 FPS，比不开还慢。
+- **差距分布**（`fixtures/totk-counters-vendor-vs-grp2-979mhz.txt`，每帧）：GPU_ACTIVE 14.2M → 26.3M；ITER_FRAG_ACTIVE 7.5M → 12.5M，约占差距的 41%；GPU 活跃但没有任何迭代器在跑的时间 4.5M → 10.2M，约占 46%。所以片元着色器全追平也只到约 24 FPS，另一半在命令流和前端（MCU_ACTIVE 2.5 倍，CSHWIF0_WAIT_BLOCKED 19 倍），还没查清。
+- **UBO 读取**：`fixtures/tiles_ubo.frag` 每像素读 N 个 vec4。我们 N=0/16/32 分别是 1.73 / 4.59 / 8.56 ms，vendor 是 1.58 / 2.10 / 3.51 ms（`fixtures/tiles-ubo-vendor-vs-grp2.txt`；两边结果都报 TILES_FAIL，坏像素数相同，是 tint 模式参考值舍入问题，不影响计时）。我们每次读都是一条 LD_PKA。
+- **vendor 的做法**：ubo16 的 trace 里片元 FAU 有 33 个 64 位字，正好装下 16 个 vec4；提交时这块 FAU 还全是 0，说明是 GPU 执行时写进去的。命令流里没有引用 UBO 地址的 LOAD；FAU 地址只出现在一个结构体里，旁边是另一段着色器代码的地址（和主片元着色器的描述符相邻）。推测是一个配套的“pilot”程序在 GPU 上算好 FAU。具体由谁、在哪个阶段执行还没确认。之前说的“1×1×1 RUN_COMPUTE 就是 pilot”不成立，没有 UBO 的旧 trace 里也有同样的任务。
+- **TOTK 着色器统计**：`debug.mesa.panvk.g2.dump.bin=1` 把每个加载的着色器写到 `Download/panvk-bin`，再用 `tools/v15_bin_stats.py` 按 `isa-v15.xml` 解码。现成的反汇编器只支持 v9–v14，v15 用不了。标题画面的片元着色器（`fixtures/totk-fs-opcodes-bin1.txt`）里，MOV 占 13%（7745/59144），其中 6 成以上紧跟在 TEX_SINGLE / LOAD / LD_PKA / STORE / BLEND 前面，是给消息指令拼连续 staging 寄存器的搬移，不是分支汇合；LD_PKA 占 4.8%；最大的几个着色器有很重的 TLS 溢出。
+- **每个渲染通道的固定开销**（`vulkan_tiles` 64×64、空片元着色器、多通道，`tools/device/tilescnt.sh`）：我们每通道 13.2 µs，去掉通道间 barrier（`MALI_G2_TILES_NO_BARRIER=1`）11.5 µs；vendor 两种都是 5.4 µs。每通道 MCU_ACTIVE 9491 对 3811 周期。vendor 的 VT→FRAG 同步用共享 scoreboard 指令（opcode 30/31），panvk 用内存 syncobj（SYNC_ADD64/SYNC_WAIT64）。TOTK 每帧约 170–240 个通道，折合 1–1.4M 周期，只解释前端差距的一部分。共享 scoreboard 是未公开行为，有挂死风险，没有尝试。
+- **UBO 成本标定**：ATTR_ISSUE 计的是 warp 级 LD_PKA 次数。按合成测试每条 LD_PKA 的代价折算，TOTK 标题画面的 UBO 读取约 1 ms/帧，优先级低于着色器质量。
+- **进游戏**：还没解决。触屏、BUTTON_A/ENTER/DPAD_CENTER 都不生效。程序里有 `LARECOMP_INPUT` 脚本输入，格式未知（二进制里的候选格式串 `%lu:%7[a-z]:%399[^:]:%lu`、`%lu:%7[a-z]:%15[a-z_]:%39[^:]`）。
 
 ## 3. 3 倍差距目前的结论
 

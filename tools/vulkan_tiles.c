@@ -959,7 +959,8 @@ main(int argc, char **argv)
             strtoul(getenv("MALI_G2_TILES_PASSES"), NULL, 10) : 1;
          if (repeat_passes < 1) repeat_passes = 1;
          for (uint32_t repeat = 0; repeat < repeat_passes; repeat++) {
-            if (repeat) {
+            /* MALI_G2_TILES_NO_BARRIER: back-to-back passes without the barrier between them. */
+            if (repeat && !getenv("MALI_G2_TILES_NO_BARRIER")) {
                /* MALI_G2_TILES_LOR_BARRIER: the stage masks plume (Lost Odyssey) uses for every
                 * graphics barrier, vertex and fragment stages on both sides. */
                const VkPipelineStageFlags gfx = VK_PIPELINE_STAGE_VERTEX_INPUT_BIT |
