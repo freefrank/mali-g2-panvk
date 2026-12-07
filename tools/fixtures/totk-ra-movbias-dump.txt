@@ -1,0 +1,11 @@
+tools/work/totk/bin1 stage4 n=127 instr=59144 MOV=7745 STORE=1437 LOAD=2698 regs={32: 87, 48: 17, 64: 23}
+tools/work/totk/bin1 stage0 n=111 instr=100407 MOV=15038 STORE=2874 LOAD=4307 regs={32: 78, 48: 13, 64: 20}
+tools/work/totk/movb1 stage4 n=127 instr=56655 MOV=5324 STORE=1432 LOAD=2685 regs={32: 87, 48: 17, 64: 23}
+tools/work/totk/movb1 stage0 n=111 instr=97671 MOV=12407 STORE=2867 LOAD=4289 regs={32: 78, 48: 13, 64: 20}
+
+TOTK title menu, 979 MHz, per FRAG_WARP (counter_percore 6 s):
+bin1a    issue/warp 43.62  cvt/warp 8.42
+bin1b    issue/warp 43.36  cvt/warp 8.36
+movb1a   issue/warp 42.26  cvt/warp 8.05
+movb1b   issue/warp 42.59  cvt/warp 8.11
+FPS (log-derived, 40 s): bin1 21.01 / 20.97, movb1 20.88 / 21.07

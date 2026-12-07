@@ -31,6 +31,16 @@ struct lcra_state {
 
    /** Node which caused register allocation to fail */
    unsigned spill_node;
+
+   /* Move hints: for node i, hints[hint_start[i] .. hint_start[i + 1]] are
+    * (partner, delta) pairs asking for solutions[i] == solutions[partner] +
+    * delta, so that the move between them becomes a self-move. NULL when
+    * there are none. */
+   unsigned *hint_start;
+   struct lcra_hint {
+      unsigned partner;
+      signed delta;
+   } *hints;
 };
 
 /* This module is an implementation of "Linearly Constrained
@@ -64,6 +74,8 @@ lcra_free(struct lcra_state *l)
    free(l->linear);
    free(l->affinity);
    free(l->solutions);
+   free(l->hint_start);
+   free(l->hints);
    free(l);
 }
 
@@ -142,12 +154,65 @@ lcra_test_linear(struct lcra_state *l, unsigned *solutions, unsigned i)
 }
 
 static bool
-lcra_solve(struct lcra_state *l)
+lcra_try_hint(struct lcra_state *l, unsigned node, signed reg)
+{
+   if (reg < 0 || reg >= 64 || !(l->affinity[node] & BITFIELD64_BIT(reg)))
+      return false;
+
+   l->solutions[node] = reg;
+   if (lcra_test_linear(l, l->solutions, node))
+      return true;
+
+   l->solutions[node] = ~0;
+   return false;
+}
+
+/* Try registers that turn a move touching this node into a self-move, which
+ * bi_opt_post_ra deletes. First partners that already have a register, then
+ * partners reached through one unsolved node. The second case is what lets the
+ * scalar sources of a collected vector (staging registers for texturing,
+ * loads, stores, blending) land next to each other before the vector itself
+ * is placed. */
+static bool
+lcra_solve_hinted(struct lcra_state *l, unsigned node)
+{
+   for (unsigned h = l->hint_start[node]; h < l->hint_start[node + 1]; ++h) {
+      unsigned p = l->hints[h].partner;
+      if (l->solutions[p] != ~0 &&
+          lcra_try_hint(l, node, l->solutions[p] + l->hints[h].delta))
+         return true;
+   }
+
+   for (unsigned h = l->hint_start[node]; h < l->hint_start[node + 1]; ++h) {
+      unsigned p = l->hints[h].partner;
+      if (l->solutions[p] != ~0)
+         continue;
+
+      unsigned end = MIN2(l->hint_start[p + 1], l->hint_start[p] + 16);
+      for (unsigned g = l->hint_start[p]; g < end; ++g) {
+         unsigned q = l->hints[g].partner;
+         if (q == node || l->solutions[q] == ~0)
+            continue;
+
+         if (lcra_try_hint(l, node, l->solutions[q] + l->hints[g].delta +
+                                       l->hints[h].delta))
+            return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+lcra_solve(struct lcra_state *l, bool hinted)
 {
    for (unsigned step = 0; step < l->node_count; ++step) {
       if (l->solutions[step] != ~0)
          continue;
       if (l->affinity[step] == 0)
+         continue;
+
+      if (hinted && l->hint_start && lcra_solve_hinted(l, step))
          continue;
 
       bool succ = false;
@@ -549,7 +614,66 @@ bi_allocate_registers(bi_context *ctx, bool *success, unsigned reg_limit)
       }
    }
 
-   *success = lcra_solve(l);
+   /* Collect move hints between register-allocated nodes */
+   bool hinted = !(bifrost_debug & BIFROST_DBG_NOMOVBIAS) &&
+                 !ctx->inputs->is_blend;
+   unsigned hint_count = 0;
+
+   if (hinted) {
+      l->hint_start = calloc(l->node_count + 2, sizeof(unsigned));
+
+      bi_foreach_instr_global(ctx, I) {
+         if (I->op == BI_OPCODE_MOV_I32 && bi_is_ssa(I->dest[0]) &&
+             bi_is_ssa(I->src[0]) && I->dest[0].value != I->src[0].value) {
+            l->hint_start[I->dest[0].value + 2]++;
+            l->hint_start[I->src[0].value + 2]++;
+            hint_count += 2;
+         }
+      }
+   }
+
+   if (hint_count) {
+      for (unsigned i = 2; i < l->node_count + 2; ++i)
+         l->hint_start[i] += l->hint_start[i - 1];
+
+      l->hints = malloc(hint_count * sizeof(l->hints[0]));
+
+      /* hint_start[i + 1] is the fill cursor for node i; once filled it is
+       * the end of node i's range, as lcra_solve_hinted expects. */
+      bi_foreach_instr_global(ctx, I) {
+         if (I->op == BI_OPCODE_MOV_I32 && bi_is_ssa(I->dest[0]) &&
+             bi_is_ssa(I->src[0]) && I->dest[0].value != I->src[0].value) {
+            unsigned d = I->dest[0].value, s = I->src[0].value;
+            signed delta = (signed)I->src[0].offset - (signed)I->dest[0].offset;
+
+            l->hints[l->hint_start[d + 1]++] =
+               (struct lcra_hint){.partner = s, .delta = delta};
+            l->hints[l->hint_start[s + 1]++] =
+               (struct lcra_hint){.partner = d, .delta = -delta};
+         }
+      }
+   } else {
+      free(l->hint_start);
+      l->hint_start = NULL;
+   }
+
+   /* The hints only reorder the registers tried, but a different choice
+    * can still pack worse. Never let them cost a register class or a spill:
+    * fall back to the plain first-fit solve on failure. */
+   unsigned *initial = NULL;
+   if (l->hint_start) {
+      initial = malloc(l->node_count * sizeof(unsigned));
+      memcpy(initial, l->solutions, l->node_count * sizeof(unsigned));
+   }
+
+   *success = lcra_solve(l, l->hint_start != NULL);
+
+   if (!*success && initial) {
+      memcpy(l->solutions, initial, l->node_count * sizeof(unsigned));
+      *success = lcra_solve(l, false);
+   }
+
+   free(initial);
 
    return l;
 }
