@@ -2,6 +2,8 @@
 # Unattended TOTKDroid benchmark: starts the game past the start screen (LARECOMP_NO_LAUNCHER=1),
 # which loads the latest save, waits, samples for a while, then stops the app.
 #
+# Run it detached so a dropped link cannot leave the game running:
+#   adb shell 'setsid nohup sh /data/local/tmp/mali-g2/totkbench.sh <tag> ... > /dev/null 2>&1 &'
 # usage: adb shell sh /data/local/tmp/mali-g2/totkbench.sh <tag> [warmup_s] [sample_s] [extra env]
 #   tag "vendor" runs the system driver; any other tag loads drv/<tag>/libvulkan_panfrost.so, copied
 #   into the app's private files/drivers/bench-<tag>/ (root, app uid and SELinux label).
@@ -56,5 +58,5 @@ awk -v w=$warm -v tag=$tag -v n=$n -v fmhz=$((fs / (fn ? fn : 1))) '
                for (i = 2; i <= NF; i++) if ($i == "fps") { v = $(i-1) + 0 }
                if (t >= w) { s += v; c++; if (!c0 || v < mn) mn = v; c0 = 1 } }
   END { printf "%s run=%d fps_mean=%.2f fps_min=%.2f samples=%d gpu_mhz=%d\n", tag, n, c ? s / c : 0, mn, c, fmhz }
-' $out/$tag-$n.log 2>/dev/null || echo "$tag run=$n no log"
+' $out/$tag-$n.log 2>/dev/null | tee -a $out/summary.txt || echo "$tag run=$n no log" | tee -a $out/summary.txt
 grep -m3 -E "\[vk\] driver|Mali|PanVK|panvk" $out/$tag-$n.log 2>/dev/null
