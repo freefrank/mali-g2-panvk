@@ -34,7 +34,7 @@ for c in $cases; do
     for tag in $tags; do
       if [ \$tag = vendor ]; then d=/vendor/lib64/hw/vulkan.mali.so; else d=\$R/drv/\$tag/libvulkan_panfrost.so; fi
       pin; f0=\$(cat \$D/cur_freq)
-      r=\$(env \$E $TILES_EXTRA MALI_G2_TILES_TIMING=1 MALI_G2_TILES_PASSES=${TILES_PASSES:-9} timeout 120 \$R/bin/vulkan_tiles \$d \$S/tiles_sample.comp.spv ${TILES_W:-1920} ${TILES_H:-1308} 41 37 \$S/tiles_depth.vert.spv $S/${TILES_FRAG:-tiles.frag.spv} 2>&1 | grep -oE 'TILES_FAIL|render_median_us=[0-9.]+' | sed 's/render_median_us=//' | tr '\n' ' ')
+      r=\$(env \$E $TILES_EXTRA MALI_G2_TILES_TIMING=1 MALI_G2_TILES_PASSES=${TILES_PASSES:-9} timeout 120 \$R/bin/vulkan_tiles \$d \$S/tiles_sample.comp.spv ${TILES_W:-1920} ${TILES_H:-1308} 41 37 \$S/tiles_depth.vert.spv \$S/${TILES_FRAG:-tiles.frag.spv} 2>&1 | grep -oE 'TILES_FAIL|render_median_us=[0-9.]+' | sed 's/render_median_us=//' | tr '\n' ' ')
       f1=\$(cat \$D/cur_freq)
       echo \"\$c \$tag \$r \$f0 \$f1\"
     done

@@ -332,6 +332,10 @@ struct pan_image_usage {
 
    /* Image created by WSI. */
    bool wsi;
+
+   /* Image read by shaders as a texture or input attachment (PAN_BIND_SAMPLER_VIEW
+    * also covers transfers). */
+   bool sampled;
 };
 
 static inline enum pan_mod_support

@@ -81,6 +81,8 @@ get_iusage(struct panvk_image *image, const VkImageCreateInfo *create_info)
       !!(image->vk.usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT);
    iusage.legacy_scanout = wsi_info && wsi_info->scanout;
    iusage.wsi = wsi_info != NULL;
+   iusage.sampled = !!(image->vk.usage & (VK_IMAGE_USAGE_SAMPLED_BIT |
+                                          VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT));
 
    return iusage;
 }
@@ -215,6 +217,14 @@ panvk_image_can_use_mod(struct panvk_image *image,
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
    if (drm_is_afbc(mod)) {
+      /* PANVK_G2_AFBC_DROP: AFBC_FORMAT_MOD_* bits (hex) whose modifiers are
+       * not used, to compare AFBC variants. Default 0. */
+      static int64_t afbc_drop = -1;
+      if (afbc_drop < 0)
+         afbc_drop = debug_get_num_option("PANVK_G2_AFBC_DROP", 0);
+      if (mod & afbc_drop & ~(uint64_t)AFBC_FORMAT_MOD_BLOCK_SIZE_MASK)
+         return false;
+
       /* AFBC explicitly disabled. */
       if (PANVK_DEBUG(NO_AFBC) ||
           (arch >= 15 && vk_format_is_depth_or_stencil(image->vk.format) &&
