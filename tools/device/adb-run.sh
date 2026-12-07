@@ -9,8 +9,18 @@ set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 s=$1
 dst=/data/local/tmp/mali-g2
+src="$here/$s"
+if command -v cygpath >/dev/null 2>&1; then
+   # Git Bash: keep device paths as they are, give adb.exe a Windows path.
+   export MSYS_NO_PATHCONV=1
+   src=$(cygpath -w "$src")
+elif command -v wslpath >/dev/null 2>&1 && ! command -v adb >/dev/null 2>&1; then
+   # WSL with only the Windows platform-tools.
+   adb() { adb.exe "$@"; }
+   src=$(wslpath -w "$src")
+fi
 adb shell mkdir -p "$dst"
-adb push "$here/$s" "$dst/$s" >/dev/null
+adb push "$src" "$dst/$s" >/dev/null
 if [ "${2:-}" = --bg ]; then
    adb shell "nohup sh $dst/$s >/dev/null 2>&1 &"
    echo "started $s in background"
