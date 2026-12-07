@@ -1,0 +1,137 @@
+per frame; a 5.9 s at 22.6 fps, b 6.0 s at 11.8 fps
+Shader.EXEC_ISSUE_SLOT_ANY                            116047038      223098179   1.92
+Shader.EXEC_ISSUE_SLOT_1                               90253686      177304348   1.96
+Shader.EXEC_ISSUE_SLOT_0                               85954447      165147802   1.92
+Shader.SHADER_CORE_ACTIVE                              75274125      136468025   1.81
+Shader.FRAG_ACTIVE                                     67151936      120491538   1.79
+Shader.EXEC_CORE_ACTIVE                                63028906      110748144   1.76
+Shader.EXEC_STARVE_ARITH                               90316416      129756581   1.44
+Shader.EXEC_INSTR_CVT                                  13137638       42892186   3.26
+Shader.FRAG_FPK_ACTIVE                                 46991804       75359759   1.60
+Shader.TEX_TFCH_STARVED_PENDING_DATA_FETCH             20995537       44890005   2.14
+Shader.EXEC_CORE_OCCUPANCY_75                          10076579       27672089   2.75
+Memory.L2_ANY_LOOKUP                                    9768754       23737818   2.43
+Shader.ATTR_ISSUE                                       1387881       15178058  10.94
+Shader.LS_MEM_READ_SHORT                                2068314       15388247   7.44
+GPU Fr.GPU_ACTIVE                                      10306636       22845468   2.22
+GPU Fr.CSHWIF0_WAIT_BLOCKED                              400323       11364179  28.39
+Shader.EXEC_STARVE_ICACHE                               5932980       16029217   2.70
+Shader.EXEC_INSTR_FMA                                  27585859       36880643   1.34
+Shader.EXEC_CORE_OCCUPANCY_25                           8883890       17533951   1.97
+GPU Fr.CSHWIF3_ENABLED                                  8013302              0   0.00
+GPU Fr.MCU_ACTIVE                                       2475573       10411984   4.21
+Shader.COMPUTE_ACTIVE                                   8989620       16868211   1.88
+Shader.TEX_RSPS_NUM_OPERATIONS                         29280275       37144412   1.27
+Memory.L2_WRITE_LOOKUP                                  2883512       10082357   3.50
+Shader.VARY_SLOT_32                                    16001319       23057732   1.44
+GPU Fr.CSHWIF1_ENABLED                                  8634410        1842225   0.21
+GPU Fr.CEU_ACTIVE                                       8695582       15313966   1.76
+GPU Fr.GPU_ITER_ACTIVE                                  8288358       14892133   1.80
+Shader.TEX_MSGI_NUM_FLITS                              22593625       28461931   1.26
+GPU Fr.CSHWIF2_ENABLED                                  8168504        2959815   0.36
+Shader.EXEC_CORE_OCCUPANCY_50                           2429615        7401864   3.05
+Shader.FRAG_MAIN_PASS_STALLED_BY_PRE_PASS               4971729              0   0.00
+Shader.FRAG_SHADER_THREADS                             15150387       20115659   1.33
+GPU Fr.ITER_FRAG_ACTIVE                                 6523834       11319937   1.74
+Memory.L2_WR_MSG_IN_STALL                                897598        5651614   6.30
+Shader.QUAD_FPK_KILLER                                  7731743       12411891   1.61
+Shader.TEX_TFCH_NUM_TCL_OPERATIONS                     26423649       30803497   1.17
+Memory.L2_READ_LOOKUP                                   5519838        9851790   1.78
+Shader.BLEND_ISSUE                                     15933359       20263197   1.27
+Shader.TEX_TIDX_NUM_OPERATIONS                         25876642       30034194   1.16
+Shader.TEX_FILT_NUM_OPERATIONS                         25700033       29784813   1.16
+Shader.BEATS_WR_TIB                                     5319754        9276054   1.74
+Shader.TEX_MSGO_NUM_MSG                                23620074       27505276   1.16
+GPU Fr.CSHWIF0_ENABLED                                  7935518       11720838   1.48
+Shader.BEATS_WR_LSC                                     1208203        4635371   3.84
+Memory.L2_RD_MSG_IN                                     4130615        7525487   1.82
+Shader.BEATS_RD_LSC                                     1374483        4679557   3.40
+Shader.FRAG_QUADS_COARSE                               23051311       26347120   1.14
+Shader.EXEC_MSG_STALLED_VARY                            3155451        6065193   1.92
+Shader.BEATS_RD_TEX                                    11880538       14713355   1.24
+Shader.BEATS_RD_TEX_EXT                                 6973229        9593668   1.38
+Memory.L2_RD_MSG_OUT                                    3891313        6489644   1.67
+Memory.L2_EXT_WRITE_BEATS                               2704007        5198275   1.92
+Shader.FRAG_QUADS_RAST                                 24114607       26347120   1.09
+Shader.EXEC_INSTR_NARROW                                2517904         316702   0.13
+Shader.FRAG_QUADS_HSR_BUF_EZS_UPDATE                    2196047              0   0.00
+GPU Fr.CSHWIF2_WAIT_BLOCKED                              657531        2786202   4.24
+Shader.EXEC_MSG_STALLED_ATTR                            1163860        3105246   2.67
+Memory.L2_WR_MSG_OUT                                    1941516        3670936   1.89
+GPU Fr.CSHWIF1_WAIT_BLOCKED                              100692        1757290  17.45
+Memory.L2_EXT_READ_BEATS                                4002358        5499677   1.37
+GPU Fr.ITER_TILER_ACTIVE                                1398981        2849030   2.04
+Shader.EXEC_INSTR_SFU                                   1473532        2900738   1.97
+Shader.EXEC_INSTR_DIVERGED                              1462317        2810450   1.92
+Memory.L2_EXT_WRITE                                     1354810        2606180   1.92
+Shader.FULL_WARPS                                       3843732        5088538   1.32
+Shader.FRAG_WARPS                                       3796019        5037548   1.33
+Memory.L2_EXT_WRITE_NOSNP_FULL                          1346745        2587804   1.92
+Shader.LS_MEM_WRITE_FULL                                 256430        1485343   5.79
+Shader.LS_MEM_READ_FULL                                   87560        1252336  14.30
+Shader.FRAG_LZS_TEST                                    3167348        4271306   1.35
+Shader.FRAG_LZS_KILL                                    3057936        4151226   1.36
+Shader.EXEC_MSG_STALLED_TEX                             4572963        3494464   0.76
+Shader.EXEC_WARP_REG_BLOCKS_1_2                         3446523        4463075   1.29
+Tiler.TILER_ACTIVE                                      1339947        2321508   1.73
+Shader.FRAG_QUADS_EZS_TEST                              8408548        7471939   0.89
+Memory.L2_RD_MSG_IN_STALL                                695631        1605545   2.31
+Memory.L2_WR_MSG_IN                                     1932560        2831523   1.47
+GPU Fr.CSHWIF3_WAIT_BLOCKED                              863666              0   0.00
+Tiler.PRIMASSY_POS_SHADER_WAIT                           868471        1716365   1.98
+Memory.L2_SNP_MSG_IN                                      32722         868406  26.54
+Memory.L2_RD_MSG_IN_CU                                     5514         835572 151.53
+Memory.L2_RD_MSG_IN_EVICT                                270497        1095450   4.05
+Shader.TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS                27175         804124  29.59
+Memory.L2_EXT_READ                                      2003177        2754808   1.38
+Memory.L2_EXT_READ_NOSNP                                2003177        2754808   1.38
+Shader.TEX_CFCH_NUM_OUTPUT_OPERATIONS                   6936306        7687301   1.11
+Shader.FRAG_QUADS_HSR_BUF_TEST                           717189              0   0.00
+Shader.LS_MEM_WRITE_SHORT                                312755         929972   2.97
+Memory.L2_EXT_W_STALL                                    688950        1296514   1.88
+GPU Fr.LSU_ACTIVE                                        442261        1020446   2.31
+Shader.TEX_DFCH_CLK_STALLED                              543447        1091105   2.01
+Shader.BEATS_RD_OTHER                                    689297        1221605   1.77
+Memory.L2_EXT_RRESP_128_191                              772248        1288076   1.67
+Shader.TEX_CFCH_NUM_L1_CT_OPERATIONS                   10535836       10969965   1.04
+Shader.FRAG_QUADS_EZS_KILL                              5526819        5949328   1.08
+Shader.TEX_CFCH_NUM_L1_CL_OPERATIONS                   10231506       10640600   1.04
+Shader.BEATS_RD_LSC_EXT                                  576617         932799   1.62
+Memory.L2_EXT_AR_STALL                                   441312         767516   1.74
+Memory.L2_EXT_AR_CNT_Q1                                 1145878        1449903   1.27
+GPU Fr.ITER_FRAG_IRQ_ACTIVE                              243921         507454   2.08
+GPU Fr.GPU_IRQ_ACTIVE                                    460730         717242   1.56
+GPU Fr.ITER_COMP_IRQ_ACTIVE                              231851         482539   2.08
+Memory.L2_EXT_RRESP_192_255                              324463         563082   1.74
+Shader.EXEC_WARP_REG_BLOCKS_3_5                          416549         646158   1.55
+GPU Fr.CACHE_FLUSH_CYCLES                                154851         371576   2.40
+GPU Fr.DOORBELL_IRQ_ACTIVE                               589047         793800   1.35
+Shader.FRAG_PARTIAL_QUADS_RAST                           587983         384565   0.65
+Shader.FRAG_QUADS_HSR_BUF_KILLED                         181457              0   0.00
+Shader.EXEC_MSG_STALLED_BLEND                            759478         926460   1.22
+Memory.L2_EXT_AW_CNT_Q1                                  679874         839932   1.24
+Shader.FRAG_QUADS_EZS_UPDATE                            1397573        1549548   1.11
+Memory.L2_EXT_AW_CNT_Q2                                  291813         431190   1.48
+Shader.FRAG_WARPS_PRE_PASS                               135512              0   0.00
+Memory.L2_EXT_RRESP_256_319                              190649         323673   1.70
+Shader.EXEC_MSG_STALLED_LSC                             2767844        2899295   1.05
+GPU Fr.ITER_COMP_ACTIVE                                 1446740        1322075   0.91
+Memory.L2_EXT_AW_CNT_Q3                                  154557         270949   1.75
+Memory.L2_EXT_AR_CNT_Q2                                  386799         494582   1.28
+Memory.L2_EXT_AR_CNT_Q3                                  161629         265321   1.64
+Memory.L2_EXT_RRESP_320_383                              129298         231756   1.79
+Memory.MMU_REQUESTS                                      100738         190152   1.89
+Shader.TEX_TFCH_CLK_STALLED                             1905816        1992245   1.05
+Tiler.TRIANGLES                                          352989         431998   1.22
+Memory.MMU_HIT_L3                                         73599         141575   1.92
+Tiler.POS_SHADER_STALL                                   198744         131270   0.66
+Shader.TEX_MSGO_NUM_SINGLE_QUAD_MSG                      931038         882085   0.95
+Tiler.BUS_READ                                           237099         278030   1.17
+Tiler.PRIM_FRUSTUM_CULLED                                194222         233422   1.20
+GPU Fr.ITER_TILER_IDVS_TASK_COMPLETED                    176192         207015   1.17
+Shader.COMPUTE_TASKS                                     177520         207768   1.17
+Shader.FRAG_PRIMITIVES_OUT                               169398         141086   0.83
+Shader.FRAG_PRIM_RAST                                    173492         150522   0.87
+Shader.TEX_CFCH_NUM_RP_OPERATIONS                       6910892        6888669   1.00
+Shader.LS_MEM_ATOMIC                                     141971         155796   1.10
+Memory.L2_EXT_RRESP_0_127                               2186334        2197280   1.01
