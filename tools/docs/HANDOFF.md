@@ -103,7 +103,11 @@ adb pull /storage/emulated/0/mali-g2-project
 5. 打包：`python3 driver/android/package.py <stripped.so> <输出目录> <标签>`。标签必须是新的，否则应用不会替换已装的驱动。
 6. 第一次在新环境出包时，先用同一个提交构建，和 `tools/artifacts/test74` 里的库对比；行为一致之后再开始改代码。
 
+**2026-12-07 已跑通**：WSL2 Ubuntu 26.04，apt 装 `llvm-17-dev libclang-17-dev clang-17 libclc-17-dev libllvmspirvlib-17-dev spirv-tools-dev`（SPIRV-Tools 2026.1，不用自己编），以及 meson、ninja、glslang-tools、python3-mako/packaging/yaml/pycparser；NDK r29 在 `/opt/android-ndk-r29`，构建用的 clone 在 `/root/mali-g2-project`。构建时 PATH 只留 Linux 路径并把 `/usr/lib/llvm-17/bin` 放最前（WSL 默认会混入 Windows 的 PATH）。`build.sh` 现在按路径静态链接 NDK libc++，并在构建后检查 NEEDED。用 `24db87d`（驱动代码等于 `cbb43fc`）出的包和 test74 比：NEEDED、导出符号相同；`regress.sh` 下原厂、test74 和新包都是 MSAA 24/24、tiles 12/12 通过。
+
 ### 6.3 待适配（迁移后先做）
+
+- **设备端回归**：`tools/device/regress-prep.sh` 用设备上已有的文件准备 `/data/local/tmp/mali-g2`（测试程序和 SPIR-V 来自共享存储副本，驱动 ZIP 来自 Download 或单独 push），`tools/device/regress.sh vendor <tag>...` 跑 MSAA 和 tiles 回归，结果写到 `Download/panvk-regress/<tag>.txt`。Python 的 `test_*.py` 仍然只能在手机上跑，见下。
 
 - `tools/build_helpers.py` 第 57 行写死了 `/data/data/com.termux/files/usr/bin/clang`，要改成 NDK 的 `aarch64-linux-android31-clang`。
 - `test_android.py`、`test_msaa.py`、`test_eden_compute.py` 和 `fixtures/sweep*.sh` 默认在手机本机执行测试程序（`LD_LIBRARY_PATH=/vendor/lib64...`，驱动路径 `/vendor/lib64/hw/vulkan.mali.so`）。要加一层 adb 封装：把程序、驱动和 SPIR-V 推到 `/data/local/tmp/mali-g2/`，再用 `adb shell` 执行，然后把输出拉回来。
