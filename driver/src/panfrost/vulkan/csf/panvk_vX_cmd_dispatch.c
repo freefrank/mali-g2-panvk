@@ -136,6 +136,79 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
    return VK_SUCCESS;
 }
 
+/* Slot n of the device WLS (see panvk_device::wls), grown to size if needed. */
+static uint64_t
+get_shared_wls(struct panvk_device *dev, uint32_t n, uint32_t size)
+{
+   uint64_t gpu = 0;
+
+   simple_mtx_lock(&dev->wls.lock);
+   struct panvk_priv_bo *bo = dev->wls.slot[n];
+   if (!bo || pan_kmod_bo_size(bo->bo) < size) {
+      struct panvk_priv_bo *new_bo;
+      VkResult result = panvk_priv_bo_create(
+         dev, size, panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &new_bo);
+      if (result == VK_SUCCESS) {
+         if (bo)
+            list_addtail(&bo->node, &dev->wls.retired);
+         dev->wls.slot[n] = bo = new_bo;
+      } else {
+         bo = NULL;
+      }
+   }
+   if (bo)
+      gpu = bo->addr.dev;
+   simple_mtx_unlock(&dev->wls.lock);
+
+   return gpu;
+}
+
+/* WLS for one dispatch. Primaries on a single-queue device take the next
+ * device slot; otherwise the command buffer takes the smallest idle block of
+ * its own that fits, or allocates one. Both become free again when a barrier
+ * waits on all compute iterators (emit_barrier_csf()). */
+static uint64_t
+alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_wls_cache *cache = &cmdbuf->wls;
+   struct panvk_wls_block *best = NULL;
+
+   if (cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+       list_is_singular(&dev->vk.queues) &&
+       cache->shared_busy < ARRAY_SIZE(dev->wls.slot)) {
+      uint64_t gpu = get_shared_wls(dev, cache->shared_busy, size);
+      if (gpu) {
+         cache->shared_busy++;
+         return gpu;
+      }
+   }
+
+   for (uint32_t i = 0; i < cache->count; i++) {
+      struct panvk_wls_block *blk = &cache->blocks[i];
+
+      if (!blk->busy && blk->size >= size && (!best || blk->size < best->size))
+         best = blk;
+   }
+
+   if (best) {
+      best->busy = true;
+      return best->gpu;
+   }
+
+   uint64_t gpu = panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+   if (gpu && cache->count < PANVK_WLS_CACHE_SIZE) {
+      cache->blocks[cache->count++] = (struct panvk_wls_block){
+         .gpu = gpu,
+         .size = size,
+         .busy = true,
+      };
+   }
+
+   return gpu;
+}
+
 uint64_t
 panvk_per_arch(cmd_dispatch_prepare_tls)(
    struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *cs,
@@ -160,16 +233,17 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       tlsinfo.wls.instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
 
+      /* At most 1 MiB of WLS per core: past that, the hardware holds
+       * workgroups back until an instance is free. Uncapped, a small
+       * workgroup with 32 KiB of shared memory asked for 8 MiB per core,
+       * 216 MiB per dispatch on the 27 core IDs of XRing O3. */
+      unsigned max_instances = MAX2((1u << 20) / pan_wls_adjust_size(tlsinfo.wls.size), 1);
+      tlsinfo.wls.instances = MIN2(tlsinfo.wls.instances, max_instances);
+
       unsigned wls_total_size = pan_calc_total_wls_size(
          tlsinfo.wls.size, tlsinfo.wls.instances, core_id_range);
 
-      /* TODO: Reuse WLS allocation for all dispatch commands in the command
-       * buffer, similar to what we do for TLS in draw. As WLS size (and
-       * instance count) might differ significantly between dispatch commands,
-       * rather than track a single maximum size, we might want to consider
-       * multiple allocations for different size buckets. */
-      tlsinfo.wls.ptr =
-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, wls_total_size, 4096).gpu;
+      tlsinfo.wls.ptr = alloc_wls(cmdbuf, wls_total_size);
       if (!tlsinfo.wls.ptr)
          return 0;
    }

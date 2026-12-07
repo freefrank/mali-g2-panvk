@@ -25,6 +25,12 @@ struct panvk_priv_bo {
    } addr;
 };
 
+/* G2 diagnostics: with debug.mesa.panvk.g2.log.alloc=1 (or PANVK_G2_LOG_ALLOC=1),
+ * every internal BO and VkDeviceMemory of 1 MiB or more is logged with running
+ * totals, to tell driver-side memory growth from the application's. */
+bool panvk_g2_log_alloc(void);
+extern uint64_t panvk_g2_priv_bytes;
+
 VkResult panvk_priv_bo_create(struct panvk_device *dev, uint64_t size,
                               uint32_t flags, VkSystemAllocationScope scope,
                               struct panvk_priv_bo **out);

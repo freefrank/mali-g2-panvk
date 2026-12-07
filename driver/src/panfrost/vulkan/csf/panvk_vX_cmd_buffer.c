@@ -55,9 +55,30 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
          pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
       unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
                                                thread_tls_alloc, core_id_range);
+      unsigned shift = pan_get_stack_shift(cmdbuf->state.tls.info.tls.size);
+      uint64_t gpu = 0;
 
-      cmdbuf->state.tls.info.tls.ptr =
-         panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+      /* One block per stack shift for the whole device (panvk_device::wls).
+       * Per command buffer, a game recording many command buffers that spill
+       * kept 54 MiB in each. */
+      if (shift < ARRAY_SIZE(dev->wls.tls)) {
+         simple_mtx_lock(&dev->wls.lock);
+         if (!dev->wls.tls[shift]) {
+            struct panvk_priv_bo *bo;
+            if (panvk_priv_bo_create(
+                   dev, size,
+                   panvk_device_adjust_bo_flags(dev, PAN_KMOD_BO_FLAG_NO_MMAP),
+                   VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo) == VK_SUCCESS)
+               dev->wls.tls[shift] = bo;
+         }
+         if (dev->wls.tls[shift])
+            gpu = dev->wls.tls[shift]->addr.dev;
+         simple_mtx_unlock(&dev->wls.lock);
+      }
+
+      if (!gpu)
+         gpu = panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+      cmdbuf->state.tls.info.tls.ptr = gpu;
    }
 
    assert(!cmdbuf->state.tls.info.wls.size);
@@ -587,6 +608,7 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
 static void
 emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 {
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_subqueue_mask = 0;
    uint32_t utrace_subqueue_mask = 0;
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -612,6 +634,16 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 
       if (deps.src[i].wait_sb_mask)
          cs_wait_slots(b, deps.src[i].wait_sb_mask);
+
+      /* Every compute job recorded so far has finished once this wait
+       * passes, so their WLS blocks can serve later dispatches. */
+      if (i == PANVK_SUBQUEUE_COMPUTE &&
+          (deps.src[i].wait_sb_mask & dev->csf.sb.all_iters_mask) ==
+             dev->csf.sb.all_iters_mask) {
+         for (uint32_t w = 0; w < cmdbuf->wls.count; w++)
+            cmdbuf->wls.blocks[w].busy = false;
+         cmdbuf->wls.shared_busy = 0;
+      }
 
       struct panvk_cache_flush_info cache_flush = deps.src[i].cache_flush;
       if (!panvk_cache_flush_is_nop(&cache_flush)) {
@@ -886,6 +918,8 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->cs_pool);
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
+   cmdbuf->wls.count = 0;
+   cmdbuf->wls.shared_busy = 0;
    list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
    list_inithead(&cmdbuf->push_sets);
 

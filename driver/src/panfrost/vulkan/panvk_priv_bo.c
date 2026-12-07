@@ -7,6 +7,9 @@
 
 #include "vk_alloc.h"
 #include "vk_log.h"
+#include "util/log.h"
+#include "util/u_debug.h"
+#include <inttypes.h>
 
 #include "panvk_device.h"
 #include "panvk_priv_bo.h"
@@ -15,6 +18,18 @@
 #include "pan_props.h"
 
 #include "genxml/decode.h"
+
+uint64_t panvk_g2_priv_bytes;
+
+bool
+panvk_g2_log_alloc(void)
+{
+   static int enabled = -1;
+
+   if (enabled < 0)
+      enabled = debug_get_bool_option("PANVK_G2_LOG_ALLOC", false);
+   return enabled;
+}
 
 VkResult
 panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
@@ -37,6 +52,12 @@ panvk_priv_bo_create(struct panvk_device *dev, uint64_t size, uint32_t flags,
 
    priv_bo->bo = bo;
    priv_bo->dev = dev;
+
+   uint64_t total = p_atomic_add_return(&panvk_g2_priv_bytes,
+                                        pan_kmod_bo_size(bo));
+   if (pan_kmod_bo_size(bo) >= (1 << 20) && panvk_g2_log_alloc())
+      mesa_logi("panvk-alloc: priv +%" PRIu64 " flags 0x%x, priv total %" PRIu64
+                " MiB", (uint64_t)pan_kmod_bo_size(bo), flags, total >> 20);
 
    if (!(flags & PAN_KMOD_BO_FLAG_NO_MMAP)) {
       priv_bo->addr.host =
@@ -165,6 +186,12 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
       ret = os_munmap(priv_bo->addr.host, pan_kmod_bo_size(priv_bo->bo));
       assert(!ret);
    }
+
+   uint64_t bo_size = pan_kmod_bo_size(priv_bo->bo);
+   uint64_t total = p_atomic_add_return(&panvk_g2_priv_bytes, -(int64_t)bo_size);
+   if (bo_size >= (1 << 20) && panvk_g2_log_alloc())
+      mesa_logi("panvk-alloc: priv -%" PRIu64 ", priv total %" PRIu64 " MiB",
+                bo_size, total >> 20);
 
    pan_kmod_bo_put(priv_bo->bo);
    vk_free(&dev->vk.alloc, priv_bo);

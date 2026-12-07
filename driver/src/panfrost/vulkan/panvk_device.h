@@ -159,6 +159,26 @@ struct panvk_device {
       struct panvk_priv_mem state;
    } poly_heap;
 
+   /* CSF: workgroup local storage shared by the command buffers of a device
+    * with a single queue. Every command buffer ends by waiting on all its
+    * scoreboards, so compute jobs of two command buffers never overlap on one
+    * queue, and within a command buffer the n-th dispatch since the last full
+    * compute barrier uses slot n. A slot that has to grow keeps its old BO on
+    * the retired list until the device goes, since recorded command buffers
+    * may still point at it.
+    *
+    * tls[n] is the thread local storage of every command buffer whose stack
+    * shift is n. Jobs running at the same time index it by core and hardware
+    * thread, which no two running threads share, so with one stride per block
+    * any number of command buffers and queues can use it at once, as the
+    * subqueues of one command buffer already do. */
+   struct {
+      simple_mtx_t lock;
+      struct panvk_priv_bo *slot[16];
+      struct panvk_priv_bo *tls[32];
+      struct list_head retired;
+   } wls;
+
    struct {
       struct pandecode_context *decode_ctx;
    } debug;

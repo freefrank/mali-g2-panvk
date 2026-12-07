@@ -547,12 +547,35 @@ struct panvk_cond_render_state {
    enum mali_cs_condition exec_cond;
 };
 
+/* Workgroup local storage blocks handed out to compute dispatches of one
+ * command buffer. A block is busy from the dispatch that took it until a
+ * barrier waits on every compute iterator scoreboard; after that wait no
+ * earlier dispatch can still run, so later dispatches may take the block
+ * again. Without this, each dispatch held its own block (27 MiB on XRing O3
+ * for 1 MiB per core) until the command buffer was reset. */
+#define PANVK_WLS_CACHE_SIZE 32
+
+struct panvk_wls_block {
+   uint64_t gpu;
+   uint32_t size;
+   bool busy;
+};
+
+struct panvk_wls_cache {
+   struct panvk_wls_block blocks[PANVK_WLS_CACHE_SIZE];
+   uint32_t count;
+   /* Device WLS slots (panvk_device::wls) taken since the last barrier that
+    * waited on all compute iterators. */
+   uint32_t shared_busy;
+};
+
 struct panvk_cmd_buffer {
    struct vk_command_buffer vk;
    VkCommandBufferUsageFlags flags;
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
+   struct panvk_wls_cache wls;
    struct list_head push_sets;
 
    struct {

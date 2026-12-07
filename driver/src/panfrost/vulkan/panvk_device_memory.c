@@ -15,6 +15,8 @@
 #include "pan_props.h"
 
 #include "util/u_atomic.h"
+#include "util/log.h"
+#include <inttypes.h>
 #include "vk_debug_utils.h"
 #include "vk_log.h"
 
@@ -218,6 +220,14 @@ panvk_AllocateMemory(VkDevice _device,
    p_atomic_add(&physical_device->memory.heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
 
+   if (pan_kmod_bo_size(mem->bo) >= (1 << 20) && panvk_g2_log_alloc())
+      mesa_logi("panvk-alloc: mem +%" PRIu64 " type %u%s, app total %" PRIu64
+                " MiB, priv total %" PRIu64 " MiB",
+                (uint64_t)pan_kmod_bo_size(mem->bo),
+                pAllocateInfo->memoryTypeIndex, fd_info ? " import" : "",
+                p_atomic_read(&physical_device->memory.heap_used) >> 20,
+                p_atomic_read(&panvk_g2_priv_bytes) >> 20);
+
    *pMem = panvk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -255,6 +265,11 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
 
    p_atomic_add(&physical_device->memory.heap_used,
                 -((int64_t)pan_kmod_bo_size(mem->bo)));
+
+   if (pan_kmod_bo_size(mem->bo) >= (1 << 20) && panvk_g2_log_alloc())
+      mesa_logi("panvk-alloc: mem -%" PRIu64 ", app total %" PRIu64 " MiB",
+                (uint64_t)pan_kmod_bo_size(mem->bo),
+                p_atomic_read(&physical_device->memory.heap_used) >> 20);
 
    if (device->debug.decode_ctx) {
       pandecode_inject_free(device->debug.decode_ctx, mem->addr.dev,
