@@ -33,6 +33,7 @@ case "$(uname -s)" in
 esac
 
 BIN="$NDK/toolchains/llvm/prebuilt/$HOST/bin"
+CXXLIB="$NDK/toolchains/llvm/prebuilt/$HOST/sysroot/usr/lib/aarch64-linux-android"
 if [ ! -x "$BIN/aarch64-linux-android31-clang" ]; then
    echo "error: no API 31 arm64 compiler in $BIN" >&2
    exit 1
@@ -90,7 +91,10 @@ pkg-config = 'pkg-config'
 [properties]
 # Keep the host's .pc files out of the cross build.
 pkg_config_libdir = ['$PWD/$BUILD/pkgconfig-empty']
-cpp_link_args = ['-static-libstdc++']
+# Link the NDK C++ runtime statically by path. With -static-libstdc++ alone the C++ runtime
+# symbols resolve against the gralloc stub libc++.so, the driver gains NEEDED libc++.so and apps
+# crash at device creation.
+cpp_link_args = ['-static-libstdc++', '$CXXLIB/libc++_static.a', '$CXXLIB/libc++abi.a']
 
 [host_machine]
 system = 'android'
@@ -117,6 +121,11 @@ else
 fi
 
 ninja -C "$BUILD" src/panfrost/vulkan/libvulkan_panfrost.so
+
+if "$BIN/llvm-readelf" -d "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so" | grep -q 'libc++'; then
+   echo "error: libvulkan_panfrost.so needs libc++.so, apps would crash at device creation" >&2
+   exit 1
+fi
 
 mkdir -p dist
 "$BIN/llvm-strip" -o "$BUILD/libvulkan_panfrost.so" "$BUILD/src/panfrost/vulkan/libvulkan_panfrost.so"
