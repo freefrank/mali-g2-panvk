@@ -26,6 +26,7 @@
 #include "panvk_g2_trace.h"
 #include "util/mesa-blake3.h"
 #include "util/shader_stats.h"
+#include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
 #include "util/u_hexdump.h"
@@ -1385,6 +1386,23 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
          }
       }
       blob_finish(&g2_dump);
+   }
+
+   /* debug.mesa.panvk.g2.log.shaders=1: one logcat line per shader that spills
+    * or needs a stack, to tie slow passes to register pressure. */
+   if (PAN_ARCH >= 9 && shader->info.stats.isa == PAN_STAT_VALHALL) {
+      static int log_shaders = -1;
+      if (log_shaders < 0)
+         log_shaders = debug_get_bool_option("PANVK_G2_LOG_SHADERS", false);
+      const struct valhall_stats *st = &shader->info.stats.valhall;
+      if (log_shaders && (shader->info.tls_size || st->spills || st->fills)) {
+         mesa_logi("panvk-shader: stage %u instrs %u cycles %.1f regs %u "
+                   "threads %u tls %u scratch %u spills %u fills %u bytes %u",
+                   nir->info.stage, st->instrs, st->cycles,
+                   shader->info.work_reg_count, st->threads,
+                   shader->info.tls_size, scratch_B, st->spills, st->fills,
+                   (unsigned)binary.size);
+      }
    }
 
    /* Propagate potential additional FAU values into the panvk info struct. */
