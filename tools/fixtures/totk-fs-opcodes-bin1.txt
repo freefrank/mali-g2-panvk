@@ -1,0 +1,67 @@
+127 shaders, 59144 instructions
+  FMUL                       7803  13.2%
+  FMA                        7764  13.1%
+  MOV                        7745  13.1%
+  LD_PKA                     2863   4.8%
+  FADD                       2838   4.8%
+  BRANCH                     2722   4.6%
+  LOAD                       2698   4.6%
+  MOV_IMM                    1853   3.1%
+  ICMP                       1615   2.7%
+  CSEL                       1590   2.7%
+  IADD_IMM                   1494   2.5%
+  STORE                      1437   2.4%
+  LSHIFT                     1201   2.0%
+  IADD                       1083   1.8%
+  RSHIFT                     1017   1.7%
+  FROUND                      960   1.6%
+  U16_TO_U32                  735   1.2%
+  AND                         729   1.2%
+  FRCP                        728   1.2%
+  FADD_IMM                    726   1.2%
+  TEX_SINGLE                  597   1.0%
+  S32_TO_F32                  581   1.0%
+  F32_TO_S32                  538   0.9%
+  FMIN                        492   0.8%
+  LEA_PKA                     452   0.8%
+  NOP                         399   0.7%
+  FMAX                        384   0.6%
+  ISUB                        380   0.6%
+  OR                          376   0.6%
+  FCMP                        360   0.6%
+  FRSQ                        348   0.6%
+  FEXP                        339   0.6%
+  FMUL_RSCALE                 338   0.6%
+  IMUL                        335   0.6%
+  LD_VAR_BUF_IMM              326   0.6%
+  MKVEC                       300   0.5%
+  FREXPE                      255   0.4%
+  FADD_LSCALE                 255   0.4%
+  FLOGD                       255   0.4%
+  F32_TO_F16                  199   0.3%
+  U32_TO_F32                  193   0.3%
+  BLEND                       189   0.3%
+  JUMP                        189   0.3%
+  F32_TO_U32                  159   0.3%
+  ATEST                       127   0.2%
+largest: name instrs LD_PKA MOV regs fau
+  4-f0aafc69.bin         8259   185  2387  64  90
+  4-9fc42469.bin         7834   602   631  64  78
+  4-a24d26e9.bin         3297   104   269  64  42
+  4-ee03caa6.bin         2143   133   229  64 108
+  4-15b47aa9.bin         2071   128   195  64 128
+  4-fd23b135.bin         1885   134   166  64 128
+  4-501fca25.bin         1505     7     9  48  10
+  4-0e6fb8f1.bin         1453     7     9  32  16
+  4-3d8d12dd.bin         1439   108   128  64 116
+  4-8596b888.bin         1193    82   117  64 118
+  4-de0b58cd.bin         1152    78   146  64 124
+  4-90a19ea2.bin         1075    68   121  64 108
+  4-d5839c3b.bin          983    12    30  64  28
+  4-ed5fa1c3.bin          963    82   105  64 114
+  4-023eec15.bin          960     0   340  48  34
+  4-0b1b593b.bin          819    71   100  64 114
+  4-a54f40c1.bin          805    64   110  48  78
+  4-275c632e.bin          701    26    53  64  14
+  4-7fe85601.bin          680    25    58  64  28
+  4-b0995fa0.bin          636    27    65  64  80

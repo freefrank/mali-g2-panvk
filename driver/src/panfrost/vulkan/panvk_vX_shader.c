@@ -29,6 +29,7 @@
 #include "util/log.h"
 #include "util/u_debug.h"
 #include "util/u_dynarray.h"
+#include "util/hash_table.h"
 #include "util/u_hexdump.h"
 #include "util/u_memory.h"
 #include "nir_builder.h"
@@ -1577,6 +1578,29 @@ panvk_shader_upload(struct panvk_device *dev,
       &dev->mempools.exec, shader->bin_ptr, shader->bin_size, 128);
    if (!panvk_priv_mem_check_alloc(shader->code_mem))
       return panvk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+
+#if PAN_ARCH == 15
+   /* debug.mesa.panvk.g2.dump.bin=1: write the code of every shader this process loads
+    * (compiled or from a cache) to Download/panvk-bin/<stage>-<hash>.bin, for offline decoding
+    * with tools/v15_shaders.py (counts of buffer loads, conversions and moves). A 16-byte header
+    * holds stage, code size, work registers and FAU words. Off by default. */
+   static int g2_dump_bin = -1;
+   if (g2_dump_bin < 0)
+      g2_dump_bin = debug_get_bool_option("PANVK_G2_DUMP_BIN", false);
+   if (g2_dump_bin) {
+      char path[160];
+      snprintf(path, sizeof(path), "/storage/emulated/0/Download/panvk-bin/%u-%08x.bin",
+               shader->info.stage, _mesa_hash_data(shader->bin_ptr, shader->bin_size));
+      FILE *f = fopen(path, "wbx");
+      if (f) {
+         const uint32_t header[4] = {shader->info.stage, shader->bin_size,
+                                     shader->info.work_reg_count, shader->info.fau.count};
+         fwrite(header, sizeof(header), 1, f);
+         fwrite(shader->bin_ptr, 1, shader->bin_size, f);
+         fclose(f);
+      }
+   }
+#endif
 
 #if PAN_ARCH >= 9
    /* The inline constant pool is addressed as PC plus a 32-bit offset */

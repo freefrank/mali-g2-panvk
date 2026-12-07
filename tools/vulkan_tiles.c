@@ -333,7 +333,12 @@ main(int argc, char **argv)
    VkDeviceMemory allocations[8];
    void *mapped[8];
    unsigned buffer_count = depth_roundtrip ? 8 : depth_readback ? 7 : index_bits ? 6 : binding_base ? 5 : graphics ? 4 : 3;
-   VkDeviceSize sizes[8] = {raw_size, raw_size, pixels * 4, pixels * render_bpp, 16, 128, pixels * 8, pixels * 8};
+   /* MALI_G2_TILES_UBO_SIZE: bytes of the uniform buffer (default 16, the tint); the rest stays
+    * zero, so shaders may read more of it without changing the expected colours. */
+   VkDeviceSize ubo_size = getenv("MALI_G2_TILES_UBO_SIZE") ?
+      strtoul(getenv("MALI_G2_TILES_UBO_SIZE"), NULL, 0) : 16;
+   if (ubo_size < 16) ubo_size = 16;
+   VkDeviceSize sizes[8] = {raw_size, raw_size, pixels * 4, pixels * render_bpp, ubo_size, 128, pixels * 8, pixels * 8};
    for (unsigned i = 0; i < buffer_count; i++) {
       VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
          .size = sizes[i], .usage = i == 5 ? VK_BUFFER_USAGE_INDEX_BUFFER_BIT :
@@ -663,7 +668,7 @@ main(int argc, char **argv)
    VkDescriptorImageInfo image_info = {sampler, view, VK_IMAGE_LAYOUT_GENERAL};
    VkDescriptorBufferInfo buffer_info = {buffers[2], 0, sizes[2]};
    VkWriteDescriptorSet writes[10] = {0};
-   VkDescriptorBufferInfo uniform_info = {binding_base ? buffers[4] : VK_NULL_HANDLE, 0, 16};
+   VkDescriptorBufferInfo uniform_info = {binding_base ? buffers[4] : VK_NULL_HANDLE, 0, ubo_size};
    for (uint32_t i = 0; i < binding_base; i++)
       writes[i] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
          .dstSet = set, .dstBinding = i, .descriptorCount = 1,
@@ -722,6 +727,11 @@ main(int argc, char **argv)
    for (uint32_t frame = 0; frame < frames; frame++) {
       if (binding_base) {
          float uniform[4] = {64.0f / 255.0f, 128.0f / 255.0f, 192.0f / 255.0f, 0.5f};
+         memset(mapped[4], 0, ubo_size);
+         /* MALI_G2_TILES_UBO_FILL: fill the rest with 1000.0 + float index instead, so traces
+          * can find where the driver copies the uniforms (the colours no longer match). */
+         if (getenv("MALI_G2_TILES_UBO_FILL"))
+            for (VkDeviceSize f = 4; f < ubo_size / 4; f++) ((float *)mapped[4])[f] = 1000.0f + f;
          memcpy(mapped[4], uniform, sizeof(uniform));
       }
       if (compressed) {
