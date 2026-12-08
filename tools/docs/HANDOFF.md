@@ -137,6 +137,12 @@ Policy marker: biblioklept
   - passlat（64×64，每 pass µs，IRD 0→11）：附件屏障 9.85→5.57（vendor 约 6.6），TOTK 屏障加 LOAD 17.91→11.46，只有 LOAD 的内部 preload 屏障 11.97→6.78，LOR 型屏障 14.10→14.17（不变），无屏障 5.53→5.61（位 0 约 1.5%）。
   - TOTK：irdstat `wb` 约 2700/s，`diff`=0。exp17 三对交替 22.40/22.43/22.66 对 22.08/22.14/22.04（+1.9%），exp18 两对 21.97/22.66 对 21.96/22.00。
   - 仍默认关：LOR 真实场景还没测（需要人进地图）。LOR 测完没有退化，就可以把默认值改成 11。
+- **GPU profile**（`LARECOMP_GPUPROF_SLOW=1`，各约 10 帧，exp19）：IRD=11 时小 pass 4.63→4.14 ms/帧，单 draw pass 固定开销 39.7→34.5 µs，很小的 pass 中位数 25→17 µs。
+
+## 2.8 2026-12-08 交换链导入的 memory group、线性目标
+
+- `PANVK_G2_IMPORT_GROUP`（6913a66，默认 0）：dma-buf 导入时带 memory group，kbase 拒绝就不带重试。设 10 时 kbase 接受（没有报错），回归 36/36。TOTK 22.21/22.52 对 22.11/22.00，GPU profile 的 present 1.78（0）对 1.95（10）ms，看不出收益，保持 0。
+- `vulkan_tiles` 加 `MALI_G2_TILES_RENDER_LINEAR=1`（线性颜色目标）。1920×1308，979 MHz，单帧 µs：tiles.frag 线性 vendor 710、我们 636；写噪声线性 vendor 94、我们 325，非压缩 93 对 132。vendor 写噪声几乎不随格式变，多半又是对每帧相同的内容做了 CRC 跳写回，不能直接说明 present 慢的原因。
 
 ## 3. 3 倍差距目前的结论
 
@@ -186,6 +192,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
 | `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空，各项测试正确、TOTK 约 +2%，待 LOR 验证。见 2.7，默认关 |
+| `PANVK_G2_IMPORT_GROUP` | dma-buf 导入（交换链、可导出内存）用的 memory group，默认 0；TOTK 里没测出收益 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |

@@ -476,7 +476,10 @@ main(int argc, char **argv)
       ri.mipLevels = 1;
       ri.arrayLayers = 1;
       ri.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      /* MALI_G2_TILES_RENDER_LINEAR: linear color target, like a swapchain image. */
+      if (getenv("MALI_G2_TILES_RENDER_LINEAR")) ri.tiling = VK_IMAGE_TILING_LINEAR;
       CHECK(vkCreateImage(device, &ri, NULL, &render_image));
+      ri.tiling = VK_IMAGE_TILING_OPTIMAL;
       vkGetImageMemoryRequirements(device, render_image, &mr);
       ai.allocationSize = mr.size;
       ai.memoryTypeIndex = memory_type(&mp, mr.memoryTypeBits, 0);
