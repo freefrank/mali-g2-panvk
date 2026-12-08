@@ -167,6 +167,9 @@ Policy marker: biblioklept
 - **LOR 1.2 的屏障对**：每个 pass 之间是 `700>1780 : 500>fa0`（附件写 → 附件读、片元 shader 读、TRANSFER），紧接 `1780>700 : 1520>780`。dst 里的 TRANSFER 让计算子队列等 FRAG，所以第一个屏障里 FRAG 有等待者，IRD 放宽走不到（keep=waiter）。`vulkan_tiles` 的 `MALI_G2_TILES_LOR2_BARRIER=1` 复现这一对。
 - passlat（64×64，979 MHz，µs/pass）：LOR2 屏障 vendor 11.17，exp23 19.22，exp23 属性设 0 为 18.86；再加 REPEAT_LOAD：vendor 10.75，exp23 19.68。每 pass 多约 8 µs，按每帧约 160 个 pass 算约 1.3 ms。
 - LOR 游戏内 vendor 59.3 fps（60 封顶，GPU 一直满载，约 16.4 M 周期/帧），我们约 29 fps。按三角形数归一的计数器：GPU_ACTIVE 1.44 倍，片元线程 1.34 倍（多出来的基本是 late-ZS kill，LZS_TEST 2.1 倍），指令发射 2.05 倍（CVT 2.5、LD_PKA 2.6、SFU 2.6、LS 读 3.6 倍）。主要差距在 shader 侧，不在屏障。
+- **IRD 位 4**（3725fec，默认关，`ird=27` 打开）：第一个屏障有等待者时也放宽，FRAG 的 signal 挂在 fragment 迭代器 scoreboard 上异步完成。passlat LOR2 屏障 18.50 → 9.48 µs/pass（vendor 10.7–16.3），vulkan_ird、tiles-load、回归都通过。但游戏里不快：LOR（979 MHz，交替三轮）默认 28.40 / 28.14 / 26.53，ird=27 27.14 / 27.47 / 29.68，看不出差别；TOTK 日志 FPS 默认 21.99 / 22.04 / 21.80，ird=27 21.29 / 21.41 / 21.27，慢约 3%。所以保持默认关闭。
+- **early-ZS 直方图**（LOR 游戏内，约 34 万次 draw）：Force Late 的只有 shader 写深度的约 6%，这是 Xenos shader 真的导出了深度（`oDepth`），去不掉；其余是 early 或 weak early（`zs_always_passes`）。early-ZS 不是差距来源。
+- **LOR shader 结构**：发布的 shader 包用 push constant 里的设备地址读常量（`vk::RawBufferLoad`），每个 `XeConst`、`xeFlags` 都是一次全局 load。片元 shader 静态指令里 CSEL 22%、FCMP 12%、ICMP 11%，LOAD 只有 2.8%。大头是 `XeDecodeTexture`：每次采样按 uniform 的 `info` 字做 4 个通道的 gamma 分段解码（`XeGammaToLinear`）、偏置和重排，被 `nir_opt_peephole_select`（limit 64）全部拍平，每个像素都把每条分支算一遍。原厂静态指令数和我们差不多（1.03 倍），动态多出来的部分很可能就是这些 uniform 分支。
 
 ## 3. 3 倍差距目前的结论
 
