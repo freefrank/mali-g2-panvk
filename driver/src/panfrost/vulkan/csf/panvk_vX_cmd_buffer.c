@@ -325,7 +325,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_flush_dedup, "PANVK_G2_FLUSH_DEDUP", false)
  * destination is the fragment stages otherwise invalidates and waits on the
  * vertex/tiler and compute subqueues too, because their shaders could do the
  * same kind of read. */
-DEBUG_GET_ONCE_BOOL_OPTION(g2_inv_by_stage, "PANVK_G2_INV_BY_STAGE", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g2_inv_by_stage, "PANVK_G2_INV_BY_STAGE", true)
 /* Measurement only, unsafe: drop parts of pipeline barriers that don't involve
  * the host. Bit 0 cross-subqueue waits, bit 1 fragment self-waits, bit 2
  * vertex/tiler and compute self-waits, bit 3 cache flushes. */
