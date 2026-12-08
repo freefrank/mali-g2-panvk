@@ -343,13 +343,18 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
  * well: pipeline barriers that only order fragment work after fragment work
  * drop the fragment subqueue's self-wait and read-only cache invalidation,
  * leaving the ordering to IRD and RUN_FRAGMENT's implicit invalidation. */
+/* The fragment job after such a barrier still drains first unless it writes
+ * the same targets as every fragment job since the last drain: IRD orders
+ * accesses to a job's own outputs, but not a later job's writes to what an
+ * earlier one samples (write-after-read). Bit 2, measurement only, unsafe:
+ * skip that check, as the vendor driver does. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 0)
 
 unsigned
 panvk_per_arch(g2_ird_mode)(void)
 {
    const unsigned mode = debug_get_option_g2_ird();
-   return (mode & 2) ? 3 : (mode & 1);
+   return (mode & 4) ? 7 : (mode & 2) ? 3 : (mode & 1);
 }
 #endif
 
@@ -1282,20 +1287,23 @@ g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
    if (!(deps->src[frag].wait_sb_mask & iters))
       return;
 
-   bool relax = cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
-                !ird->need_drain && !deps->crc.count &&
-                flush->l2 == MALI_CS_FLUSH_MODE_NONE &&
-                flush->lsc == MALI_CS_FLUSH_MODE_NONE &&
-                !g2_barrier_touches_host(info);
-
+   enum panvk_g2_rec_stat keep = PANVK_G2_REC_IRD_RELAX;
+   if (ird->need_drain)
+      keep = PANVK_G2_REC_IRD_KEEP_DRAIN;
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       if (i != frag && (deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(frag)))
-         relax = false;
+         keep = PANVK_G2_REC_IRD_KEEP_WAITER;
    }
+   if (cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || deps->crc.count ||
+       flush->l2 != MALI_CS_FLUSH_MODE_NONE ||
+       flush->lsc != MALI_CS_FLUSH_MODE_NONE || g2_barrier_touches_host(info))
+      keep = PANVK_G2_REC_IRD_KEEP_OTHER;
 
-   if (!relax) {
+   panvk_g2_rec_stat(keep);
+   if (keep != PANVK_G2_REC_IRD_RELAX) {
       ird->need_drain = false;
       ird->owed = false;
+      ird->set_any = false;
       return;
    }
 
@@ -1738,6 +1746,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       cs_wait_slots(panvk_get_cs_builder(primary, PANVK_SUBQUEUE_FRAGMENT),
                     dev->csf.sb.all_iters_mask);
       primary->state.g2_ird.owed = false;
+      primary->state.g2_ird.set_any = false;
    }
 #endif
 

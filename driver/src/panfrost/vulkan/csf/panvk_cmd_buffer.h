@@ -644,8 +644,17 @@ struct panvk_cmd_buffer {
       struct {
          /* A fragment job was recorded in this command buffer. */
          bool started;
-         /* The fragment job being recorded lists its outputs as IRD buffers. */
+         /* The fragment job being recorded lists its outputs as IRD buffers:
+          * cur[0..cur_n). */
          bool cur_ok;
+         uint8_t cur_n;
+         uint64_t cur[11];
+         /* Fragment jobs were recorded since the fragment subqueue last
+          * drained; all of them wrote exactly set[0..set_n) with IRD buffers
+          * unless set_mixed. */
+         bool set_any, set_mixed;
+         uint8_t set_n;
+         uint64_t set[11];
          /* The fragment subqueue may have work in flight that IRD doesn't
           * order: fragment jobs without IRD buffers, fragment shader stores,
           * or work of an earlier or secondary command buffer. Cleared when a

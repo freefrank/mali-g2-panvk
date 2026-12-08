@@ -4616,6 +4616,9 @@ g2_emit_ird_state(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf)
    if (!ok)
       n = 0;
 
+   cmdbuf->state.g2_ird.cur_n = n;
+   memcpy(cmdbuf->state.g2_ird.cur, ptrs, n * sizeof(ptrs[0]));
+
    for (unsigned i = 0; i < ARRAY_SIZE(ptrs); i++) {
       cs_move64_to(b, cs_reg64(b, MALI_FRAGMENT_SR_IRD_BUFFER_POINTER_0 + 2 * i),
                    i < n ? ptrs[i] : 0);
@@ -4711,8 +4714,14 @@ cs_emit_static_fragment_state(struct cs_builder *b,
    }
 
 #if PAN_ARCH == 15
-   if (panvk_per_arch(g2_ird_mode)())
+   if (panvk_per_arch(g2_ird_mode)()) {
       g2_emit_ird_state(b, cmdbuf);
+   } else if (PANVK_DEBUG(CS)) {
+      /* The register poisoning at command buffer end covers them. */
+      for (unsigned i = MALI_FRAGMENT_SR_FLAGS_3;
+           i <= MALI_FRAGMENT_SR_IRD_BUFFER_POINTER_10 + 1; i++)
+         cs_move32_to(b, cs_reg32(b, i), 0);
+   }
 #endif
 
    /* Leave the remaining RUN_FRAGMENT2 staging registers as zero. */
@@ -4746,12 +4755,35 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    }
 
 #if PAN_ARCH == 15
-   if (panvk_per_arch(g2_ird_mode)()) {
+   const unsigned ird_mode = panvk_per_arch(g2_ird_mode)();
+   if (ird_mode) {
       __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
+      const bool same =
+         ird->cur_ok && ird->set_any && !ird->set_mixed &&
+         ird->cur_n == ird->set_n &&
+         !memcmp(ird->cur, ird->set, ird->cur_n * sizeof(ird->cur[0]));
 
-      /* A barrier left this job's ordering to IRD, which it can't use. */
-      if (ird->owed && !ird->cur_ok)
-         cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+      /* A barrier left this job's ordering to IRD: fine for its own
+       * targets, but it may write what earlier jobs sample, or not use IRD
+       * at all. */
+      if (ird->owed) {
+         if (ird->cur_ok && (same || (ird_mode & 4))) {
+            panvk_g2_rec_stat(PANVK_G2_REC_IRD_SAME);
+         } else {
+            panvk_g2_rec_stat(ird->cur_ok ? PANVK_G2_REC_IRD_DIFF
+                                          : PANVK_G2_REC_IRD_NOK);
+            cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+            ird->set_any = false;
+         }
+      }
+      if (!ird->set_any) {
+         ird->set_any = true;
+         ird->set_mixed = !ird->cur_ok;
+         ird->set_n = ird->cur_n;
+         memcpy(ird->set, ird->cur, ird->cur_n * sizeof(ird->cur[0]));
+      } else if (!same) {
+         ird->set_mixed = true;
+      }
       if (!ird->cur_ok)
          ird->need_drain = true;
       ird->owed = false;

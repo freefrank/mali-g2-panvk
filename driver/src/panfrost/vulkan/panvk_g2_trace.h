@@ -23,6 +23,18 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_LAZY_VT_VSSTORE,
    PANVK_G2_REC_LAZY_VT_FSSTORE,
    PANVK_G2_REC_LAZY_VT_COND,
+   /* PANVK_G2_IRD: barriers that left the fragment self-wait to the next
+    * fragment job, barriers that kept it (earlier work IRD doesn't order /
+    * another subqueue waits on fragment / cache maintenance or other), and
+    * fragment jobs after such barriers that skipped the drain (same targets)
+    * or drained (other targets / no IRD buffers). */
+   PANVK_G2_REC_IRD_RELAX,
+   PANVK_G2_REC_IRD_KEEP_DRAIN,
+   PANVK_G2_REC_IRD_KEEP_WAITER,
+   PANVK_G2_REC_IRD_KEEP_OTHER,
+   PANVK_G2_REC_IRD_SAME,
+   PANVK_G2_REC_IRD_DIFF,
+   PANVK_G2_REC_IRD_NOK,
    PANVK_G2_REC_COUNT,
 };
 
