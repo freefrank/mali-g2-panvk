@@ -237,7 +237,7 @@ main(int argc, char **argv)
    }
    if (!create) create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-      .pApplicationName = "g2_texture_tiles", .apiVersion = VK_API_VERSION_1_1};
+      .pApplicationName = "g2_texture_tiles", .apiVersion = getenv("MALI_G2_TILES_BDA") ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1};
    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo = &app};
    VkInstance instance;
@@ -323,6 +323,16 @@ main(int argc, char **argv)
       enabled.dualSrcBlend = VK_TRUE;
       dci.pEnabledFeatures = &enabled;
    }
+   /* MALI_G2_TILES_BDA: also pass the uniform buffer's device address as a fragment push
+    * constant at offset 8, for shaders that read constants through buffer_reference. */
+   int bda = getenv("MALI_G2_TILES_BDA") != NULL;
+   VkPhysicalDeviceBufferDeviceAddressFeatures bda_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+      .bufferDeviceAddress = VK_TRUE};
+   if (bda) {
+      bda_features.pNext = (void *)dci.pNext;
+      dci.pNext = &bda_features;
+   }
    VkDevice device;
    CHECK(vkCreateDevice(physical, &dci, NULL, &device));
    VkQueue queue;
@@ -345,12 +355,16 @@ main(int argc, char **argv)
             i == 4 ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : i == 0 ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT :
             (i == 2 ? VK_BUFFER_USAGE_STORAGE_BUFFER_BIT : VK_BUFFER_USAGE_TRANSFER_DST_BIT)};
       if (depth_roundtrip && i == 6) bci.usage |= VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+      if (bda && i == 4) bci.usage |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
       CHECK(vkCreateBuffer(device, &bci, NULL, &buffers[i]));
       VkMemoryRequirements mr;
       vkGetBufferMemoryRequirements(device, buffers[i], &mr);
       VkMemoryAllocateInfo ai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
          .allocationSize = mr.size, .memoryTypeIndex = memory_type(&mp, mr.memoryTypeBits,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+      VkMemoryAllocateFlagsInfo afi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+      if (bda && i == 4) ai.pNext = &afi;
       CHECK(vkAllocateMemory(device, &ai, NULL, &allocations[i]));
       CHECK(vkBindBufferMemory(device, buffers[i], allocations[i], 0));
       CHECK(vkMapMemory(device, allocations[i], 0, sizes[i], 0, &mapped[i]));
@@ -588,10 +602,19 @@ main(int argc, char **argv)
       .bindingCount = binding_base + 2, .pBindings = bindings};
    VkDescriptorSetLayout set_layout;
    CHECK(vkCreateDescriptorSetLayout(device, &sli, NULL, &set_layout));
-   VkPushConstantRange range = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 8};
+   VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_COMPUTE_BIT, 0, 8},
+                                    {VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8}};
    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .setLayoutCount = 1, .pSetLayouts = &set_layout,
-      .pushConstantRangeCount = 1, .pPushConstantRanges = &range};
+      .pushConstantRangeCount = bda ? 2 : 1, .pPushConstantRanges = ranges};
+   uint64_t bda_address = 0;
+   if (bda) {
+      if (buffer_count < 5) { fprintf(stderr, "MALI_G2_TILES_BDA needs MALI_G2_TILES_BINDING\n"); return 1; }
+      LOAD(vkGetBufferDeviceAddress);
+      VkBufferDeviceAddressInfo bai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = buffers[4]};
+      bda_address = vkGetBufferDeviceAddress(device, &bai);
+   }
    VkPipelineLayout layout;
    CHECK(vkCreatePipelineLayout(device, &pli, NULL, &layout));
    VkComputePipelineCreateInfo pi = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -1029,6 +1052,7 @@ main(int argc, char **argv)
             vkCmdBeginRenderPass(command, &rbi, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, render_pipeline);
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+            if (bda) vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8, &bda_address);
             vkCmdSetScissor(command, 0, 1, &scissor);
             if (index_bits) vkCmdBindIndexBuffer(command, buffers[5], 0,
                index_bits == 16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
@@ -1044,6 +1068,7 @@ main(int argc, char **argv)
             for (uint32_t d = 0; d < extra_draws; d++) {
                VkRect2D none = {{(int32_t)(d % w), 0}, {1, 1}};
                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+               if (bda) vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8, &bda_address);
                vkCmdSetScissor(command, 0, 1, &none);
                vkCmdDraw(command, 3, 1, 0, 0);
             }
@@ -1068,6 +1093,7 @@ main(int argc, char **argv)
             if (rebind_load) {
                vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, render_pipeline);
                vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
+               if (bda) vkCmdPushConstants(command, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 8, 8, &bda_address);
                vkCmdSetScissor(command, 0, 1, &scissor);
             }
             if (load_draw) {

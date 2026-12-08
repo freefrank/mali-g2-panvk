@@ -181,8 +181,10 @@ Policy marker: biblioklept
 - **`PANVK_G2_ZS_EXP`**（c7084d6，默认关）：写深度的 shader 保留 early kill。LOR 里写深度的 draw 全部是 `depth_layout=ANY`、比较函数 LEQUAL，没有 stencil 和 depth bias，所以位 0（按保守深度方向）不生效。位 1 无条件 early kill 时 LZS_TEST 不变，但这不能说明 late-ZS 跟写深度的 shader 无关：update 仍是 late，而且位 1 这一轮没开诊断，没确认它真的生效。LOR 写深度的 shader 是 Xenos 真的导出了 `oDepth`（例如 `saturate(varying*c0+c1)`），推不出保守方向。
 - **copy_image**：LOR 每帧把 1920×1308→1920×1280、720×853→648×430、672×430→642×430 的 RGBA16F AFBC 图做子区域拷贝，走图形管线。`vulkan_copybench`（979 MHz）单次拷贝：1920×1280 我们 289–293 µs、原厂 267–328 µs；小图我们 68 µs、原厂 55 µs。基本持平，不是差距来源。`PANVK_G2_SKIP_OPS`（只测量）跳过 `clear_attachments` 会让游戏内容整个变掉（每帧三角形只剩 22%，60 fps），不能用来分账。
 - **深度预载**：v15 上 ZS 预载 frame shader 用 `PREPASS_ALWAYS`，每个 tile 都跑；颜色预载用 `INTERSECT`。LOR 大量 pass 是深度 LOAD（`z=1 zload=0`）。新开关 `PANVK_G2_ZS_PRELOAD`（默认 0）：1 用 `PREPASS_INTERSECT`，2 用 `INTERSECT`，只预载有图元的 tile；没有图元的 tile 不回写，内存保持原内容。clean tile 写入时退回 `PREPASS_ALWAYS`（TSIX-2033）。
-- **exp30 结果**：深度 LOAD 正确性（`vulkan_tiles`，D32S8/D24S8/D32，有无 scissor，回读深度和模板，原厂作对照）三种模式全部通过；`zs.preload=1` 回归 36/36。LOR 计数器按每帧：光栅化 quad 12.9 M → 9.2 M（原厂 9.3 M），片元线程 10.3 M → 6.8 M（原厂 6.8 M），LZS_TEST 5.0 M → 2.1 M（原厂 2.15 M），外部读带宽 -24%。也就是说 cnt26 里多出来的 quad、线程和 late-ZS 全部是深度预载在没有图元的 tile 上跑出来的，原厂只在有图元的 tile 上预载。但每帧 GPU_ACTIVE 和 FRAG_ACTIVE 不变，帧率也不变：LOR 默认 28.10 / 29.80，开关 28.22 / 28.52；TOTK 日志 FPS 默认 21.81 / 22.50 / 21.97，开关 21.63 / 21.70 / 21.83。所以保持默认关闭。合成测试里几何铺满所有 tile，两种模式和原厂一样，复现不出这个差别。
+- **exp30 结果**：深度 LOAD 正确性（`vulkan_tiles`，D32S8/D24S8/D32，有无 scissor，回读深度和模板，原厂作对照）三种模式全部通过；`zs.preload=1` 回归 36/36。两次运行的场景不同（每帧三角形 59.8 k 对 53.3 k），所以按每个三角形归一：光栅化 quad 216 → 172（原厂 175），LZS_TEST 84 → 40（原厂 40.5）。也就是说 cnt26 里多出来的 quad、线程和 late-ZS 是深度预载在没有图元的 tile 上跑出来的。“原厂只在有图元的 tile 上预载”是从计数器推出来的，没有解码原厂的 FBD 核实。但每帧 GPU_ACTIVE 和 FRAG_ACTIVE 不变，帧率也不变：LOR 默认 28.10 / 29.80，开关 28.22 / 28.52；TOTK 日志 FPS 默认 21.81 / 22.50 / 21.97，开关 21.63 / 21.70 / 21.83。所以保持默认关闭。合成测试里几何铺满所有 tile，两种模式和原厂一样，复现不出这个差别。
 - **对齐 quad 之后剩下的差距**（原厂 cv 对 exp30 `zs.preload=1`，每帧）：GPU_ACTIVE 1.60 倍，FRAG_ACTIVE 1.60 倍，指令发射 1.98 倍（CVT 2.33、FMA 1.65、SFU 2.60），LS_MEM_READ_SHORT 3.61 倍，EXEC_STARVE_ICACHE 4.04 倍，EXEC_MSG_STALLED_LSC 7.6 倍；纹理操作数 1.04 倍，片元线程 1.0 倍。线程数和纹理量相同而指令多一倍，静态指令数却只差 1.03 倍，说明差在动态执行路径（分支）和每线程的常量读取。LOR 的常量全部用 `RawBufferLoad` 从 push constant 里的地址读；原厂推测由 pilot 程序预先写进 FAU（见 2.2），这是未公开的硬件机制。
+- **片元 shader 没有寄存器溢出**：exp29 的 diag 里 44 个 FS 全部 `tls=0`，只有 7 个 VS 有 TLS。所以多出来的 LS 读来自常量读取，不是溢出重载。
+- **BDA 常量读取（2026-12-09）**：`fixtures/tiles_bda.frag` 用 push constant 里的 64 位地址（`MALI_G2_TILES_BDA=1`，偏移 8）每像素读 N 个 vec4，读法和 LOR 的 `RawBufferLoad` 一样。`device/bdabench.sh`：1920×1308、9 pass、锁 979.2 MHz、两轮。N=0/16/32 时原厂 1.77 / 1.60–1.90 / 2.41 ms，exp30 1.81–1.91 / 2.85 / 5.06 ms；UBO 版本原厂 1.58–1.85 / 2.37 ms（N=16/32），exp30 2.71–2.78 / 5.02 ms。原厂读 BDA 常量和读 UBO 一样便宜，每多 32 个 vec4 原厂加约 0.65 ms，我们加约 3.2 ms，约 5 倍。说明原厂对 push constant 地址读取也做了预载（或有等效的便宜路径），FAU 预载对 LOR 有上界收益。注意：用 `MALI_G2_TILES_BINDING` 时计算 shader 必须用 `tiles_sample_b2.comp.spv`，否则原厂驱动 page fault。
 
 ## 3. 3 倍差距目前的结论
 
@@ -203,7 +205,7 @@ Policy marker: biblioklept
 
 （2026-12-08 更新。HSR A/B 已做，结果为负，见 2.2。）
 1. LOR 多出来的 quad、片元线程和 late-ZS 已查明是深度预载（2.12），对齐后帧率不变。剩下的是每线程指令数 2 倍和常量读取 3.6 倍：查原厂 pilot/FAU 预载机制，或者在编译器里减少每线程的常量 load 与 CVT/SFU。
-2. 片元端 tile 数在 INTERSECT 下仍是原厂的约 1.5 倍（每帧 49 k 对 33 k）。RGBA16F 在 32 KiB tile buffer 下只有 2048 像素的 tile，原厂的 tile 大小还没对上。copy_image 已排除（2.12）。
+2. 片元端 tile 数在 INTERSECT 下仍是原厂的约 1.5 倍（每帧 49 k 对 33 k）。不是 tile 大小：`vulkan_tiles` 用 RGBA16F 颜色目标（`MALI_G2_TILES_RT_FORMAT=97`）时原厂和 exp30 的 FRAG_PTILES 相同（2.79 M 对 2.79 M），和 RGBA8 时也相同。copy_image 已排除（2.12）。来源还没找到。
 3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
 4. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
 
