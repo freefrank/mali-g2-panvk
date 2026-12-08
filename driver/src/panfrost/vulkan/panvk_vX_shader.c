@@ -929,6 +929,23 @@ g2_promo_match(const struct panvk_shader_variant *shader,
          hi = nir_scalar_chase_movs(
             nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]));
       }
+      /* The constant offset may have been added to the low half only, the
+       * carry dropped because the add cannot wrap. */
+      for (unsigned depth = 0; depth < 4; depth++) {
+         if (!nir_scalar_is_alu(lo) || nir_scalar_alu_op(lo) != nir_op_iadd)
+            break;
+         nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lo, 0));
+         nir_scalar y = nir_scalar_chase_movs(nir_scalar_chase_alu_src(lo, 1));
+         if (nir_scalar_is_const(y)) {
+            off += (uint32_t)nir_scalar_as_uint(y);
+            lo = x;
+         } else if (nir_scalar_is_const(x)) {
+            off += (uint32_t)nir_scalar_as_uint(x);
+            lo = y;
+         } else {
+            break;
+         }
+      }
       *why = 5;
       const int lo_off = g2_push_word_off(lo), hi_off = g2_push_word_off(hi);
       if (lo_off < 0 || hi_off != lo_off + 4) {
