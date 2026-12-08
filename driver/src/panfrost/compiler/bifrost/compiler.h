@@ -1342,6 +1342,17 @@ typedef struct {
     * top-down candidates (see bi_pressure_schedule) */
    unsigned g2_sched_mode;
 
+   /* Register allocation attempts with the whole file (spill rounds + 1) */
+   unsigned g2_lcra_iters;
+
+   /* Registers left free when spilling in SSA form. Spilling to the full file leaves
+    * the allocator, which works out of SSA, a few registers short, and every node it
+    * then spills is filled before each use. With g2_lcra_cap set, give up after that
+    * many allocation attempts and set g2_lcra_gave_up. */
+   unsigned g2_ssa_slack;
+   unsigned g2_lcra_cap;
+   bool g2_lcra_gave_up;
+
    /* alignment needed for registers during register allocation */
    uint8_t *reg_alignment;
 

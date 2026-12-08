@@ -1160,6 +1160,39 @@ bi_mov_words_to(bi_builder *b, bi_index dst, bi_index src, unsigned words)
  * coalesce implicitly with biased colouring in a tree scan allocator. For now,
  * this should be good enough for LCRA.
  */
+/* A spilled phi is stored straight into its slot at the end of each predecessor when every
+ * predecessor has the phi's block as its only successor and no source is a slot that another
+ * phi of the block writes. */
+static bool
+g2_direct_mem_phi(bi_context *ctx, bi_instr *I, bi_block *block)
+{
+   if (ctx->arch < 9 || !I->dest[0].memory)
+      return false;
+
+   unsigned words = I->table ? I->table : 1;
+
+   bi_foreach_predecessor(block, pred) {
+      if ((*pred)->successors[1])
+         return false;
+
+      bi_index src = I->src[bi_predecessor_index(block, *pred)];
+      if (src.type != BI_INDEX_NORMAL && src.type != BI_INDEX_CONSTANT)
+         return false;
+      if (!src.memory)
+         continue;
+
+      bi_foreach_instr_in_block(block, P) {
+         if (P->op != BI_OPCODE_PHI || P == I || !P->dest[0].memory)
+            continue;
+         unsigned pw = P->table ? P->table : 1;
+         if (src.value < P->dest[0].value + pw * 4 &&
+             P->dest[0].value < src.value + words * 4)
+            return false;
+      }
+   }
+   return true;
+}
+
 static unsigned
 bi_out_of_ssa(bi_context *ctx)
 {
@@ -1175,6 +1208,9 @@ bi_out_of_ssa(bi_context *ctx)
 
          unsigned words = I->table ? I->table : 1;
          assert(words >= 1 && words <= 4);
+
+         if (g2_direct_mem_phi(ctx, I, block))
+            continue;
 
          /* Assign a register for the phi */
          bi_index reg = bi_temp(ctx);
@@ -1236,6 +1272,43 @@ bi_out_of_ssa(bi_context *ctx)
                }
             }
          }
+      }
+
+      /* Routing a spilled phi through a register keeps one register per phi live across the
+       * edge, which for a loop resetting many spilled accumulators is more than the whole
+       * file. These stores come after the loads emitted above for the other phis, so they
+       * cannot clobber a slot still to be read. The moves for those phis now sit between
+       * the remaining ones. */
+      bi_foreach_instr_in_block_safe(block, I) {
+         if (I->op != BI_OPCODE_PHI)
+            continue;
+
+         unsigned words = I->table ? I->table : 1;
+
+         bi_foreach_predecessor(block, pred) {
+            bi_builder b = bi_init_builder(ctx, bi_after_block_logical(*pred));
+            bi_index src = I->src[bi_predecessor_index(block, *pred)];
+
+            if (src.memory) {
+               if (src.value != I->dest[0].value) {
+                  bi_index tmp = bi_temp(ctx);
+                  bi_load_tl(&b, words * 32, tmp, src.value);
+                  bi_store_tl(&b, words * 32, tmp, I->dest[0].value);
+               }
+            } else if (src.type == BI_INDEX_CONSTANT) {
+               bi_index tmp = bi_temp(ctx);
+               for (unsigned w = 0; w < words; ++w) {
+                  bi_index word_reg = tmp;
+                  word_reg.offset += w;
+                  bi_iadd_imm_i32_to(&b, word_reg, zero, w == 0 ? src.value : 0);
+               }
+               bi_store_tl(&b, words * 32, tmp, I->dest[0].value);
+            } else {
+               bi_store_tl(&b, words * 32, src, I->dest[0].value);
+            }
+         }
+
+         bi_remove_instruction(I);
       }
    }
 
@@ -1409,6 +1482,7 @@ bi_register_allocate(bi_context *ctx)
    /* Number of bytes of memory we've spilled into */
    unsigned spill_count = ctx->info.tls_size;
    unsigned g2_ssa_spill_bytes = 0;
+   unsigned g2_pre_spills = 0, g2_pre_fills = 0;
 
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
@@ -1433,7 +1507,7 @@ bi_register_allocate(bi_context *ctx)
          if (ctx->inputs->is_blend)
             UNREACHABLE("Blend shaders may not spill");
 
-         bi_spill_ssa(ctx, regs_to_use);
+         bi_spill_ssa(ctx, regs_to_use - ctx->g2_ssa_slack);
          spill_count += bi_lower_spill(ctx, spill_count);
 
          /* By default, we use packed TLS addressing on Valhall.
@@ -1456,6 +1530,12 @@ bi_register_allocate(bi_context *ctx)
    bi_lower_vector(ctx, first_reg);
    bi_coalesce_tied(ctx);
    squeeze_index(ctx);
+
+   if (getenv("PAN_G2_RA_STATS")) {
+      compute_spill_cost(ctx);
+      g2_pre_spills = ctx->spills;
+      g2_pre_fills = ctx->fills;
+   }
 
    /* Try with reduced register pressure to improve thread count */
    if (ctx->arch >= 7) {
@@ -1488,6 +1568,11 @@ bi_register_allocate(bi_context *ctx)
 
       if (success) {
          ctx->info.work_reg_count = BI_MAX_REGS;
+      } else if (ctx->g2_lcra_cap && iter_count >= ctx->g2_lcra_cap) {
+         /* The caller compiles the shader again the default way. */
+         ctx->g2_lcra_gave_up = true;
+         lcra_free(l);
+         return;
       } else {
          signed spill_node = bi_choose_spill_node(ctx, l);
 
@@ -1511,10 +1596,12 @@ bi_register_allocate(bi_context *ctx)
    }
 
    compute_spill_cost(ctx);
+   ctx->g2_lcra_iters = iter_count;
 
    if (getenv("PAN_G2_RA_STATS"))
-      fprintf(stderr, "RA_STATS ssa_spill_bytes=%u lcra_iters=%u final_bytes=%u\n",
-              g2_ssa_spill_bytes, iter_count, spill_count);
+      fprintf(stderr, "RA_STATS ssa_spill_bytes=%u lcra_iters=%u final_bytes=%u spills=%u fills=%u ssa_spills=%u ssa_fills=%u\n",
+              g2_ssa_spill_bytes, iter_count, spill_count, ctx->spills,
+              ctx->fills, g2_pre_spills, g2_pre_fills);
 
    assert(success);
    assert(l != NULL);

@@ -4239,15 +4239,25 @@ g2_resched_enabled(void)
    return debug_get_option_g2_resched();
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
+
+static unsigned
+g2_ssa_slack(void)
+{
+   return debug_get_option_g2_ssa_slack();
+}
+
 static bi_context *
 bi_compile_variant_nir(nir_shader *nir,
                        const struct pan_compile_inputs *inputs,
                        struct util_dynarray *binary, struct pan_shader_info *pinfo,
                        struct pan_stats *stats, enum bi_idvs_mode idvs,
-                       unsigned sched_mode)
+                       unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap)
 {
    bi_context *ctx = rzalloc(NULL, bi_context);
    ctx->g2_sched_mode = sched_mode;
+   ctx->g2_ssa_slack = ssa_slack;
+   ctx->g2_lcra_cap = lcra_cap;
    struct bi_shader_info info = {
       .fau = &pinfo->fau,
       .bifrost = &pinfo->bifrost,
@@ -4486,6 +4496,8 @@ bi_compile_variant_nir(nir_shader *nir,
    }
 
    bi_register_allocate(ctx);
+   if (ctx->g2_lcra_gave_up)
+      return ctx;
 
    if (likely(optimize))
       bi_opt_post_ra(ctx);
@@ -4597,14 +4609,26 @@ bi_compile_variant(nir_shader *nir,
       idvs == BI_IDVS_VARYING ? &info->stats_idvs_varying : &info->stats;
 
    struct pan_shader_info info_before = *info;
+   const unsigned slack = g2_ssa_slack();
    bi_context *ctx =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0);
+      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, slack,
+                             slack ? 4 : 0);
+   if (ctx->g2_lcra_gave_up) {
+      ralloc_free(ctx);
+      *info = info_before;
+      binary->size = offset;
+      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, 0, 0);
+   }
 
    /* A shader that spills is compiled a second time with the other pre-RA schedules as
     * candidates, and the one with fewer spill and fill instructions is kept. Which schedule
     * wins is decided block by block on an estimate, and a lower estimate does not always give
     * fewer spills, so both are compiled rather than trusting the estimate. */
-   if (ctx->arch >= 9 && (ctx->spills || ctx->fills) && g2_resched_enabled()) {
+   /* Each register allocation round rebuilds the interference graph, so a shader that
+    * needed many spill rounds takes seconds to compile, and the game skips its draws
+    * meanwhile. Only retry the ones that were quick. */
+   if (ctx->arch >= 9 && (ctx->spills || ctx->fills) && ctx->g2_lcra_iters <= 64 &&
+       g2_resched_enabled()) {
       const size_t end = binary->size;
       void *first = malloc(end - offset);
       if (first) {
@@ -4613,8 +4637,10 @@ bi_compile_variant(nir_shader *nir,
          *info = info_before;
          binary->size = offset;
          bi_context *other =
-            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 1);
-         if (other->spills + other->fills < ctx->spills + ctx->fills) {
+            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 1,
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0);
+         if (!other->g2_lcra_gave_up &&
+             other->spills + other->fills < ctx->spills + ctx->fills) {
             ralloc_free(ctx);
             ctx = other;
          } else {
