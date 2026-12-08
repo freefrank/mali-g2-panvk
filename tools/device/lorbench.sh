@@ -39,7 +39,7 @@ minavail=${LOR_MIN_AVAIL_KB:-1500000}
 GD=/sys/class/devfreq/gpufreq_core; omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
 sh $R/pinfreq.sh 979200000 $((300 + warm + samp)) > /dev/null 2>&1 &
 pin=$!
-t=0; log=; map=; mapts=; killed=; k=0; fs=0; fn=0
+t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; fs=0; fn=0
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   g=0; [ -n "$pid" ] && g=$(awk -v p=$pid '$1 == p { print $2 }' /proc/xgpu/gpu_memory)
@@ -53,14 +53,23 @@ while [ $t -lt $((300 + warm + samp)) ]; do
     if [ -n "$m" ]; then
       map=$(echo "$m" | sed 's/.*scene load: map \([^ ]*\).*/\1/'); mapts=$(echo "$m" | sed 's/^\[ *\([0-9.]*\).*/\1/')
       screencap -p $out/$label-map.png
-    elif [ $t -ge 20 ] && [ $((t % 6)) = 0 ]; then
-      # A short keyevent is missed (down and up land in one frame), so hold the key. X is B
-      # (skips the update prompt at launch), Enter is START (title screen), Z is A (menu, save
-      # slot); see keyboard_map in LOR's settings.ini.
-      k=$((k + 1))
-      if [ $k = 1 ]; then input keyevent --longpress KEYCODE_X
-      elif [ $((k % 3)) = 2 ]; then input keyevent --longpress KEYCODE_ENTER
-      else input keyevent --longpress KEYCODE_Z; fi
+    elif grep -q 'update check: .* opened' $log; then
+      # A confirm key landed on the update prompt and opened the browser: drop this run.
+      killed="update prompt accepted t=$t"; break
+    else
+      # Keys go by the log's clock (seconds since LOR started). A short keyevent is missed (down
+      # and up land in one frame), so hold the key. X is B: until 48 s it dismisses the update
+      # prompt, which shows up once the online check returns (~30 s) and swallows other keys.
+      # Then Enter is START (title screen) and Z is A (menu, save slot); see keyboard_map in
+      # LOR's settings.ini.
+      lt=$(tail -1 $log | sed 's/^\[ *\([0-9]*\).*/\1/'); lt=${lt:-0}
+      case "$lt" in *[!0-9]*) lt=0;; esac
+      if [ $lt -ge 24 ] && [ $((lt - lastkey)) -ge 6 ]; then
+        lastkey=$lt; k=$((k + 1))
+        if [ $lt -lt 48 ]; then input keyevent --longpress KEYCODE_X; kb=$((kb + 1))
+        elif [ $(((k - kb) % 3)) = 1 ]; then input keyevent --longpress KEYCODE_ENTER
+        else input keyevent --longpress KEYCODE_Z; fi
+      fi
     fi
   fi
   if [ -n "$mapts" ]; then
