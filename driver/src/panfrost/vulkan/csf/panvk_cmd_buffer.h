@@ -242,6 +242,11 @@ struct panvk_cs_deps {
       struct cs_index cond_value;
    } dst[PANVK_SUBQUEUE_COUNT];
 
+   /* Scoreboards a subqueue's barrier signal waits on asynchronously
+    * (PANVK_G2_IRD bit 4), instead of waiting for them in the command stream
+    * first. */
+   uint32_t g2_signal_defer_sb[PANVK_SUBQUEUE_COUNT];
+
    struct panvk_cs_crc_deps crc;
 };
 

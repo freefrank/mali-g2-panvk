@@ -358,13 +358,16 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
  * draining in the command stream, when it is the only fragment job since the
  * last drain or writeback wait (the wait is only known to order a job after
  * its direct predecessor). */
+/* Bit 4 (with bit 1): such barriers are relaxed too when other subqueues
+ * wait on the fragment subqueue; their signal is deferred on the fragment
+ * iterators instead of draining first. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 11)
 
 unsigned
 panvk_per_arch(g2_ird_mode)(void)
 {
    unsigned mode = debug_get_option_g2_ird();
-   if (mode & 12)
+   if (mode & 28)
       mode |= 2;
    if (mode & 2)
       mode |= 1;
@@ -1045,7 +1048,7 @@ g2_quiet_record(struct panvk_cmd_buffer *cmdbuf,
 
       if (signaled & BITFIELD_BIT(j)) {
          q->point[j] = cmdbuf->state.cs[j].relative_sync_point;
-         q->sb[j] = deps->src[j].wait_sb_mask;
+         q->sb[j] = deps->src[j].wait_sb_mask | deps->g2_signal_defer_sb[j];
          q->flush[j] = deps->src[j].cache_flush;
          keep = true;
       } else if (plan->start[j] && plan->start[j] == q->pos[j]) {
@@ -1162,12 +1165,18 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          struct cs_index sync_addr = cs_scratch_reg64(b, 0);
          struct cs_index add_val = cs_scratch_reg64(b, 2);
 
-         assert(deps.src[i].wait_sb_mask);
+         struct cs_async_op signal_async = cs_now();
 
 #if PAN_ARCH == 15
+         if (deps.g2_signal_defer_sb[i])
+            signal_async = cs_defer(deps.g2_signal_defer_sb[i], SB_ID(DEFERRED_SYNC));
+         assert(deps.src[i].wait_sb_mask || deps.g2_signal_defer_sb[i]);
+
          /* The signal covers the waits it deferred. */
          if (g2_plan.defer && cmdbuf->state.g2_lazy.mask[i])
             panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, i);
+#else
+         assert(deps.src[i].wait_sb_mask);
 #endif
          cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
                       offsetof(struct panvk_cs_subqueue_context, syncobjs));
@@ -1175,7 +1184,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
                       sizeof(struct panvk_cs_sync64) * i);
          cs_move64_to(b, add_val, 1);
          panvk_instr_sync64_add(cmdbuf, i, true, MALI_CS_SYNC_SCOPE_CSG,
-                                add_val, sync_addr, cs_now());
+                                add_val, sync_addr, signal_async);
          ++cs_state->relative_sync_point;
 #if PAN_ARCH == 15
          g2_signaled |= BITFIELD_BIT(i);
@@ -1330,6 +1339,16 @@ g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
        flush->lsc != MALI_CS_FLUSH_MODE_NONE || g2_barrier_touches_host(info))
       keep = PANVK_G2_REC_IRD_KEEP_OTHER;
 
+   /* Bit 4: other subqueues waiting on this one don't need the fragment
+    * subqueue to drain either. Its signal for them waits for the fragment
+    * iterators asynchronously, and IRD still orders the fragment jobs. */
+   bool defer_signal = false;
+   if (keep == PANVK_G2_REC_IRD_KEEP_WAITER && !ird->need_drain &&
+       (panvk_per_arch(g2_ird_mode)() & 16)) {
+      keep = PANVK_G2_REC_IRD_RELAX;
+      defer_signal = true;
+   }
+
    panvk_g2_rec_stat(keep);
    if (keep != PANVK_G2_REC_IRD_RELAX) {
       ird->need_drain = false;
@@ -1338,6 +1357,8 @@ g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
       return;
    }
 
+   if (defer_signal)
+      deps->g2_signal_defer_sb[frag] = deps->src[frag].wait_sb_mask & iters;
    deps->src[frag].wait_sb_mask &= ~iters;
    deps->src[frag].cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
    deps->dst[frag].wait_subqueue_mask &= ~BITFIELD_BIT(frag);
