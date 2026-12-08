@@ -22,6 +22,10 @@ struct pan_model;
 
 uint32_t pan_get_compiler_flags(unsigned arch);
 
+/* Values of this fork's compiler options (PAN_G2_*) that change the generated
+ * code, for the shader cache keys. */
+uint32_t pan_g2_compiler_key(void);
+
 bool pan_will_dump_shaders(unsigned arch);
 bool pan_want_debug_info(unsigned arch);
 bool pan_use_kraid(unsigned arch, mesa_shader_stage stage, bool internal);

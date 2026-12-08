@@ -233,6 +233,9 @@ pan_nir_def_as_add_imm(nir_def *def, uint8_t imm_bits, bool imm_sign)
 
 bool pan_nir_lower_bool_to_bitsize(nir_shader *shader);
 
+unsigned pan_g2_uniform_if_min(void);
+bool pan_nir_keep_uniform_ifs(nir_shader *nir);
+
 bool pan_nir_lower_vertex_id(nir_shader *shader);
 
 bool pan_nir_lower_image_ms(nir_shader *shader);

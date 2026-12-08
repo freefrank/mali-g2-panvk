@@ -10,6 +10,7 @@
 #include "panfrost/compiler/pan_compiler.h"
 #include "panfrost/compiler/pan_nir.h"
 #include "util/perf/cpu_trace.h"
+#include "util/u_debug.h"
 
 #include "panfrost/model/pan_model.h"
 #include "valhall/valhall.h"
@@ -230,6 +231,80 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    return bytes <= combined_align;
 }
 
+/* PAN_G2_UNIFORM_IF=N: ifs whose condition is uniform and whose branches
+ * hold at least N instructions stay branches instead of being flattened into
+ * selects, so a warp only runs the side it takes. 0 (default) keeps the
+ * normal peephole_select limits. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_uniform_if, "PAN_G2_UNIFORM_IF", 0)
+
+unsigned
+pan_g2_uniform_if_min(void)
+{
+   return debug_get_option_g2_uniform_if();
+}
+
+static unsigned
+g2_cf_list_size(struct exec_list *list)
+{
+   unsigned n = 0;
+
+   foreach_list_typed(nir_cf_node, node, node, list) {
+      switch (node->type) {
+      case nir_cf_node_block:
+         nir_foreach_instr(instr, nir_cf_node_as_block(node)) {
+            if (instr->type == nir_instr_type_alu ||
+                instr->type == nir_instr_type_intrinsic ||
+                instr->type == nir_instr_type_tex)
+               n++;
+         }
+         break;
+      case nir_cf_node_if: {
+         nir_if *nif = nir_cf_node_as_if(node);
+         n += g2_cf_list_size(&nif->then_list) +
+              g2_cf_list_size(&nif->else_list);
+         break;
+      }
+      case nir_cf_node_loop:
+         n += g2_cf_list_size(&nir_cf_node_as_loop(node)->body);
+         break;
+      default:
+         break;
+      }
+   }
+
+   return n;
+}
+
+/* Marks the ifs PAN_G2_UNIFORM_IF keeps as branches. Run it right before
+ * nir_opt_peephole_select. */
+bool
+pan_nir_keep_uniform_ifs(nir_shader *nir)
+{
+   unsigned min = pan_g2_uniform_if_min();
+
+   if (!min)
+      return false;
+
+   nir_divergence_analysis(nir);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_if *nif = nir_block_get_following_if(block);
+
+         if (!nif || nif->control != nir_selection_control_none ||
+             nif->condition.ssa->divergent)
+            continue;
+
+         if (g2_cf_list_size(&nif->then_list) +
+             g2_cf_list_size(&nif->else_list) >= min)
+            nif->control = nir_selection_control_dont_flatten;
+      }
+   }
+
+   /* Only the if control hints change. */
+   return false;
+}
+
 static void
 bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
 {
@@ -263,6 +338,7 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
 
+      pan_nir_keep_uniform_ifs(nir);
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
          .expensive_alu_ok = true,

@@ -785,6 +785,7 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_cse);
 
+      pan_nir_keep_uniform_ifs(nir);
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = 64,
          .expensive_alu_ok = true,

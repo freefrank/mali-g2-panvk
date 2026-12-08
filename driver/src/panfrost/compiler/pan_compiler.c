@@ -112,6 +112,12 @@ pan_get_compiler_flags(unsigned arch)
    }
 }
 
+uint32_t
+pan_g2_compiler_key(void)
+{
+   return MIN2(pan_g2_uniform_if_min(), 0xffff);
+}
+
 const nir_shader_compiler_options *
 pan_get_nir_shader_compiler_options(unsigned arch,
                                     mesa_shader_stage stage,

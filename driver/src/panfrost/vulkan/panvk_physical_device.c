@@ -11,8 +11,12 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdio.h>
+#include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include "util/detect_os.h"
 #include "util/u_debug.h"
 #include "util/disk_cache.h"
 #include "util/os_misc.h"
@@ -147,6 +151,43 @@ get_drm_device_ids(struct panvk_physical_device *device,
    return VK_SUCCESS;
 }
 
+#if defined(ENABLE_SHADER_CACHE) && DETECT_OS_ANDROID
+/* Android apps have no HOME, and Mesa keeps the disk cache off there, so
+ * every launch recompiled every pipeline the app's own VkPipelineCache
+ * missed. Point the disk cache at the app's private cache directory (from
+ * the process name), which enables it there. MESA_SHADER_CACHE_DISABLE and
+ * MESA_SHADER_CACHE_DIR (env or mesa.* property) still take precedence. */
+static void
+panvk_android_set_disk_cache_dir(void)
+{
+   char name[256] = {0};
+   FILE *f = fopen("/proc/self/cmdline", "rb");
+
+   if (!f)
+      return;
+   size_t n = fread(name, 1, sizeof(name) - 1, f);
+   fclose(f);
+   name[n] = '\0';
+
+   char *colon = strchr(name, ':');
+   if (colon)
+      *colon = '\0';
+   if (!name[0] || strchr(name, '/'))
+      return;
+
+   const char *roots[] = {"/data/user/0", "/data/data"};
+   for (unsigned i = 0; i < ARRAY_SIZE(roots); i++) {
+      char dir[512];
+
+      snprintf(dir, sizeof(dir), "%s/%s/cache", roots[i], name);
+      if (access(dir, W_OK | X_OK) == 0) {
+         disk_cache_set_default_dir(dir);
+         return;
+      }
+   }
+}
+#endif
+
 static void
 init_shader_caches(struct panvk_physical_device *device,
                    const struct panvk_instance *instance)
@@ -159,6 +200,10 @@ init_shader_caches(struct panvk_physical_device *device,
 
    _mesa_blake3_update(&blake3_ctx, &device->kmod.dev->props.gpu_id,
                      sizeof(device->kmod.dev->props.gpu_id));
+
+   const uint32_t g2_key = pan_g2_compiler_key();
+   if (g2_key)
+      _mesa_blake3_update(&blake3_ctx, &g2_key, sizeof(g2_key));
 
    unsigned char blake3[BLAKE3_KEY_LEN];
    _mesa_blake3_final(&blake3_ctx, blake3);
@@ -177,7 +222,11 @@ init_shader_caches(struct panvk_physical_device *device,
    char timestamp[BLAKE3_HEX_LEN];
    _mesa_blake3_format(timestamp, instance->driver_build_sha);
 
-   const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id));
+#if DETECT_OS_ANDROID
+   panvk_android_set_disk_cache_dir();
+#endif
+   const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id)) |
+                                 (uint64_t)pan_g2_compiler_key() << 32;
    device->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
 #endif
 }
