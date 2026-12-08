@@ -600,6 +600,19 @@ struct panvk_cmd_buffer {
          struct panvk_cache_flush_info flush[PANVK_SUBQUEUE_COUNT];
       } g2_last_barrier;
 
+      /* PANVK_G2_QUIET_SKIP. Per subqueue: the builder position after the
+       * last barrier, if nothing but barrier waits was emitted on it since
+       * its last signal (0 otherwise), that signal's sync point, and the
+       * scoreboard wait and cache flush that came before it. waited[i][j] is
+       * the highest sync point of j that i has waited for. */
+      struct {
+         uintptr_t pos[PANVK_SUBQUEUE_COUNT];
+         int32_t point[PANVK_SUBQUEUE_COUNT];
+         uint32_t sb[PANVK_SUBQUEUE_COUNT];
+         struct panvk_cache_flush_info flush[PANVK_SUBQUEUE_COUNT];
+         int32_t waited[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+      } g2_quiet;
+
       /* Cross-subqueue waits that barriers deferred (PANVK_G2_LAZY_WAITS):
        * per waiting subqueue, the source subqueues, their relative sync
        * points at the barrier and the cache flush to redo after waiting.
@@ -620,6 +633,9 @@ struct panvk_cmd_buffer {
          /* Fragment shaders with storage writes recorded before / after the
           * last barrier the vertex/tiler wait was deferred at. */
          bool fs_storage_before, fs_storage_after;
+         /* PANVK_G2_QUIET_SKIP deferred vertex/tiler waits, which a render
+          * pass has to emit before it starts. */
+         bool vt_any;
       } g2_lazy;
 
       struct panvk_cond_render_state cond_render;

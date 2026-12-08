@@ -120,6 +120,9 @@ flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
 
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++)
       cmdbuf->state.cs[i].relative_sync_point = 0;
+#if PAN_ARCH == 15
+   memset(&cmdbuf->state.g2_quiet, 0, sizeof(cmdbuf->state.g2_quiet));
+#endif
 }
 
 static void
@@ -309,6 +312,11 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_vt_no_frag_wait, "PANVK_G2_VT_NO_FRAG_WAIT", false
  * subqueue instead of an explicit FLUSH_CACHE2 and wait at each barrier. */
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_frag_implicit_inv, "PANVK_G2_FRAG_IMPLICIT_INV", false)
+/* MEMORY_READ/MEMORY_WRITE only cover host accesses when the barrier's stage masks include
+ * HOST. Expanding them with the host stage regardless turns every global ALL_COMMANDS barrier
+ * into an L2 clean+invalidate on each subqueue. Host writes made before a submission are
+ * covered by the clean+invalidate that ends the previous one. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_host_access_by_stage, "PANVK_G2_HOST_BY_STAGE", false)
 /* Skip a cache flush a back-to-back barrier repeats on a subqueue that has no
  * new work to wait for. */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_flush_dedup, "PANVK_G2_FLUSH_DEDUP", false)
@@ -323,6 +331,13 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip_pairs, "PANVK_G2_BARRIER_SKIP_PAIRS", 
  * the vertex/tiler wait on the fragment subqueue until a draw could observe
  * fragment output (see panvk_cmd_buffer.h, g2_lazy). */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_lazy_waits, "PANVK_G2_LAZY_WAITS", false)
+/* Bit 0: a source subqueue with no work since its last barrier signal does
+ * not signal again; its waiters wait for that signal and for what it had
+ * waited for, unless they already have (see panvk_cmd_buffer.h, g2_quiet).
+ * Bit 1 as well: pipeline barriers leave their waits pending (g2_lazy) until
+ * the waiting subqueue records anything or signals, or for the vertex/tiler
+ * subqueue a render pass starts. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 0)
 #endif
 
 static void
@@ -443,13 +458,22 @@ add_memory_dependency(struct panvk_cache_flush_info *cache_flush,
 static void
 collect_cache_flush_info(enum panvk_subqueue_id subqueue,
                          struct panvk_cache_flush_info *cache_flush,
-                         VkAccessFlags2 src_access, VkAccessFlags2 dst_access)
+                         struct panvk_sync_scope src, struct panvk_sync_scope dst)
 {
    /* limit access to the subqueue and host */
-   const VkPipelineStageFlags2 subqueue_stages =
-      panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
-   src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
-   dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
+   VkPipelineStageFlags2 src_host = VK_PIPELINE_STAGE_2_HOST_BIT;
+   VkPipelineStageFlags2 dst_host = VK_PIPELINE_STAGE_2_HOST_BIT;
+#if PAN_ARCH == 15
+   if (debug_get_option_g2_host_access_by_stage()) {
+      src_host &= src.stages;
+      dst_host &= dst.stages;
+   }
+#endif
+   const VkPipelineStageFlags2 subqueue_stages = panvk_get_subqueue_stages(subqueue);
+   VkAccessFlags2 src_access =
+      vk_filter_src_access_flags2(subqueue_stages | src_host, src.access);
+   VkAccessFlags2 dst_access =
+      vk_filter_dst_access_flags2(subqueue_stages | dst_host, dst.access);
 
 #if PAN_ARCH == 15
    /* RUN_FRAGMENT invalidates the read-only L1 caches itself since v13, so
@@ -518,8 +542,7 @@ collect_cs_deps(struct panvk_cmd_buffer *cmdbuf, const VkDependencyInfo *info,
          deps->src[i].wait_sb_mask |= dev->csf.sb.all_iters_mask;
       }
 
-      collect_cache_flush_info(i, &deps->src[i].cache_flush, src.access,
-                               dst.access);
+      collect_cache_flush_info(i, &deps->src[i].cache_flush, src, dst);
 
       deps->dst[i].wait_subqueue_mask |= wait_masks[i];
    }
@@ -746,6 +769,8 @@ panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
    const bool suppress = lazy->suppress;
 
    lazy->mask[i] = 0;
+   if (i == PANVK_SUBQUEUE_VERTEX_TILER)
+      lazy->vt_any = false;
    lazy->suppress = true;
 
    u_foreach_bit(j, mask) {
@@ -817,6 +842,162 @@ g2_defer_waits(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps)
       }
    }
 }
+
+struct g2_quiet_plan {
+   bool on, defer;
+   uint32_t quiet;
+   uintptr_t start[PANVK_SUBQUEUE_COUNT];
+   int32_t extra[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+};
+
+static void
+g2_quiet_need(const __typeof__(((struct panvk_cmd_buffer *)0)->state.g2_quiet) *q,
+              const struct panvk_cs_deps *deps, struct g2_quiet_plan *plan,
+              uint32_t i, uint32_t x, int32_t point)
+{
+   if (x == i || point <= 0 || q->waited[i][x] >= point)
+      return;
+   /* It signals now and i waits for that newer point anyway. */
+   if (deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(x))
+      return;
+   plan->extra[i][x] = MAX2(plan->extra[i][x], point);
+}
+
+/* Called once the waits are normalized. Takes quiet sources out of the
+ * barrier and lists the older sync points their waiters need instead. */
+static void
+g2_quiet_prepare(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps,
+                 struct g2_quiet_plan *plan)
+{
+   __typeof__(cmdbuf->state.g2_quiet) *q = &cmdbuf->state.g2_quiet;
+
+   memset(plan, 0, sizeof(*plan));
+   if (!debug_get_option_g2_quiet_skip())
+      return;
+
+   bool usable = !debug_get_option_g2_lazy_waits();
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (deps->dst[i].conditional)
+         usable = false;
+   }
+   if (!usable) {
+      memset(q, 0, sizeof(*q));
+      return;
+   }
+
+   plan->on = true;
+   plan->defer = debug_get_option_g2_quiet_skip() & 2;
+   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+      plan->start[j] = g2_cs_pos(&cmdbuf->state.cs[j].builder);
+      if (q->pos[j] && plan->start[j] == q->pos[j] &&
+          q->point[j] == cmdbuf->state.cs[j].relative_sync_point &&
+          !(deps->src[j].wait_sb_mask & ~q->sb[j]) &&
+          g2_flush_covered(&deps->src[j].cache_flush, &q->flush[j]))
+         plan->quiet |= BITFIELD_BIT(j);
+   }
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      uint32_t from_quiet = deps->dst[i].wait_subqueue_mask & plan->quiet;
+
+      deps->dst[i].wait_subqueue_mask &= ~plan->quiet;
+      u_foreach_bit(j, from_quiet) {
+         g2_quiet_need(q, deps, plan, i, j, q->point[j]);
+         for (uint32_t k = 0; k < PANVK_SUBQUEUE_COUNT; k++)
+            g2_quiet_need(q, deps, plan, i, k, q->waited[j][k]);
+      }
+   }
+
+   u_foreach_bit(j, plan->quiet) {
+      deps->src[j].wait_sb_mask = 0;
+      deps->src[j].cache_flush = (struct panvk_cache_flush_info){0};
+   }
+}
+
+static void
+g2_quiet_emit_extra(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
+                    const struct g2_quiet_plan *plan, uint32_t i,
+                    struct cs_index tmp_regs)
+{
+   for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++) {
+      if (!plan->extra[i][x])
+         continue;
+
+      struct cs_index sync_addr = cs_reg64(b, tmp_regs.reg);
+      struct cs_index wait_val = cs_reg64(b, tmp_regs.reg + 2);
+
+      cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
+      cs_add_imm64(b, sync_addr, sync_addr, sizeof(struct panvk_cs_sync64) * x);
+      cs_add_imm64(b, wait_val, cs_progress_seqno_reg(b, x),
+                   plan->extra[i][x]);
+      panvk_instr_sync64_wait(cmdbuf, i, false, MALI_CS_CONDITION_GREATER,
+                              wait_val, sync_addr);
+   }
+}
+
+static bool
+g2_quiet_defer(struct panvk_cmd_buffer *cmdbuf,
+               const struct panvk_cs_deps *deps,
+               const struct g2_quiet_plan *plan, uint32_t i)
+{
+   __typeof__(cmdbuf->state.g2_lazy) *lazy = &cmdbuf->state.g2_lazy;
+
+   if (!plan->defer || !lazy->allow ||
+       (i == PANVK_SUBQUEUE_VERTEX_TILER && lazy->in_render))
+      return false;
+
+   for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++) {
+      int32_t point = plan->extra[i][x];
+
+      if (deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(x))
+         point = cmdbuf->state.cs[x].relative_sync_point;
+      if (!point)
+         continue;
+
+      if (lazy->mask[i] & BITFIELD_BIT(x))
+         point = MAX2(point, lazy->sync_point[i][x]);
+      lazy->sync_point[i][x] = point;
+      lazy->mask[i] |= BITFIELD_BIT(x);
+      if (i == PANVK_SUBQUEUE_VERTEX_TILER)
+         lazy->vt_any = true;
+   }
+
+   return true;
+}
+
+static void
+g2_quiet_record(struct panvk_cmd_buffer *cmdbuf,
+                const struct panvk_cs_deps *deps,
+                const struct g2_quiet_plan *plan, uint32_t signaled)
+{
+   __typeof__(cmdbuf->state.g2_quiet) *q = &cmdbuf->state.g2_quiet;
+
+   if (!plan->on)
+      return;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      u_foreach_bit(x, deps->dst[i].wait_subqueue_mask)
+         q->waited[i][x] = cmdbuf->state.cs[x].relative_sync_point;
+      for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++)
+         q->waited[i][x] = MAX2(q->waited[i][x], plan->extra[i][x]);
+   }
+
+   for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
+      bool keep = false;
+
+      if (signaled & BITFIELD_BIT(j)) {
+         q->point[j] = cmdbuf->state.cs[j].relative_sync_point;
+         q->sb[j] = deps->src[j].wait_sb_mask;
+         q->flush[j] = deps->src[j].cache_flush;
+         keep = true;
+      } else if (plan->start[j] && plan->start[j] == q->pos[j]) {
+         /* Only barrier work since the last record. */
+         keep = true;
+      }
+
+      q->pos[j] = keep ? g2_cs_pos(&cmdbuf->state.cs[j].builder) : 0;
+   }
+}
 #endif
 
 static void
@@ -842,6 +1023,28 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
           !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))
          utrace_subqueue_mask |= BITFIELD_BIT(i);
    }
+
+#if PAN_ARCH == 15
+   struct g2_quiet_plan g2_plan;
+   uint32_t g2_signaled = 0;
+
+   g2_quiet_prepare(cmdbuf, &deps, &g2_plan);
+   if (g2_plan.on) {
+      wait_subqueue_mask = 0;
+      utrace_subqueue_mask = 0;
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         bool extra = false;
+
+         for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++)
+            extra |= g2_plan.extra[i][x] != 0;
+
+         wait_subqueue_mask |= deps.dst[i].wait_subqueue_mask;
+         if (deps.src[i].wait_sb_mask || deps.dst[i].wait_subqueue_mask ||
+             extra || !panvk_cache_flush_is_nop(&deps.src[i].cache_flush))
+            utrace_subqueue_mask |= BITFIELD_BIT(i);
+      }
+   }
+#endif
 
    u_foreach_bit(i, utrace_subqueue_mask)
       panvk_per_arch(panvk_instr_begin_work)(i, cmdbuf,
@@ -903,6 +1106,11 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 
          assert(deps.src[i].wait_sb_mask);
 
+#if PAN_ARCH == 15
+         /* The signal covers the waits it deferred. */
+         if (g2_plan.defer && cmdbuf->state.g2_lazy.mask[i])
+            panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, i);
+#endif
          cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
                       offsetof(struct panvk_cs_subqueue_context, syncobjs));
          cs_add_imm64(b, sync_addr, sync_addr,
@@ -911,6 +1119,9 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          panvk_instr_sync64_add(cmdbuf, i, true, MALI_CS_SYNC_SCOPE_CSG,
                                 add_val, sync_addr, cs_now());
          ++cs_state->relative_sync_point;
+#if PAN_ARCH == 15
+         g2_signaled |= BITFIELD_BIT(i);
+#endif
       }
    }
 
@@ -929,7 +1140,15 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
          cs_if(b, deps.dst[i].cond, deps.dst[i].cond_value)
             emit_barrier_insert_waits(b, cmdbuf, &deps, i, tmp_regs);
       } else {
+#if PAN_ARCH == 15
+         if (g2_quiet_defer(cmdbuf, &deps, &g2_plan, i))
+            continue;
+#endif
          emit_barrier_insert_waits(b, cmdbuf, &deps, i, tmp_regs);
+#if PAN_ARCH == 15
+         if (g2_plan.on)
+            g2_quiet_emit_extra(b, cmdbuf, &g2_plan, i, tmp_regs);
+#endif
       }
    }
 
@@ -946,6 +1165,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 #if PAN_ARCH == 15
    if (debug_get_option_g2_flush_dedup())
       g2_record_barrier(cmdbuf, &deps, g2_adjacent);
+   g2_quiet_record(cmdbuf, &deps, &g2_plan, g2_signaled);
    cmdbuf->state.g2_lazy.suppress = g2_suppress;
 #endif
 }

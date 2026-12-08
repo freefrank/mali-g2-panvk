@@ -3963,6 +3963,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 15
    /* Until the pass ends, the draw path decides when the vertex/tiler
     * subqueue emits barrier waits it deferred. */
+   if (cmdbuf->state.g2_lazy.vt_any)
+      panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
    cmdbuf->state.g2_lazy.in_render = true;
 #endif
    if (panvk_g2_diagnostics) {
