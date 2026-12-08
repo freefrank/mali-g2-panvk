@@ -132,6 +132,11 @@ Policy marker: biblioklept
   - 回归 36/36（IRD=3，exp14、exp15）。TOTK 截图正常。
 - **TOTK 结果**：每秒约 4200 个 pass、1.1 万次屏障。能放宽的屏障约 1 万次/s，保留的约 2600 次/s（有别的队列等 FRAG）、290 次/s（其他）。但**每个 pass 的目标都和前一个不同**（`pass=same0/diff4220`），所以写后读安全的 IRD=3 等于把排空挪到下一个 pass 开头，帧率 22.0 对 21.7–22.2，没有收益。不检查目标的 IRD=7 也只有 22.3–22.4。
 - **`BARRIER_SKIP=2` 的 24 fps 不是 IRD 能拿到的上界**：skip 后的修正循环会把等 FRAG 的 VT、计算等待一起去掉（recstat 里 x01 从 1600/s 降到 0，x21 从 2050/s 降到 465/s），这部分不安全。IRD=1 + skip=2 是 23.6–23.7，单 skip=2 是 23.9，IRD 本身约 1% 开销。
+- **位 3：IRD tile writeback wait 代替排空**（exp17/18，`PANVK_G2_IRD=11`）：目标不同、且上次排空或 writeback wait 之后只有一个片元任务在途的 pass，设 FLAGS_3 的 `IRD tile writeback wait`，不在命令流里排空；其余情况照常排空。exp18 加了“一个任务”的限制（只验证过它能让任务等直接前驱）。
+  - `vulkan_ird` 模式 0/1/2（2 是屏障前有两个任务在途）在 work=64/512 下全部 bad=0；IRD=7 在模式 1、2 都错。vendor 在模式 2 正确。回归 36/36（exp17、exp18）。TOTK 截图正常。
+  - passlat（64×64，每 pass µs，IRD 0→11）：附件屏障 9.85→5.57（vendor 约 6.6），TOTK 屏障加 LOAD 17.91→11.46，只有 LOAD 的内部 preload 屏障 11.97→6.78，LOR 型屏障 14.10→14.17（不变），无屏障 5.53→5.61（位 0 约 1.5%）。
+  - TOTK：irdstat `wb` 约 2700/s，`diff`=0。exp17 三对交替 22.40/22.43/22.66 对 22.08/22.14/22.04（+1.9%），exp18 两对 21.97/22.66 对 21.96/22.00。
+  - 仍默认关：LOR 真实场景还没测（需要人进地图）。LOR 测完没有退化，就可以把默认值改成 11。
 
 ## 3. 3 倍差距目前的结论
 
@@ -180,7 +185,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_QUIET_SKIP` | 默认 3。位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前；VT 只等 FRAG 时按 LAZY_WAITS 的规则，等别的队列时在进入渲染通道前发出 |
 | `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
-| `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3 目标不同时用 IRD tile writeback wait 代替排空（试验中）。见 2.7，默认关 |
+| `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空，各项测试正确、TOTK 约 +2%，待 LOR 验证。见 2.7，默认关 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
