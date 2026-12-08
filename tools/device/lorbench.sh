@@ -3,6 +3,7 @@
 # directory, starts LOR, holds Enter / Z until the save loads (runtime log shows map=...), waits
 # warm_s, then reads FPS from the log's frame= counters over samp_s and stops the app.
 # usage: su -c sh lorbench.sh <label> <tag> [warm_s] [samp_s] [prop=val ...]
+#   tag: drv/<tag>, "orig" (the library LOR shipped with) or "vendor" (system driver).
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
 # Output line: label tag map fps frames secs gpu_mhz; log and screenshot in Download/panvk-lor/.
 export PATH=/system/bin:/system/xbin
@@ -19,13 +20,24 @@ mkdir -p $out
 dd=$(grep -ho 'LO_CUSTOM_DRIVER_DIR=[^ ]*' $(ls -t $LD/runtime-*.log | head -3) | head -1 | sed 's/.*=//; s#/$##')
 dd=${dd:-/data/user/0/$P/files/gpu_driver/panvk-mali-g2-vtnowait-8a1dd93-cd5aea84}
 [ -e $R/lor-orig.so ] || cp $dd/libvulkan_panfrost.so $R/lor-orig.so
-if [ $tag = orig ]; then src=$R/lor-orig.so; else src=$R/drv/$tag/libvulkan_panfrost.so; fi
-if ! cmp -s $src $dd/libvulkan_panfrost.so; then
-  cp $src $dd/libvulkan_panfrost.so
-fi
 u=$(stat -c %u /data/data/$P)
-chown $u:$u $dd/libvulkan_panfrost.so; chmod 600 $dd/libvulkan_panfrost.so
-chcon $(stat -c %C /data/data/$P/files) $dd/libvulkan_panfrost.so
+# tag "vendor": select LOR's "System GPU driver" (empty "selected" in shared_prefs/gpu_driver.xml)
+# for this run; the preference file is restored afterwards.
+GP=/data/data/$P/shared_prefs/gpu_driver.xml
+if [ $tag = vendor ]; then
+  am force-stop $P
+  cp -p $GP $R/lor-gpu_driver.xml.bak
+  # Rewrite in place (cat >) so the file keeps the app's owner and SELinux label.
+  sed 's#<string name="selected">[^<]*</string>#<string name="selected"></string>#' $R/lor-gpu_driver.xml.bak > $R/lor-gpu_driver.xml.new
+  cat $R/lor-gpu_driver.xml.new > $GP; rm -f $R/lor-gpu_driver.xml.new
+else
+  if [ $tag = orig ]; then src=$R/lor-orig.so; else src=$R/drv/$tag/libvulkan_panfrost.so; fi
+  if ! cmp -s $src $dd/libvulkan_panfrost.so; then
+    cp $src $dd/libvulkan_panfrost.so
+  fi
+  chown $u:$u $dd/libvulkan_panfrost.so; chmod 600 $dd/libvulkan_panfrost.so
+  chcon $(stat -c %C /data/data/$P/files) $dd/libvulkan_panfrost.so
+fi
 for p in "$@"; do setprop ${p%%=*} ${p#*=}; done
 input keyevent KEYCODE_WAKEUP
 am force-stop $P
@@ -40,7 +52,7 @@ minavail=${LOR_MIN_AVAIL_KB:-1500000}
 GD=/sys/class/devfreq/gpufreq_core; omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
 sh $R/pinfreq.sh 979200000 $((300 + warm + samp)) > /dev/null 2>&1 &
 pin=$!
-t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0
+t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; u0=; u1=; up0=; up1=; cnt=
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   g=0; [ -n "$pid" ] && g=$(awk -v p=$pid '$1 == p { print $2 }' /proc/xgpu/gpu_memory)
@@ -81,14 +93,28 @@ while [ $t -lt $((300 + warm + samp)) ]; do
   fi
   if [ -n "$mapts" ]; then
     now=$(tail -1 $log | sed 's/^\[ *\([0-9.]*\).*/\1/')
-    awk -v n=$now -v m=$mapts -v w=$warm -v s=$samp 'BEGIN { exit !(n >= m + w && n <= m + w + s) }' &&
-      { fs=$((fs + $(cat $F) / 1000000)); fn=$((fn + 1)); }
+    if awk -v n=$now -v m=$mapts -v w=$warm -v s=$samp 'BEGIN { exit !(n >= m + w && n <= m + w + s) }'; then
+      fs=$((fs + $(cat $F) / 1000000)); fn=$((fn + 1))
+      # gpufreq_usage: per-frequency counters; the pinned 979.2 MHz row over the sample window,
+      # against /proc/uptime, gives the GPU busy share if the counter is busy time in ms.
+      u=$(awk '$1 == 979200 { print $2 }' $GD/gpufreq_usage); up=$(cut -d' ' -f1 /proc/uptime)
+      [ -z "$u0" ] && { u0=$u; up0=$up; }
+      u1=$u; up1=$up
+      # LOR_CNT=1: one hardware counter capture (~6 s) 10 s into the sample window.
+      if [ "${LOR_CNT:-0}" = 1 ] && [ -z "$cnt" ] &&
+         awk -v a=$up -v b=$up0 'BEGIN { exit !(a - b >= 10) }'; then
+        cnt=1; $R/bin/counter_percore > $out/$label-cnt.json 2> $out/$label-cnt.err &
+      fi
+    fi
     awk -v n=$now -v m=$mapts -v w=$warm -v s=$samp 'BEGIN { exit !(n > m + w + s + 10) }' && break
   fi
   sleep 1; t=$((t + 1))
 done
 screencap -p $out/$label-end.png
 am force-stop $P
+if [ $tag = vendor ] && [ -s $R/lor-gpu_driver.xml.bak ]; then
+  cat $R/lor-gpu_driver.xml.bak > $GP; rm -f $R/lor-gpu_driver.xml.bak
+fi
 kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
 for p in "$@"; do setprop ${p%%=*} ""; done
 [ -n "$log" ] && cp $log $out/$label.log
@@ -98,4 +124,6 @@ if [ -n "$mapts" ]; then
     awk -v a=$mapts -v w=$warm -v s=$samp '$1 >= a + w && $1 <= a + w + s { if (!n) { t0 = $1; f0 = $2 } t1 = $1; f1 = $2; n++ }
       END { if (n > 1 && t1 > t0) printf "fps=%.2f frames=%d secs=%.1f", (f1 - f0) / (t1 - t0), f1 - f0, t1 - t0; else print "fps=none" }')
 fi
-echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) ${killed:+KILLED $killed}"
+busy=-
+[ -n "$u0" ] && busy=$(awk -v a=$u0 -v b=$u1 -v s=$up0 -v e=$up1 'BEGIN { if (e > s) printf "%.1f%%", (b - a) / ((e - s) * 1000) * 100; else print "-" }')
+echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) busy979=$busy ${killed:+KILLED $killed}"

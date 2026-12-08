@@ -152,6 +152,13 @@ Policy marker: biblioklept
 - 正确性：vulkan_ird 模式 0/1/2（TOTK 屏障，w512/w64）全部 bad=0，tiles-load 通过，回归 36/36（ird=11 + inv.by.stage=1）。
 - TOTK（ird=11 为基线，交替三轮，日志 FPS）：开 22.91 / 22.68 / 22.76，关 22.47 / 22.73 / 22.40，约 +1%，标题画面截图正常。
 
+## 2.10 2026-12-08 时间戳查询链只在真正推迟过时间戳时遍历
+
+- **原因**：`CmdEndRendering` 只要命令缓冲写过时间戳查询（`contains_timestamp_queries`）就调用 `handle_deferred_queries`，在三个子队列上各遍历一次 `render.ts_chain`（约 29 条指令：LOAD_MULTIPLE、WAIT、BRANCH、STORE_STATE……）。LOR 每帧都在 render pass 外写时间戳（帧计时、FSR 计时），这条链永远是空的，但每个 pass 都要白走一遍。它还让计算子队列在下一个屏障里不再算“静默”（QUIET_SKIP 要求自上次 signal 后没有新指令），于是 FRAG 又多等一次计算队列。诊断里看到的 `cqwrite before=beginpass d=29` 就是这段。
+- **改法**：新增 `deferred_timestamps`，只有在 render pass 内写、且推迟到 pass 结束的时间戳（`panvk_cs_defer_timestamp`）才置位；执行二级命令缓冲时并入主命令缓冲。`CmdEndRendering` 改用它判断（RESUMING 的情况不变）。
+- passlat（64×64，979 MHz，µs/pass，IRD=11 + INV_BY_STAGE=1）：TOTK 屏障加 LOAD exp20 9.60 → exp21 6.37，vendor 6.33；无屏障 6.82 → 6.26。LOR 型屏障 15.65 → 15.78，vendor 16.61（vendor 也排空）。不设属性时 TOTK 屏障仍是 16.36，所以 IRD=11、INV_BY_STAGE=1 的默认值要改。
+- 回归：exp21 不设属性、ird=11 + inv.by.stage=1 都是 36/36。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
