@@ -5,6 +5,7 @@
  */
 
 #include "util/macros.h"
+#include "util/u_debug.h"
 
 #include "genxml/gen_macros.h"
 
@@ -97,6 +98,8 @@ pan_warn_on_afbc_reverse_issue_order(const struct pan_attachment_info *att,
 }
 #endif
 
+DEBUG_GET_ONCE_BOOL_OPTION(g2_afbc_crc, "PANVK_G2_AFBC_CRC", false)
+
 bool
 GENX(pan_image_view_can_crc)(const struct pan_image_view *view,
                              unsigned tile_size_px)
@@ -111,8 +114,10 @@ GENX(pan_image_view_can_crc)(const struct pan_image_view *view,
    if (!drm_is_afbc(mod))
       return true;
 
-   /* TODO: Temporarily disallow CRC on v14+ with AFBC, re-enable after fix. */
-   if (PAN_ARCH >= 14)
+   /* TODO: Temporarily disallow CRC on v14+ with AFBC, re-enable after fix.
+    * PANVK_G2_AFBC_CRC (debug.mesa.panvk.g2.afbc.crc) re-enables it on v15, as
+    * the vendor driver does, to skip writeback of unchanged tiles. */
+   if (PAN_ARCH >= 14 && !(PAN_ARCH == 15 && debug_get_option_g2_afbc_crc()))
       return false;
    
    /* Only sparse AFBC can be render targets. */
