@@ -71,7 +71,8 @@ panvk_g2_trace(const char *format, ...)
    struct timespec now;
    clock_gettime(CLOCK_MONOTONIC, &now);
    if (trace_after_s && now.tv_sec - trace_start_s < trace_after_s &&
-       strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7))
+       strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7) &&
+       strncmp(format, "irdstat", 7))
       goto out;
    char message[1024];
    int prefix = snprintf(message, sizeof(message),
