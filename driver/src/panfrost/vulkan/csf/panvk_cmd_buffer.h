@@ -298,8 +298,10 @@ enum panvk_cs_regs {
    PANVK_CS_REG_TILER_DESC_PTR = 58,
 
    /* RUN_FRAGMENT2 RW staging regs. The rest are initialized to zero at
-    * command stream initialization, and should never be touched again. */
-   PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_0_START = 28,
+    * command stream initialization, and should never be touched again.
+    * FLAGS_3 and the IRD buffer pointers (r5-r27) are set per pass when
+    * PANVK_G2_IRD is enabled. */
+   PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_0_START = 5,
    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_0_END = 47,
    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_START = 52,
    PANVK_CS_REG_RUN_FRAGMENT_SR_RANGE_1_END = 52,
@@ -638,6 +640,22 @@ struct panvk_cmd_buffer {
          bool vt_any;
       } g2_lazy;
 
+      /* PANVK_G2_IRD. */
+      struct {
+         /* A fragment job was recorded in this command buffer. */
+         bool started;
+         /* The fragment job being recorded lists its outputs as IRD buffers. */
+         bool cur_ok;
+         /* The fragment subqueue may have work in flight that IRD doesn't
+          * order: fragment jobs without IRD buffers, fragment shader stores,
+          * or work of an earlier or secondary command buffer. Cleared when a
+          * barrier drains the fragment subqueue. */
+         bool need_drain;
+         /* A barrier dropped the fragment self-wait since the last fragment
+          * job, which has to drain itself unless it has IRD buffers. */
+         bool owed;
+      } g2_ird;
+
       struct panvk_cond_render_state cond_render;
    } state;
 };
@@ -710,6 +728,7 @@ inherits_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 #if PAN_ARCH == 15
 void panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
                                          uint32_t subqueue);
+unsigned panvk_per_arch(g2_ird_mode)(void);
 #endif
 
 static inline struct cs_builder *

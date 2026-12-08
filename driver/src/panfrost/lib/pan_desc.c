@@ -296,6 +296,25 @@ get_afbc_att_mem_props(struct pan_image_plane_ref pref, unsigned mip_level,
    *header = plane->base + slayout->offset_B + (stride_B * layer_or_z_slice);
 }
 
+/* Address the hardware writes an attachment plane at: the AFBC header, or the
+ * first byte of a tiled or linear surface. Used as an IRD buffer pointer. */
+uint64_t
+GENX(pan_att_plane_addr)(struct pan_image_plane_ref pref, unsigned mip_level,
+                         unsigned layer_or_z_slice)
+{
+   uint64_t addr, a, b;
+
+   if (!pref.image)
+      return 0;
+
+   if (drm_is_afbc(pref.image->props.modifier))
+      get_afbc_att_mem_props(pref, mip_level, layer_or_z_slice, &addr, &a, &b);
+   else
+      get_tiled_or_linear_att_mem_props(pref, mip_level, layer_or_z_slice,
+                                        &addr, &a, &b);
+   return addr;
+}
+
 #if PAN_ARCH <= 10
 #define SET_SURFACE_STRIDE(cfg__, val__) (cfg__).surface_stride = val__
 #else

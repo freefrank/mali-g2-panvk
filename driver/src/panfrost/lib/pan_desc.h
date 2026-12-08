@@ -414,6 +414,10 @@ pan_fix_frame_shader_mode(enum mali_pre_post_frame_shader_mode mode,
 
 void GENX(pan_select_tile_size)(struct pan_fb_info *fb);
 
+uint64_t GENX(pan_att_plane_addr)(struct pan_image_plane_ref pref,
+                                  unsigned mip_level,
+                                  unsigned layer_or_z_slice);
+
 bool GENX(pan_force_clean_write_on)(const struct pan_image *image,
                                     unsigned fb_tile_size_px);
 

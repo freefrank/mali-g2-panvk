@@ -338,6 +338,19 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_lazy_waits, "PANVK_G2_LAZY_WAITS", false)
  * the waiting subqueue records anything or signals, or for the vertex/tiler
  * subqueue a render pass starts. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
+/* Bit 0: fragment jobs list the buffers they write as IRD buffers and use
+ * image-region serialisation (FLAGS_3), as the vendor driver does. Bit 1 as
+ * well: pipeline barriers that only order fragment work after fragment work
+ * drop the fragment subqueue's self-wait and read-only cache invalidation,
+ * leaving the ordering to IRD and RUN_FRAGMENT's implicit invalidation. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 0)
+
+unsigned
+panvk_per_arch(g2_ird_mode)(void)
+{
+   const unsigned mode = debug_get_option_g2_ird();
+   return (mode & 2) ? 3 : (mode & 1);
+}
 #endif
 
 static void
@@ -1250,6 +1263,49 @@ g2_barrier_touches_host(const VkDependencyInfo *d)
 }
 #endif
 
+#if PAN_ARCH == 15
+/* PANVK_G2_IRD bit 1. The fragment subqueue may skip draining for a barrier
+ * when nothing outside it waits on it, no L2/LSC maintenance is needed, and
+ * everything it may still run is ordered by IRD: fragment jobs of this
+ * command buffer that listed their outputs as IRD buffers, without fragment
+ * shader stores. The next fragment job drains itself if it can't use IRD. */
+static void
+g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
+                     const VkDependencyInfo *info, struct panvk_cs_deps *deps)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
+   const uint32_t frag = PANVK_SUBQUEUE_FRAGMENT;
+   const uint32_t iters = dev->csf.sb.all_iters_mask;
+   const struct panvk_cache_flush_info *flush = &deps->src[frag].cache_flush;
+
+   if (!(deps->src[frag].wait_sb_mask & iters))
+      return;
+
+   bool relax = cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                !ird->need_drain && !deps->crc.count &&
+                flush->l2 == MALI_CS_FLUSH_MODE_NONE &&
+                flush->lsc == MALI_CS_FLUSH_MODE_NONE &&
+                !g2_barrier_touches_host(info);
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (i != frag && (deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(frag)))
+         relax = false;
+   }
+
+   if (!relax) {
+      ird->need_drain = false;
+      ird->owed = false;
+      return;
+   }
+
+   deps->src[frag].wait_sb_mask &= ~iters;
+   deps->src[frag].cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
+   deps->dst[frag].wait_subqueue_mask &= ~BITFIELD_BIT(frag);
+   ird->owed = true;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
@@ -1303,6 +1359,9 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                                  crc_addrs);
 
 #if PAN_ARCH == 15
+   if (panvk_per_arch(g2_ird_mode)() & 2)
+      g2_ird_relax_barrier(cmdbuf, pDependencyInfo, &deps);
+
    const unsigned skip = debug_get_option_g2_barrier_skip();
    const unsigned skip_pairs = debug_get_option_g2_barrier_skip_pairs();
    if ((skip || skip_pairs) && !deps.crc.count &&
@@ -1610,6 +1669,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    /* Barriers also cover fragment work of earlier command buffers, which
     * may have stored to memory. */
    cmdbuf->state.g2_lazy.fs_storage_after = true;
+   cmdbuf->state.g2_ird.need_drain = true;
 #endif
 
    if (PANVK_DEBUG(FORCE_SIMULTANEOUS)) {
@@ -1670,6 +1730,15 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    /* Secondaries don't know about waits the primary deferred. */
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
       panvk_per_arch(g2_flush_lazy_waits)(primary, i);
+
+   /* Nor about fragment self-waits barriers left to IRD. */
+   if (primary->state.g2_ird.owed) {
+      struct panvk_device *dev = to_panvk_device(primary->vk.base.device);
+
+      cs_wait_slots(panvk_get_cs_builder(primary, PANVK_SUBQUEUE_FRAGMENT),
+                    dev->csf.sb.all_iters_mask);
+      primary->state.g2_ird.owed = false;
+   }
 #endif
 
    /* Write out any pending seqno changes to registers before calling
@@ -1810,6 +1879,7 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
    panvk_cmd_invalidate_state(primary);
 #if PAN_ARCH == 15
    primary->state.g2_lazy.fs_storage_after = true;
+   primary->state.g2_ird.need_drain = true;
 #endif
 }
 

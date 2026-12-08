@@ -3585,8 +3585,10 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
          panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
       }
 
-      if (fs_var && fs_var->info.writes_global)
+      if (fs_var && fs_var->info.writes_global) {
          lazy->fs_storage_after = true;
+         cmdbuf->state.g2_ird.need_drain = true;
+      }
    }
 #endif
 
@@ -4562,6 +4564,75 @@ pack_32_2x16(uint16_t lo, uint16_t hi)
    return (((uint32_t)hi) << 16) | (uint32_t)lo;
 }
 
+#if PAN_ARCH == 15
+static uint64_t
+g2_ird_target_addr(const struct pan_image_view *iview,
+                   struct pan_image_plane_ref pref)
+{
+   return GENX(pan_att_plane_addr)(pref, iview->first_level,
+                                   iview->first_layer_or_z_slice);
+}
+
+/* PANVK_G2_IRD bit 0: list what the pass writes (depth, stencil, CRC and
+ * color, in the vendor driver's order) as IRD buffers and ask for
+ * image-region serialisation, so the hardware orders later fragment jobs
+ * accessing them against this one. Passes it can't describe (layered,
+ * multi-planar) leave FLAGS_3 at zero. The first fragment job of a command
+ * buffer also waits for earlier tile writeback, as the vendor driver does. */
+static void
+g2_emit_ird_state(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   const struct pan_fb_store *store = &render->fb.store;
+   uint64_t ptrs[11];
+   unsigned n = 0;
+   bool ok = render->layer_count <= 1;
+
+   if (ok && store->zs.store && store->zs.iview)
+      ptrs[n++] = g2_ird_target_addr(
+         store->zs.iview, pan_image_view_get_zs_plane(store->zs.iview));
+   if (ok && store->s.store && store->s.iview)
+      ptrs[n++] = g2_ird_target_addr(
+         store->s.iview, pan_image_view_get_s_plane(store->s.iview));
+
+   struct pan_fb_crc_rt_info crc_info;
+   if (ok && render_get_crc_info(cmdbuf, &crc_info))
+      ptrs[n++] = crc_info.header_addr;
+
+   for (unsigned i = 0; ok && i < render->fb.layout.rt_count; i++) {
+      const struct pan_fb_store_target *rt = &store->rts[i];
+
+      if (!rt->store || !rt->iview)
+         continue;
+      if (n == ARRAY_SIZE(ptrs) ||
+          util_format_get_num_planes(rt->iview->format) > 1) {
+         ok = false;
+         break;
+      }
+      ptrs[n++] = g2_ird_target_addr(rt->iview,
+                                     pan_image_view_get_color_plane(rt->iview));
+   }
+
+   if (!ok)
+      n = 0;
+
+   for (unsigned i = 0; i < ARRAY_SIZE(ptrs); i++) {
+      cs_move64_to(b, cs_reg64(b, MALI_FRAGMENT_SR_IRD_BUFFER_POINTER_0 + 2 * i),
+                   i < n ? ptrs[i] : 0);
+   }
+
+   struct mali_fragment_flags_3_packed flags3 = {0};
+   if (ok) {
+      pan_pack(&flags3, FRAGMENT_FLAGS_3, cfg) {
+         cfg.ird_serialize = MALI_IRD_SERIALIZE_MODE_IMAGE_REGION;
+         cfg.ird_tile_writeback_wait = !cmdbuf->state.g2_ird.started;
+      }
+   }
+   cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, FLAGS_3), flags3.opaque[0]);
+   cmdbuf->state.g2_ird.cur_ok = ok;
+}
+#endif
+
 #if PAN_ARCH >= 14
 static void
 cs_emit_static_fragment_state(struct cs_builder *b,
@@ -4639,6 +4710,11 @@ cs_emit_static_fragment_state(struct cs_builder *b,
       }
    }
 
+#if PAN_ARCH == 15
+   if (panvk_per_arch(g2_ird_mode)())
+      g2_emit_ird_state(b, cmdbuf);
+#endif
+
    /* Leave the remaining RUN_FRAGMENT2 staging registers as zero. */
 }
 #endif /* PAN_ARCH >= 14 */
@@ -4668,6 +4744,20 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
                                 fb->tiling_area_px.max_y));
 #endif
    }
+
+#if PAN_ARCH == 15
+   if (panvk_per_arch(g2_ird_mode)()) {
+      __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
+
+      /* A barrier left this job's ordering to IRD, which it can't use. */
+      if (ird->owed && !ird->cur_ok)
+         cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+      if (!ird->cur_ok)
+         ird->need_drain = true;
+      ird->owed = false;
+      ird->started = true;
+   }
+#endif
 
    bool simul_use =
       cmdbuf->flags & VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT;
