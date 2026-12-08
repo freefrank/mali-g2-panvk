@@ -407,6 +407,11 @@ pan_fix_frame_shader_mode(enum mali_pre_post_frame_shader_mode mode,
 {
    if (force_clean_tile && mode == MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT)
       return MALI_PRE_POST_FRAME_SHADER_MODE_ALWAYS;
+#if PAN_ARCH >= 13
+   if (force_clean_tile &&
+       mode == MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_INTERSECT)
+      return MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS;
+#endif
    else
       return mode;
 }

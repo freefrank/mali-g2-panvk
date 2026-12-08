@@ -797,6 +797,14 @@ always_load(const struct pan_fb_load *load,
           (pan_fb_shader_key_target_written(&key->key.s) && load->s.always);
 }
 
+#if PAN_ARCH == 15
+/* PANVK_G2_ZS_PRELOAD (debug.mesa.panvk.g2.zs.preload), experiment, default 0: mode of the
+ * depth/stencil preload frame shader when the load is not a clear. 0 PREPASS_ALWAYS (every tile),
+ * 1 PREPASS_INTERSECT, 2 INTERSECT: only tiles that have primitives are preloaded; tiles without
+ * primitives are not written back, so memory keeps the loaded contents. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_preload, "PANVK_G2_ZS_PRELOAD", 0)
+#endif
+
 static VkResult
 cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
                            const struct pan_fb_layout *fb,
@@ -832,6 +840,15 @@ cmd_preload_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
     */
 #if PAN_ARCH >= 13
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_ALWAYS;
+#if PAN_ARCH == 15
+   if (!always_load(load, &key)) {
+      const unsigned zs_preload = debug_get_option_g2_zs_preload();
+      if (zs_preload == 1)
+         fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_PREPASS_INTERSECT;
+      else if (zs_preload == 2)
+         fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_INTERSECT;
+   }
+#endif
 #elif PAN_ARCH >= 9
    fs->modes[dcd_idx] = MALI_PRE_POST_FRAME_SHADER_MODE_EARLY_ZS_ALWAYS;
 #else

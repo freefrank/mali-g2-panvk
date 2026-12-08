@@ -175,6 +175,13 @@ Policy marker: biblioklept
 - **真正的原因：LOR 的纹理 info 特化**。LOR 会为每个 pipeline 异步编译一份纹理 info 用 specialization constant 特化的版本，编好之前 draw 用的是通用版本，也就是 `XeDecodeTexture` 全量 CSEL 的那种。原厂在 77 s 时 1628 个变体全部编完（cv.log：`built=1628 building=0`）。我们到 114 s 只编完 1699 个里的 452 个（cx.log）；连 LOR 的 pipeline 缓存命中的那次（k8）也是 83 s 才编完 763 个，每个约 105 ms。所以之前所有 LOR 测量里，我们大部分 draw 跑的都是通用 shader。原厂驱动有自己的磁盘 shader 缓存。Mesa 在 Android 上默认不开磁盘缓存，而 `lorbench` 用 force-stop 结束 LOR，LOR 来不及保存自己的 pipeline 缓存，所以每次启动都要重新编译。另外 LOR 在我们这里会打开 graphics pipeline library 路径（原厂报 unsupported），但只用于绘制时缺 pipeline 的情况（67 个）。
 - **改法**（exp26，验证中）：Android 上从 `/proc/self/cmdline` 取包名，把 Mesa 磁盘缓存放到 `/data/user/0/<包名>/cache`（`disk_cache_set_default_dir`，之前只有 Xclipse 的钩子，panvk 没调用）。`MESA_SHADER_CACHE_DISABLE`、`MESA_SHADER_CACHE_DIR` 仍然优先。
 
+## 2.12 2026-12-08 LOR 的 late-ZS、拷贝和深度预载
+
+- 完全特化、缓存预热后（cnt26）按三角形归一：光栅化 quad 1.23 倍、TEX_FILT 1.23 倍、TIB 写入 1.20 倍，但 BLEND_ISSUE 1.01 倍；LZS_TEST 2.07 倍、LZS_KILL 2.17 倍；early-ZS 测试只多 13%；FRAG_PTILES 1.48 倍。每帧多出约 2.2 M 个 quad，各自做一次纹理读取和一次 late-ZS，但不出颜色。
+- **`PANVK_G2_ZS_EXP`**（c7084d6，默认关）：写深度的 shader 保留 early kill。LOR 里写深度的 draw 全部是 `depth_layout=ANY`、比较函数 LEQUAL，没有 stencil 和 depth bias，所以位 0（按保守深度方向）不生效。位 1 无条件 early kill 时 LZS_TEST 不变，但这不能说明 late-ZS 跟写深度的 shader 无关：update 仍是 late，而且位 1 这一轮没开诊断，没确认它真的生效。LOR 写深度的 shader 是 Xenos 真的导出了 `oDepth`（例如 `saturate(varying*c0+c1)`），推不出保守方向。
+- **copy_image**：LOR 每帧把 1920×1308→1920×1280、720×853→648×430、672×430→642×430 的 RGBA16F AFBC 图做子区域拷贝，走图形管线。`vulkan_copybench`（979 MHz）单次拷贝：1920×1280 我们 289–293 µs、原厂 267–328 µs；小图我们 68 µs、原厂 55 µs。基本持平，不是差距来源。`PANVK_G2_SKIP_OPS`（只测量）跳过 `clear_attachments` 会让游戏内容整个变掉（每帧三角形只剩 22%，60 fps），不能用来分账。
+- **深度预载**：v15 上 ZS 预载 frame shader 用 `PREPASS_ALWAYS`，每个 tile 都跑；颜色预载用 `INTERSECT`。LOR 大量 pass 是深度 LOAD（`z=1 zload=0`）。新开关 `PANVK_G2_ZS_PRELOAD`（默认 0）：1 用 `PREPASS_INTERSECT`，2 用 `INTERSECT`，只预载有图元的 tile；没有图元的 tile 不回写，内存保持原内容。clean tile 写入时退回 `PREPASS_ALWAYS`（TSIX-2033）。验证见 exp30。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -194,7 +201,7 @@ Policy marker: biblioklept
 
 （2026-12-08 更新。HSR A/B 已做，结果为负，见 2.2。）
 1. LOR 的 late-ZS：每帧被 late-ZS 杀掉的 quad 是原厂的约 2.2 倍（我们约 4.2 M，原厂约 1.95 M），正好等于多出来的约 2.2 M 光栅化 quad 和片元线程；early-ZS 测试数只多 13%。见 2.12。
-2. 片元端 tile 数（FRAG_PTILES）每三角形 1.48 倍，图元输出 1.23 倍。LOR 每帧 2 次 1920×1280 RGBA16F、2 次 648×430、2 次 642×430 的 `copy_image` 走图形管线（AFBC 目标）；RGBA16F 在 32 KiB tile buffer 下只有 2048 像素的 tile。原厂的 tile 大小还没对上。
+2. 片元端 tile 数（FRAG_PTILES）每三角形 1.48 倍，图元输出 1.23 倍。嫌疑是深度预载每个 tile 都跑（`PANVK_G2_ZS_PRELOAD`，exp30 验证中）。copy_image 已排除（2.12）。RGBA16F 在 32 KiB tile buffer 下只有 2048 像素的 tile，原厂的 tile 大小还没对上。
 3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
 4. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
 
@@ -226,6 +233,9 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_IMPORT_GROUP` | dma-buf 导入（交换链、可导出内存）用的 memory group，默认 0；TOTK 里没测出收益 |
 | `PANVK_G2_INV_BY_STAGE` | 1 时屏障的只读缓存失效只放在跑目标阶段的子队列上（TOTK 屏障每 pass 少约 3 µs），见 2.9，默认关 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
+| `PANVK_G2_ZS_EXP` | 写深度的 shader 保留 early kill：位 0 按声明的保守深度方向，位 1 无条件（**不安全**，只测量）。见 2.12 |
+| `PANVK_G2_SKIP_OPS` | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2` |
+| `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 

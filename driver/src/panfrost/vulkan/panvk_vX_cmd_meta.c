@@ -974,10 +974,19 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 
    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(dst_img);
    if (panvk_g2_diagnostics)
-      panvk_g2_trace("op copy_image regions=%u %ux%u gfx=%u fmt=%u->%u",
+      panvk_g2_trace("op copy_image regions=%u %ux%u gfx=%u fmt=%u->%u "
+                     "src=%ux%u+%d+%d afbc=%u dst=%ux%u+%d+%d afbc=%u lvl=%u->%u",
                      pCopyImageInfo->regionCount, pCopyImageInfo->pRegions[0].extent.width,
                      pCopyImageInfo->pRegions[0].extent.height, use_gfx_pipeline,
-                     src_img->vk.format, dst_img->vk.format);
+                     src_img->vk.format, dst_img->vk.format, src_img->vk.extent.width,
+                     src_img->vk.extent.height, pCopyImageInfo->pRegions[0].srcOffset.x,
+                     pCopyImageInfo->pRegions[0].srcOffset.y,
+                     drm_is_afbc(src_img->vk.drm_format_mod), dst_img->vk.extent.width,
+                     dst_img->vk.extent.height, pCopyImageInfo->pRegions[0].dstOffset.x,
+                     pCopyImageInfo->pRegions[0].dstOffset.y,
+                     drm_is_afbc(dst_img->vk.drm_format_mod),
+                     pCopyImageInfo->pRegions[0].srcSubresource.mipLevel,
+                     pCopyImageInfo->pRegions[0].dstSubresource.mipLevel);
    if (PAN_ARCH == 15 && use_gfx_pipeline && (debug_get_option_g2_skip_ops() & 2))
       return;
    struct vk_meta_copy_image_properties dst_img_props =
