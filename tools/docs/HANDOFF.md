@@ -144,6 +144,14 @@ Policy marker: biblioklept
 - `PANVK_G2_IMPORT_GROUP`（6913a66，默认 0）：dma-buf 导入时带 memory group，kbase 拒绝就不带重试。设 10 时 kbase 接受（没有报错），回归 36/36。TOTK 22.21/22.52 对 22.11/22.00，GPU profile 的 present 1.78（0）对 1.95（10）ms，看不出收益，保持 0。
 - `vulkan_tiles` 加 `MALI_G2_TILES_RENDER_LINEAR=1`（线性颜色目标）。1920×1308，979 MHz，单帧 µs：tiles.frag 线性 vendor 710、我们 636；写噪声线性 vendor 94、我们 325，非压缩 93 对 132。vendor 写噪声几乎不随格式变，多半又是对每帧相同的内容做了 CRC 跳写回，不能直接说明 present 慢的原因。
 
+## 2.9 2026-12-08 屏障只读缓存失效按目标阶段（`PANVK_G2_INV_BY_STAGE`，默认关）
+
+- **原因**：`collect_cache_flush_info` 只按子队列的阶段过滤目标访问，不看屏障本身的目标阶段。TOTK 那对屏障的目标只有片元阶段，但 SHADER_SAMPLED_READ 顶点和计算着色器也能做，于是 VT 和计算队列每个屏障各发一次 FLUSH_CACHE2（只读缓存失效）并等它完成。按 Vulkan 规则，目标阶段不在这个子队列上就不需要可见性操作。
+- **改法**（c20cfff）：选项打开时目标访问按 `子队列阶段 & 屏障目标阶段` 过滤；HOST 相关的维护不变。
+- passlat（64×64，TOTK 屏障加 LOAD，IRD=11，µs/pass）：11.47 → 8.35（vendor 当天 4.97）；再加 `FRAG_IMPLICIT_INV`、`FLUSH_DEDUP` 8.37，没有额外收益。LOR 型屏障 14.17 → 13.81（vendor 14.08）。
+- 正确性：vulkan_ird 模式 0/1/2（TOTK 屏障，w512/w64）全部 bad=0，tiles-load 通过，回归 36/36（ird=11 + inv.by.stage=1）。
+- TOTK（ird=11 为基线，交替三轮，日志 FPS）：开 22.91 / 22.68 / 22.76，关 22.47 / 22.73 / 22.40，约 +1%，标题画面截图正常。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -193,6 +201,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
 | `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空，各项测试正确、TOTK 约 +2%，待 LOR 验证。见 2.7，默认关 |
 | `PANVK_G2_IMPORT_GROUP` | dma-buf 导入（交换链、可导出内存）用的 memory group，默认 0；TOTK 里没测出收益 |
+| `PANVK_G2_INV_BY_STAGE` | 1 时屏障的只读缓存失效只放在跑目标阶段的子队列上（TOTK 屏障每 pass 少约 3 µs），见 2.9，默认关 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
