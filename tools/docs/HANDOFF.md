@@ -186,6 +186,15 @@ Policy marker: biblioklept
 - **片元 shader 没有寄存器溢出**：exp29 的 diag 里 44 个 FS 全部 `tls=0`，只有 7 个 VS 有 TLS。所以多出来的 LS 读来自常量读取，不是溢出重载。
 - **BDA 常量读取（2026-12-09）**：`fixtures/tiles_bda.frag` 用 push constant 里的 64 位地址（`MALI_G2_TILES_BDA=1`，偏移 8）每像素读 N 个 vec4，读法和 LOR 的 `RawBufferLoad` 一样。`device/bdabench.sh`：1920×1308、9 pass、锁 979.2 MHz、两轮。N=0/16/32 时原厂 1.77 / 1.60–1.90 / 2.41 ms，exp30 1.81–1.91 / 2.85 / 5.06 ms；UBO 版本原厂 1.58–1.85 / 2.37 ms（N=16/32），exp30 2.71–2.78 / 5.02 ms。原厂读 BDA 常量和读 UBO 一样便宜，每多 32 个 vec4 原厂加约 0.65 ms，我们加约 3.2 ms，约 5 倍。说明原厂对 push constant 地址读取也做了预载（或有等效的便宜路径），FAU 预载对 LOR 有上界收益。注意：用 `MALI_G2_TILES_BINDING` 时计算 shader 必须用 `tiles_sample_b2.comp.spv`，否则原厂驱动 page fault。
 
+## 2.13 2026-12-09 push constant 指针常量预载进 FAU（PAN_G2_BDA_PUSH）
+
+- **做法**：编译时把“64 位 push constant 指针 + 常量偏移”的 32 位全局读取改成读 FAU 字（`g2_promote_bda_consts`，在 `lower_load_push_consts` 之后），记录要拷的字段（`panvk_shader_fau_info.promo[]`，随 shader 缓存序列化，开关进缓存 key）。draw 时指针值已知，命令流先批量 `LOAD_MULTIPLE` 再 `STORE_MULTIPLE` 写进这次 draw 的 FAU 缓冲（`g2_copy_promoted_consts`），每个 draw 都重拷。空指针的字段在 CPU 上填 0。开关：位 0 片元、位 1 顶点、位 2 允许分支里的读取。
+- **LOR 的地址形式**：`pack_64_2x32_split(iadd(lo, imm), hi)`，lo、hi 是两条单独的 32 位 push constant load，偏移只加在低半上。exp34 起能识别。exp34 诊断（`bda.push=3`）：片元 86.5 k 次全局读取里 77.6 k 被提升，顶点 103 k 里 50.7 k；剩下的是分支里的读取和动态下标。
+- **合成测试**：`bdabench` 每像素 16 个 vec4 从 2.80 ms 降到 1.4–1.9 ms，和原厂持平，输出不变。原厂在 N=0/32 时 LS 读次数不变（计数器，减去 Wallpaper Engine 动态壁纸的后台负载），确认原厂也把这类读取放进了 FAU。
+- **LOR 结果：不提升**。计数器 f0 对 f3（`bda.push=3`）按每帧：LS_MEM_READ_SHORT 减少 38%，但三角形和 tile 多 15% 的同时 FRAG_ACTIVE 也只多 14%，即每 tile 片元耗时不变；MCU_ACTIVE、TILER_ACTIVE 多约 60%（每个 draw 前的拷贝和两次 LS 等待拖慢顶点/tiler 队列）。帧率 A/B（60 s、两轮）：默认 26.57 / 29.96，`=3` 28.22 / 27.40，`=7` 24.88 / 27.81，差别在噪声内。没有 device lost 或 page fault。
+- **结论**：常量读取不是 LOR 片元的瓶颈，开关保持默认关闭。这是第三个“计数器对齐原厂、帧率不动”的改动（另两个是 `PAN_G2_UNIFORM_IF` 和 `PANVK_G2_ZS_PRELOAD`）。
+- **测量注意**：平板空闲时 Wallpaper Engine（`io.wallpaperengine.weclient`）一直在用 GPU，`counter_percore` 空闲也抓到 GPU_ACTIVE 约 1.9 亿、FRAG_PTILES 280 万。之前合成测试的计数器（`cntiles.sh`、`tiles-vendor/exp24`、RGBA16F 的 `t97-*`）都是在程序跑完后才抓，抓到的是这份后台负载，**作废**。合成测试抓计数器要让负载覆盖整个 6 秒窗口（`tilescnt.sh` 加足帧数），再减空闲基线。LOR 的 bench 每次 map 加载路径不同（`keys=3`、约 13 s 和 `keys=5`、约 20 s），场景不同，帧率差 2–3 fps，A/B 要看同类的轮次。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -203,9 +212,9 @@ Policy marker: biblioklept
 
 ## 4. 下一步
 
-（2026-12-08 更新。HSR A/B 已做，结果为负，见 2.2。）
-1. LOR 多出来的 quad、片元线程和 late-ZS 已查明是深度预载（2.12），对齐后帧率不变。剩下的是每线程指令数 2 倍和常量读取 3.6 倍：查原厂 pilot/FAU 预载机制，或者在编译器里减少每线程的常量 load 与 CVT/SFU。
-2. 片元端 tile 数在 INTERSECT 下仍是原厂的约 1.5 倍（每帧 49 k 对 33 k）。不是 tile 大小：`vulkan_tiles` 用 RGBA16F 颜色目标（`MALI_G2_TILES_RT_FORMAT=97`）时原厂和 exp30 的 FRAG_PTILES 相同（2.79 M 对 2.79 M），和 RGBA8 时也相同。copy_image 已排除（2.12）。来源还没找到。
+（2026-12-09 更新。HSR A/B 已做，结果为负，见 2.2。）
+1. LOR 多出来的 quad、片元线程和 late-ZS 已查明是深度预载（2.12），常量读取用 FAU 预载对齐（2.13），两者帧率都不变。片元侧剩下的是每线程指令 2 倍（CVT、SFU）。先确认 LOR 全屏时 Wallpaper Engine 的后台负载是否还在：在的话，2.12 里原厂对我们的每帧比值要先减基线再看。
+2. 片元端 tile 数在 INTERSECT 下仍是原厂的约 1.5 倍（每帧 49 k 对 33 k）。RGBA16F 的 tile 大小还没测成：`t97-*` 那次计数器抓的是后台负载（见 2.13），作废。copy_image 已排除（2.12）。来源还没找到。
 3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
 4. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
 
@@ -240,6 +249,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_ZS_EXP` | 写深度的 shader 保留 early kill：位 0 按声明的保守深度方向，位 1 无条件（**不安全**，只测量）。见 2.12 |
 | `PANVK_G2_SKIP_OPS` | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2` |
 | `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
+| `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
