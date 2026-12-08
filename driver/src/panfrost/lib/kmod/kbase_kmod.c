@@ -64,6 +64,9 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_flush_mode, "PANVK_KBASE_FLUSH_MODE", 0)
 /* Memory group of ordinary GPU read-write BOs on CSF, see BASE_MEM_GROUP_ID_SHIFT. 0 turns it
  * off. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_group, "PANVK_G2_MEM_GROUP", 10)
+/* Memory group requested for dma-buf imports (swapchain images, exportable memory). 0 leaves
+ * them in group 0; if kbase refuses the group, the import is retried without it. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_import_group, "PANVK_G2_IMPORT_GROUP", 0)
 
 /* ---- kbase UAPI, recovered by measurement ------------------------------------------------- */
 
@@ -819,7 +822,20 @@ kbase_import_dmabuf(struct pan_kmod_dev *dev, int fd, off_t size, void **anchor_
          .type = BASE_MEM_IMPORT_TYPE_UMM,
       },
    };
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
+   const uint64_t group = debug_get_option_kbase_import_group() & 0xf;
+   bool imported = false;
+   if (group) {
+      union kbase_ioctl_mem_import grouped_req = req;
+      grouped_req.in.flags |= group << BASE_MEM_GROUP_ID_SHIFT;
+      if (!pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &grouped_req)) {
+         req = grouped_req;
+         imported = true;
+      } else if (debug_get_option_kbase_g2_diagnostics()) {
+         mesa_logw("kbase: MEM_IMPORT with memory group %" PRIu64 " failed (err=%d), "
+                   "importing without it", group, errno);
+      }
+   }
+   if (!imported && pan_kmod_ioctl(dev->fd, KBASE_IOCTL_MEM_IMPORT, &req)) {
       mesa_loge("kbase: MEM_IMPORT of dma-buf fd %d failed (err=%d)", fd, errno);
       return 0;
    }
