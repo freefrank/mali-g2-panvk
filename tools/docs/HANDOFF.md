@@ -113,8 +113,15 @@ Policy marker: biblioklept
   | 共享 SB + PASS_NOSIG=3 | 7.0 | 11.5 | 26.3（加 QUIET=3） |
   | 再加 LAZY 规则的 VT→FRAG 推迟 | 7.0 | 11.5 | 16.0 |
 
-  附件屏障（COLOR_ATTACHMENT_OUTPUT→同阶段，只有附件写）多出的时间全在 FRAG 自等上一个 pass。vendor 不排空，RUN_FRAGMENT2 前只有 SHARED_SB_DEC，靠 `FLAGS_3 = 0x43`（`IRD serialize = Image region`、`IRD tile writeback wait`）和 IRD 缓冲指针让硬件按区域保序。我们没设 FLAGS_3，IRD 指针的含义也还不清楚。带 SHADER_READ 的屏障（LOR、TOTK 都是）vendor 也排空，所以这一项对两款游戏帮助不大。
+  附件屏障（COLOR_ATTACHMENT_OUTPUT→同阶段，只有附件写）多出的时间全在 FRAG 自等上一个 pass。vendor 不排空，RUN_FRAGMENT2 前只有 SHARED_SB_DEC，靠 `FLAGS_3 = 0x43`（`IRD serialize = Image region`、`IRD tile writeback wait`）和 IRD 缓冲指针让硬件按区域保序。我们没设 FLAGS_3，IRD 指针的含义也还不清楚。带 SHADER_READ 且目标含顶点阶段的屏障（LOR）vendor 也排空。**更正**：TOTK 的屏障目标只有片元阶段，vendor 不排空，见 2.6。
 - **四个开关一起**（exp11，回归 36/36）：TOTK 21.91 / 21.90 / 22.09 对 20.95 / 20.89 FPS，约 +5%，截图一致。GPU profile 每帧忙碌 16.85 → 14.27 ms，单 draw pass 固定开销 48.8 → 39.2 µs，每百万像素 0.069 → 0.057 ms，dispatch 1.34 → 0.97 ms。exp12 起 `SHARED_SB`、`PASS_NOSIG=3`、`QUIET_SKIP=3`、`DISPATCH_NOSIG` 默认开启，属性设 0 可关。
+
+## 2.6 2026-12-08 AFBC CRC、LOAD pass、TOTK 屏障对
+
+- **AFBC 写回慢一倍是 CRC 造成的测量差**：`vulkan_tiles` 写噪声（每帧内容相同）时 vendor 0.84 ms、我们 1.55–1.63 ms。两边 tile 大小（4096 px、16 KiB）、AFBC 布局（16×16、YTR、tiled header）一致，差别是 vendor 在 AFBC 目标上开 CRC，跳过内容没变的 tile。我们在 v14+ 上关了 AFBC CRC。`PANVK_G2_AFBC_CRC=1`（exp13，默认关）后噪声 898 µs、tiles.frag 1850–1903 µs，和 vendor 持平；回归 36/36。TOTK 热缓存：开 21.86（skipped=17）/ 21.59，关 22.17 / 22.14 FPS，游戏画面每帧都在变，CRC 只增加开销，保持关闭。
+- **LOAD pass**：`vulkan_tiles` 加了 `MALI_G2_TILES_REPEAT_LOAD=1`（第一个之后的 pass 用 LOAD_OP_LOAD）。64×64 每 pass：vendor 6.3 µs（有无屏障相同），我们 13.8 µs（有无屏障相同），清屏 pass 无屏障时我们 6.9 µs。多出来的是 `cmd_init_render_state` 给每个 LOAD pass 自动加的“附件写→片元采样读”屏障：排空片元队列再失效纹理缓存。TOTK 77% 的 pass 颜色是 LOAD，92% 深度是 LOAD。
+- **TOTK 的屏障对**：诊断日志（seq1）里几乎每个 pass 前都是 `ALL_COMMANDS→片元阶段（MEMORY_WRITE→MEMORY_READ|WRITE）` 加 `片元阶段→片元阶段（附件写→SHADER_READ|附件读写）`。`MALI_G2_TILES_TOTK_BARRIER=1` 复现这一对：vendor 每 pass 6.4–6.6 µs，和没有屏障一样；我们 17.6 µs（CLEAR）/ 19.9 µs（LOAD）。
+- **vendor 怎么做**（`tools/work/vendor-snap/totkb-vendor-decoded.txt`，x86 版 csdecode 用 `wsl-csdecode.sh` 编、`wsl-decode.sh` 解）：片元队列两个 pass 之间没有 FLUSH_CACHE2，也没有等全部迭代器，只有几条 `SHARED_SB_DEC`。RUN_FRAGMENT2 的 `FLAGS_3` 是 `IRD serialize = Image region`，第一个 pass 还带 `IRD tile writeback wait`（0x43，之后 0x03）。IRD 缓冲指针是本 pass 所有输出缓冲的地址，按 Z 头、S 头、CRC 基址、颜色头顺序紧排；只采样的纹理不在里面。推测硬件按图像区域让后面的读等前面的写回，所以片元到片元的屏障不需要排空。我们从没设过 FLAGS_3 和 IRD 指针。
 
 ## 3. 3 倍差距目前的结论
 
@@ -162,6 +169,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_LAZY_WAITS` | 1 时 VT 对 FRAG 的等待和计算队列的等待推迟到可能读到结果的 draw/dispatch 前再发 |
 | `PANVK_G2_QUIET_SKIP` | 默认 3。位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前；VT 只等 FRAG 时按 LAZY_WAITS 的规则，等别的队列时在进入渲染通道前发出 |
 | `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
+| `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |

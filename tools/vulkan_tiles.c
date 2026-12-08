@@ -967,6 +967,27 @@ main(int argc, char **argv)
                   VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                   VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
                   VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+               /* MALI_G2_TILES_TOTK_BARRIER: the pair TOTKDroid records before almost every pass,
+                * ALL_COMMANDS -> fragment stages (memory write -> read/write), then fragment
+                * stages -> fragment stages (attachment writes -> shader/attachment reads/writes). */
+               if (getenv("MALI_G2_TILES_TOTK_BARRIER")) {
+                  const VkPipelineStageFlags frag = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                  VkMemoryBarrier all = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                     .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+                     .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT};
+                  vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, frag, 0, 1, &all,
+                                       0, NULL, 0, NULL);
+                  VkMemoryBarrier att = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                     .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
+                  vkCmdPipelineBarrier(command, frag, frag, 0, 1, &att, 0, NULL, 0, NULL);
+               } else {
                const int lor = getenv("MALI_G2_TILES_LOR_BARRIER") != NULL;
                VkMemoryBarrier again = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
                   .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -976,7 +997,11 @@ main(int argc, char **argv)
                   lor ? gfx : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                   lor ? (gfx | VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                   0, 1, &again, 0, NULL, 0, NULL);
+               }
             }
+            /* MALI_G2_TILES_REPEAT_LOAD: passes after the first load the attachments instead of
+             * clearing them, like most game passes. */
+            rbi.renderPass = repeat && getenv("MALI_G2_TILES_REPEAT_LOAD") ? load_pass : render_pass;
             vkCmdBeginRenderPass(command, &rbi, VK_SUBPASS_CONTENTS_INLINE);
             vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, render_pipeline);
             vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, NULL);
