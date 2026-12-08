@@ -193,7 +193,7 @@ Policy marker: biblioklept
 - **合成测试**：`bdabench` 每像素 16 个 vec4 从 2.80 ms 降到 1.4–1.9 ms，和原厂持平，输出不变。原厂在 N=0/32 时 LS 读次数不变（计数器，减去 Wallpaper Engine 动态壁纸的后台负载），确认原厂也把这类读取放进了 FAU。
 - **LOR 结果：不提升**。计数器 f0 对 f3（`bda.push=3`）按每帧：LS_MEM_READ_SHORT 减少 38%，但三角形和 tile 多 15% 的同时 FRAG_ACTIVE 也只多 14%，即每 tile 片元耗时不变；MCU_ACTIVE、TILER_ACTIVE 多约 60%（每个 draw 前的拷贝和两次 LS 等待拖慢顶点/tiler 队列）。帧率 A/B（60 s、两轮）：默认 26.57 / 29.96，`=3` 28.22 / 27.40，`=7` 24.88 / 27.81，差别在噪声内。没有 device lost 或 page fault。
 - **结论**：常量读取不是 LOR 片元的瓶颈，开关保持默认关闭。这是第三个“计数器对齐原厂、帧率不动”的改动（另两个是 `PAN_G2_UNIFORM_IF` 和 `PANVK_G2_ZS_PRELOAD`）。
-- **测量注意**：平板空闲时 Wallpaper Engine（`io.wallpaperengine.weclient`）一直在用 GPU，`counter_percore` 空闲也抓到 GPU_ACTIVE 约 1.9 亿、FRAG_PTILES 280 万。之前合成测试的计数器（`cntiles.sh`、`tiles-vendor/exp24`、RGBA16F 的 `t97-*`）都是在程序跑完后才抓，抓到的是这份后台负载，**作废**。合成测试抓计数器要让负载覆盖整个 6 秒窗口（`tilescnt.sh` 加足帧数），再减空闲基线。LOR 的 bench 每次 map 加载路径不同（`keys=3`、约 13 s 和 `keys=5`、约 20 s），场景不同，帧率差 2–3 fps，A/B 要看同类的轮次。
+- **测量注意**：平板空闲时 Wallpaper Engine（`io.wallpaperengine.weclient`）一直在用 GPU，`counter_percore` 空闲也抓到 GPU_ACTIVE 约 1.9 亿、FRAG_PTILES 280 万。之前合成测试的计数器（`cntiles.sh`、`tiles-vendor/exp24`、RGBA16F 的 `t97-*`）都是在程序跑完后才抓，抓到的是这份后台负载，**作废**。合成测试抓计数器要让负载覆盖整个 6 秒窗口（`tilescnt.sh` 加足帧数），再减空闲基线。壁纸被遮住时停止（Settings 在前台空抓 GPU_ACTIVE 约 200 万），所以 LOR 全屏时的计数器不受影响。LOR 的 bench 有一个约 2 fps 的未控变量：`busy979=0.0%` 的轮次（q0a、q3b、s0b）都是 29.7–30.0，其余平均 27.6。GPU 有两个频率域 `gpufreq_core`（锁 979.2 MHz）和 `gpufreq_top`（不锁，governor 自己调），lorbench 现在多打一个 `top_mhz`（采样平均）。A/B 前还要确认缓存热了：日志里 `building=` 必须是 0（f0 那轮还在编译，f0 对 f3 的计数器不干净）。
 
 ## 3. 3 倍差距目前的结论
 
