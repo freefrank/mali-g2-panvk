@@ -307,6 +307,7 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
 
       info->fs.can_discard = s->info.fs.uses_discard;
       info->fs.early_fragment_tests = s->info.fs.early_fragment_tests;
+      info->fs.depth_layout = s->info.fs.depth_layout;
 
       /* List of reasons we need to execute frag shaders when things
        * are masked off */

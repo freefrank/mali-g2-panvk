@@ -21,6 +21,10 @@
 #include "libpan_copy.h"
 #include "libpan_dgc.h"
 
+/* PANVK_G2_SKIP_OPS (debug.mesa.panvk.g2.skip.ops), wrong results, for measuring only: bit 0
+ * drops vkCmdClearAttachments, bit 1 drops vkCmdCopyImage2 to AFBC (graphics) destinations. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_skip_ops, "PANVK_G2_SKIP_OPS", 0)
+
 static bool
 copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
 {
@@ -323,6 +327,8 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    if (panvk_g2_diagnostics)
       panvk_g2_trace("op clear_attachments n=%u rects=%u %ux%u", attachmentCount, rectCount,
                      pRects[0].rect.extent.width, pRects[0].rect.extent.height);
+   if (PAN_ARCH == 15 && (debug_get_option_g2_skip_ops() & 1))
+      return;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
    struct vk_meta_rendering_info render = {
@@ -972,6 +978,8 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
                      pCopyImageInfo->regionCount, pCopyImageInfo->pRegions[0].extent.width,
                      pCopyImageInfo->pRegions[0].extent.height, use_gfx_pipeline,
                      src_img->vk.format, dst_img->vk.format);
+   if (PAN_ARCH == 15 && use_gfx_pipeline && (debug_get_option_g2_skip_ops() & 2))
+      return;
    struct vk_meta_copy_image_properties dst_img_props =
       panvk_meta_copy_get_image_properties(dst_img, use_gfx_pipeline, true);
    struct vk_meta_copy_image_properties src_img_props =

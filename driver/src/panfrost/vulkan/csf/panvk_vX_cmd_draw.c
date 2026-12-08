@@ -42,6 +42,13 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", true)
  * tiling. Only barriers wait on these sync objects, and they drain the subqueue and signal it
  * themselves. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 3)
+/* PANVK_G2_ZS_EXP (debug.mesa.panvk.g2.zs.exp), experiment, default off. A fragment shader that
+ * writes depth forces late depth/stencil kill. Bit 0: keep the early kill (on the rasterized
+ * depth; the update stays late) when the declared depth layout makes it exact: unchanged, or
+ * greater with a less/less-equal test, or less with a greater/greater-equal test, depth test on,
+ * stencil test and depth bias off. Bit 1: keep it for every such shader (wrong results possible,
+ * for measuring only). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_exp, "PANVK_G2_ZS_EXP", 0)
 #endif
 
 #if PAN_ARCH >= 13
@@ -2580,6 +2587,62 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
                             alpha_to_coverage, zs_always_passes, zs_read);
 
+#if PAN_ARCH == 15
+         bool g2_zs_early = false;
+         if (out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE &&
+             fs->info.fs.writes_depth && !fs->info.fs.writes_stencil &&
+             !fs->info.writes_global &&
+             zs_read == PAN_EARLYZS_ZS_TILEBUF_NOT_READ &&
+             !fs->info.fs.early_fragment_tests) {
+            const unsigned zs_exp = debug_get_option_g2_zs_exp();
+            const struct vk_depth_stencil_state *ds = &dyns->ds;
+            const VkCompareOp cmp = ds->depth.compare_op;
+            bool exact = false;
+            if (ds->depth.test_enable && !ds->stencil.test_enable &&
+                !rs->depth_bias.enable) {
+               switch (fs->info.fs.depth_layout) {
+               case FRAG_DEPTH_LAYOUT_UNCHANGED:
+                  exact = true;
+                  break;
+               case FRAG_DEPTH_LAYOUT_GREATER:
+                  exact = cmp == VK_COMPARE_OP_LESS ||
+                          cmp == VK_COMPARE_OP_LESS_OR_EQUAL;
+                  break;
+               case FRAG_DEPTH_LAYOUT_LESS:
+                  exact = cmp == VK_COMPARE_OP_GREATER ||
+                          cmp == VK_COMPARE_OP_GREATER_OR_EQUAL;
+                  break;
+               default:
+                  break;
+               }
+            }
+            g2_zs_early = (zs_exp & 2) || ((zs_exp & 1) && exact);
+            if (g2_zs_early)
+               out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_EARLY;
+
+            if (panvk_g2_diagnostics) {
+               static uint32_t zsdl_hist[1024];
+               static uint32_t zsdl_calls;
+               uint32_t idx = (fs->info.fs.depth_layout & 7) | (cmp & 7) << 3 |
+                              (uint32_t)ds->depth.test_enable << 6 |
+                              (uint32_t)ds->stencil.test_enable << 7 |
+                              (uint32_t)rs->depth_bias.enable << 8 |
+                              (uint32_t)g2_zs_early << 9;
+               p_atomic_inc(&zsdl_hist[idx]);
+               if ((p_atomic_inc_return(&zsdl_calls) % 5000) == 0) {
+                  for (uint32_t i = 0; i < 1024; i++) {
+                     uint32_t n = p_atomic_read(&zsdl_hist[i]);
+                     if (n)
+                        panvk_g2_trace("zsdl layout=%u cmp=%u ztest=%u stest=%u bias=%u "
+                                       "early=%u n=%u",
+                                       i & 7, (i >> 3) & 7, (i >> 6) & 1, (i >> 7) & 1,
+                                       (i >> 8) & 1, (i >> 9) & 1, n);
+                  }
+               }
+            }
+         }
+#endif
+
          cfg.pixel_kill_operation = (enum mali_pixel_kill)out->earlyzs.kill;
          cfg.zs_update_operation = (enum mali_pixel_kill)out->earlyzs.update;
 
@@ -2769,6 +2832,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       dyn_gfx_state_dirty(cmdbuf, RS_CULL_MODE) ||
       dyn_gfx_state_dirty(cmdbuf, RS_LINE_MODE) ||
       dyn_gfx_state_dirty(cmdbuf, RS_FRONT_FACE) ||
+      /* PANVK_G2_ZS_EXP looks at the depth bias */
+      dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_BIAS_ENABLE) ||
 #if PAN_ARCH >= 11
       dyn_gfx_state_dirty(cmdbuf, RS_CONSERVATIVE_MODE) ||
 #endif

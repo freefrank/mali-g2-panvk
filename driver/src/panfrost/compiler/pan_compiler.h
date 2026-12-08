@@ -485,6 +485,8 @@ struct pan_shader_info {
          bool sidefx;
          bool sample_shading;
          bool early_fragment_tests;
+         /* enum gl_frag_depth_layout of the depth output */
+         uint8_t depth_layout;
          bool can_early_z, can_fpk;
          bool untyped_color_outputs;
          struct {

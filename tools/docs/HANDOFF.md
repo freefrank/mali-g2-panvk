@@ -192,11 +192,11 @@ Policy marker: biblioklept
 
 ## 4. 下一步
 
-1. 跑 HSR A/B（`abtest6.sh`）。有收益就把默认值改掉。
-2. 逐项查深度 pass 慢的原因：ZS 写回、AFBC ZS、tile 大小和 HSR。可以先用 `vulkan_tiles` 的 `MALI_G2_TILES_DEPTH_FORMAT=130` 加 `MALI_G2_TILES_TIMING=1` 复现。
-3. LOR 每帧 3 次 `copy_image` 目标都是 AFBC，现在走 tiler 加全屏片元；原厂用纯片元的 frame shader，可以改成不经过 tiler 的路径。
-4. 减少跨子队列同步：我们的 tiler 队列每帧约 25 次等待，原厂约 2 次。要先弄清 v15 `SHARED_SB_INC/DEC` 的语义。
-5. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
+（2026-12-08 更新。HSR A/B 已做，结果为负，见 2.2。）
+1. LOR 的 late-ZS：每帧被 late-ZS 杀掉的 quad 是原厂的约 2.2 倍（我们约 4.2 M，原厂约 1.95 M），正好等于多出来的约 2.2 M 光栅化 quad 和片元线程；early-ZS 测试数只多 13%。见 2.12。
+2. 片元端 tile 数（FRAG_PTILES）每三角形 1.48 倍，图元输出 1.23 倍。LOR 每帧 2 次 1920×1280 RGBA16F、2 次 648×430、2 次 642×430 的 `copy_image` 走图形管线（AFBC 目标）；RGBA16F 在 32 KiB tile buffer 下只有 2048 像素的 tile。原厂的 tile 大小还没对上。
+3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
+4. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
 
 ## 5. 实验开关
 
