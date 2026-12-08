@@ -4624,11 +4624,19 @@ g2_emit_ird_state(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf)
                    i < n ? ptrs[i] : 0);
    }
 
+   /* Same test as issue_fragment_jobs() for skipping the drain. */
+   const __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
+   const bool same = ok && ird->set_any && !ird->set_mixed && n == ird->set_n &&
+                     !memcmp(ptrs, ird->set, n * sizeof(ptrs[0]));
+   const bool wb_wait =
+      !ird->started ||
+      ((panvk_per_arch(g2_ird_mode)() & 8) && ird->owed && !same);
+
    struct mali_fragment_flags_3_packed flags3 = {0};
    if (ok) {
       pan_pack(&flags3, FRAGMENT_FLAGS_3, cfg) {
          cfg.ird_serialize = MALI_IRD_SERIALIZE_MODE_IMAGE_REGION;
-         cfg.ird_tile_writeback_wait = !cmdbuf->state.g2_ird.started;
+         cfg.ird_tile_writeback_wait = wb_wait;
       }
    }
    cs_move32_to(b, cs_sr_reg32(b, FRAGMENT, FLAGS_3), flags3.opaque[0]);
@@ -4769,6 +4777,10 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
       if (ird->owed) {
          if (ird->cur_ok && (same || (ird_mode & 4))) {
             panvk_g2_rec_stat(PANVK_G2_REC_IRD_SAME);
+         } else if (ird->cur_ok && (ird_mode & 8)) {
+            /* g2_emit_ird_state() set IRD tile writeback wait. */
+            panvk_g2_rec_stat(PANVK_G2_REC_IRD_DIFF);
+            ird->set_any = false;
          } else {
             panvk_g2_rec_stat(ird->cur_ok ? PANVK_G2_REC_IRD_DIFF
                                           : PANVK_G2_REC_IRD_NOK);

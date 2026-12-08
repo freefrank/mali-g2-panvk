@@ -123,6 +123,16 @@ Policy marker: biblioklept
 - **TOTK 的屏障对**：诊断日志（seq1）里几乎每个 pass 前都是 `ALL_COMMANDS→片元阶段（MEMORY_WRITE→MEMORY_READ|WRITE）` 加 `片元阶段→片元阶段（附件写→SHADER_READ|附件读写）`。`MALI_G2_TILES_TOTK_BARRIER=1` 复现这一对：vendor 每 pass 6.4–6.6 µs，和没有屏障一样；我们 17.6 µs（CLEAR）/ 19.9 µs（LOAD）。
 - **vendor 怎么做**（`tools/work/vendor-snap/totkb-vendor-decoded.txt`，x86 版 csdecode 用 `wsl-csdecode.sh` 编、`wsl-decode.sh` 解）：片元队列两个 pass 之间没有 FLUSH_CACHE2，也没有等全部迭代器，只有几条 `SHARED_SB_DEC`。RUN_FRAGMENT2 的 `FLAGS_3` 是 `IRD serialize = Image region`，第一个 pass 还带 `IRD tile writeback wait`（0x43，之后 0x03）。IRD 缓冲指针是本 pass 所有输出缓冲的地址，按 Z 头、S 头、CRC 基址、颜色头顺序紧排；只采样的纹理不在里面。推测硬件按图像区域让后面的读等前面的写回，所以片元到片元的屏障不需要排空。我们从没设过 FLAGS_3 和 IRD 指针。
 
+## 2.7 2026-12-08 IRD（`PANVK_G2_IRD`，默认关）
+
+- **实现**（eeb204d、81c06f8）：位 0 每个 pass 按 vendor 顺序填 IRD_BUFFER_POINTER_0..10（Z、S、CRC、颜色目标地址），`FLAGS_3 = Image region`，命令缓冲第一个片元任务加 `IRD tile writeback wait`；分层、多平面的 pass 不填。位 1：只在片元之间排序的屏障（没有别的队列等 FRAG、不需要 L2/LSC 维护、不涉及 HOST、主命令缓冲、之前没有片元着色器写存储）不排空片元队列，推迟到下一个 pass；那个 pass 只有在和上次排空以来所有片元任务写同一组目标时才跳过排空。位 2（=7）不做这个检查，和 vendor 一样，**不安全**，只测量。诊断打开时每 5 s 一行 `irdstat`。
+- **`tools/vulkan_ird`**（1920×1080，8 轮，跨 tile 镜像采样）：模式 0 写后读（RAW），模式 1 先采样再覆写（WAR）。`IRD_BARRIER=none` 时 IRD 关闭必错，说明测试能抓到冒险。
+  - RAW：IRD 打开后即使没有屏障也 bad=0，硬件确实按区域让后面的读等前面的写。
+  - WAR：TOTK 式屏障下，vendor 和不检查目标的 IRD（3/7，exp14）都错（14–39 万像素）；`ALL_COMMANDS→ALL_COMMANDS` 屏障下 vendor 正确。也就是 vendor 在 TOTK 这种屏障上本身就有 WAR 冒险。exp15 起位 1 加了同目标检查，WAR 正确。
+  - 回归 36/36（IRD=3，exp14、exp15）。TOTK 截图正常。
+- **TOTK 结果**：每秒约 4200 个 pass、1.1 万次屏障。能放宽的屏障约 1 万次/s，保留的约 2600 次/s（有别的队列等 FRAG）、290 次/s（其他）。但**每个 pass 的目标都和前一个不同**（`pass=same0/diff4220`），所以写后读安全的 IRD=3 等于把排空挪到下一个 pass 开头，帧率 22.0 对 21.7–22.2，没有收益。不检查目标的 IRD=7 也只有 22.3–22.4。
+- **`BARRIER_SKIP=2` 的 24 fps 不是 IRD 能拿到的上界**：skip 后的修正循环会把等 FRAG 的 VT、计算等待一起去掉（recstat 里 x01 从 1600/s 降到 0，x21 从 2050/s 降到 465/s），这部分不安全。IRD=1 + skip=2 是 23.6–23.7，单 skip=2 是 23.9，IRD 本身约 1% 开销。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -170,6 +180,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_QUIET_SKIP` | 默认 3。位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前；VT 只等 FRAG 时按 LAZY_WAITS 的规则，等别的队列时在进入渲染通道前发出 |
 | `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
+| `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3 目标不同时用 IRD tile writeback wait 代替排空（试验中）。见 2.7，默认关 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |

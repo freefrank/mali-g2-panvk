@@ -348,13 +348,19 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
  * accesses to a job's own outputs, but not a later job's writes to what an
  * earlier one samples (write-after-read). Bit 2, measurement only, unsafe:
  * skip that check, as the vendor driver does. */
+/* Bit 3 (with bit 1): such a job sets IRD tile writeback wait instead of
+ * draining in the command stream. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 0)
 
 unsigned
 panvk_per_arch(g2_ird_mode)(void)
 {
-   const unsigned mode = debug_get_option_g2_ird();
-   return (mode & 4) ? 7 : (mode & 2) ? 3 : (mode & 1);
+   unsigned mode = debug_get_option_g2_ird();
+   if (mode & 12)
+      mode |= 2;
+   if (mode & 2)
+      mode |= 1;
+   return mode;
 }
 #endif
 
