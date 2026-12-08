@@ -67,6 +67,13 @@ Policy marker: biblioklept
 - **每通道命令流**：`tools/work/cstrace/` 里有 `PANVK_DEBUG=trace` 解码的 3 通道命令流。每个通道结束时三个子队列都会遍历时间戳查询链（两次访存往返），现在没有写过时间戳查询的命令缓冲会跳过（默认开启，回归 36/36）。tiler OOM 上下文只写实际用到的 CRC 地址（默认开启，回归 36/36，合成测试里差别在噪声内）。共享 scoreboard 通过属性开启也确认生效（合成测试 135 对 151 ms），TOTK 里 21.22 / 21.21 对 20.70 / 21.42 FPS，计数器前后差 2% 以内，看不出收益。
 - **最大的两个片元着色器**：`4-9c431eee`（7450 条，BRANCH 1531、ICMP 969、CSEL 518、ATOM1_RETURN 104，像是间接下标被展开成 if-else 树），`4-0ea21a4a`（6245 条，LOAD 2365、STORE 990，局部数组放在 scratch）。panfrost 对 ≤8 个元素的数组用 if-else 树，更大的进 scratch。哪个着色器热还没测。
 
+## 2.4 2026-12-08 TOTK 帧率曲线、跨队列等待、GPU heap
+
+- **帧率曲线**：基准场景是过场动画，游戏日志写着 `cutscene: presents held at 30 fps`，前约 14 s 我们和 vendor 都跑满这个 30 帧上限。t≈15 s 起 vendor 掉到约 28，我们掉到约 20。掉帧那一刻，我们的 GPU 映射里多出一块 55296 KiB（大栈档位的 TLS）。同期 shader 日志里有一个片元 shader `tls 3024 scratch 256 spills 990 fills 2365`（8240 条指令），还有不少顶点 shader 各溢出 50–860 次。这和计数器里 LS_MEM_READ_FULL 15 倍、LS_MEM_WRITE_FULL 5.7 倍对得上，下一步是减少寄存器溢出。
+- **跨队列等待按对拆分**（`PANVK_G2_BARRIER_SKIP_PAIRS`，只测量）：基线 20.91 / 20.60 / 20.92 / 21.36。只有去掉 VT 等 FRAG（x01，与 x21 一起去）有效，22.05 / 21.89，约 +5%。单去 x21、x02+x12、x20 都在噪声内。`PANVK_G2_LAZY_WAITS`（默认关）就是为了合法地拿到这 5%：把 VT 对 FRAG 的等待推迟到真正可能读到片元输出的 draw 前。回归和 A/B 结果待补。
+- **GPU heap（游戏的 `gpu_heap` 设置，`LARECOMP_VK_MEMFD=1`）**：8gen3 能跑 1080p60，是因为 Adreno 有 IO 一致性，游戏把 guest heap 直接当 GPU 内存。游戏帮助文本说关掉这项帧率约减半，Adreno 830 上是 15 对 35 fps。这颗 SoC 的 GPU 设备树是 `system-coherency = <0x1f>`（COHERENCY_NONE）。游戏的探测在我们驱动上报告 AHB 方式“GPU 看不到 CPU 写入的数据”，所以在 Mali 上，不管哪个驱动，游戏都走 CPU 拷贝（每帧约 34 MB）。这是平台限制，驱动补不上。
+- **kbase 内存导出**：原来声明可导出 opaque fd / dma-buf，但 `bo_export` 没实现，`vkGetMemoryFdKHR` 一直失败。现在可导出的分配改从 `/dev/dma_heap/system-uncached` 申请，再以 UMM 导入 kbase。导入的 dma-buf 保留一份 fd，可以再导出。带 dma-buf 的 BO 通过 dma-buf 本身 mmap，所以 placed map 对它们有效；kbase 自己的内存仍不接受 MAP_FIXED。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -108,6 +115,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_FRAG_IMPLICIT_INV` | 1 时片元队列在屏障处不再显式失效只读缓存，依赖 RUN_FRAGMENT 自带的失效 |
 | `PANVK_G2_FLUSH_DEDUP` | 1 时连续屏障之间没有新指令、也没有新的自等时，跳过已经做过的缓存刷新 |
 | `PANVK_G2_BARRIER_SKIP` | **不安全，只测量**。按位丢掉不涉及 HOST 的管线屏障里的部分内容：1 跨队列等待，2 片元自等，4 VT/计算自等，8 缓存刷新 |
+| `PANVK_G2_BARRIER_SKIP_PAIRS` | **不安全，只测量**。第 i*3+j 位：子队列 i 不再等 j（0 VT、1 FRAG、2 计算） |
+| `PANVK_G2_LAZY_WAITS` | 1 时 VT 对 FRAG 的等待和计算队列的等待推迟到可能读到结果的 draw/dispatch 前再发 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
