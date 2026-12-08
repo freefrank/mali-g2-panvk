@@ -850,7 +850,20 @@ struct g2_promo_load {
    uint32_t key; /* ptr_word << 16 | 32-bit word offset */
 };
 
-static char g2_promo_first_fail[32];
+static char g2_promo_first_fail[64];
+
+/* FAU byte offset of a 32-bit component of a load_push_constant, or -1. */
+static int
+g2_push_word_off(nir_scalar s)
+{
+   if (s.def->bit_size != 32 || !nir_scalar_is_intrinsic(s) ||
+       nir_scalar_intrinsic_op(s) != nir_intrinsic_load_push_constant)
+      return -1;
+   nir_intrinsic_instr *pc = nir_def_as_intrinsic(s.def);
+   if (!nir_src_is_const(pc->src[0]))
+      return -1;
+   return nir_intrinsic_base(pc) + nir_src_as_uint(pc->src[0]) + s.comp * 4;
+}
 
 static int
 g2_promo_cmp_u32(const void *a, const void *b)
@@ -900,8 +913,8 @@ g2_promo_match(const struct panvk_shader_variant *shader,
    }
 
    /* The pointer may be one 64-bit push constant, or two 32-bit halves of
-    * one put back together. */
-   unsigned half_off = 0;
+    * one put back together (possibly from two separate loads). */
+   int fau_off;
    if (nir_scalar_is_alu(s) &&
        (nir_scalar_alu_op(s) == nir_op_pack_64_2x32_split ||
         nir_scalar_alu_op(s) == nir_op_pack_64_2x32)) {
@@ -917,12 +930,20 @@ g2_promo_match(const struct panvk_shader_variant *shader,
             nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]));
       }
       *why = 5;
-      if (lo.def != hi.def || hi.comp != lo.comp + 1 ||
-          lo.def->bit_size != 32 || !nir_scalar_is_intrinsic(lo) ||
-          nir_scalar_intrinsic_op(lo) != nir_intrinsic_load_push_constant)
+      const int lo_off = g2_push_word_off(lo), hi_off = g2_push_word_off(hi);
+      if (lo_off < 0 || hi_off != lo_off + 4) {
+         if (g2_promo_first_fail[0] == 0) {
+            snprintf(g2_promo_first_fail, sizeof(g2_promo_first_fail),
+                     "lo%d:%s hi%d:%s", lo_off,
+                     nir_scalar_is_alu(lo) ? nir_op_infos[nir_scalar_alu_op(lo)].name :
+                     nir_scalar_is_intrinsic(lo) ? nir_intrinsic_infos[nir_scalar_intrinsic_op(lo)].name : "o",
+                     hi_off,
+                     nir_scalar_is_alu(hi) ? nir_op_infos[nir_scalar_alu_op(hi)].name :
+                     nir_scalar_is_intrinsic(hi) ? nir_intrinsic_infos[nir_scalar_intrinsic_op(hi)].name : "o");
+         }
          return false;
-      half_off = lo.comp * 4;
-      s = lo;
+      }
+      fau_off = lo_off;
    } else {
       *why = 4;
       if (!nir_scalar_is_intrinsic(s) ||
@@ -938,17 +959,11 @@ g2_promo_match(const struct panvk_shader_variant *shader,
          return false;
       }
       *why = 5;
-      if (s.def->bit_size != 64 || s.comp != 0)
+      nir_intrinsic_instr *pc = nir_def_as_intrinsic(s.def);
+      if (s.def->bit_size != 64 || s.comp != 0 || !nir_src_is_const(pc->src[0]))
          return false;
+      fau_off = nir_intrinsic_base(pc) + nir_src_as_uint(pc->src[0]);
    }
-
-   nir_intrinsic_instr *pc = nir_def_as_intrinsic(s.def);
-   *why = 5;
-   if (!nir_src_is_const(pc->src[0]))
-      return false;
-
-   const unsigned fau_off =
-      nir_intrinsic_base(pc) + nir_src_as_uint(pc->src[0]) + half_off;
    if (fau_off % FAU_WORD_SIZE)
       return false;
 

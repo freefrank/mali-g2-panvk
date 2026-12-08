@@ -72,7 +72,8 @@ panvk_g2_trace(const char *format, ...)
    clock_gettime(CLOCK_MONOTONIC, &now);
    if (trace_after_s && now.tv_sec - trace_start_s < trace_after_s &&
        strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7) &&
-       strncmp(format, "irdstat", 7))
+       strncmp(format, "irdstat", 7) && strncmp(format, "bdapush", 7) &&
+       strncmp(format, "shader ready", 12))
       goto out;
    char message[1024];
    int prefix = snprintf(message, sizeof(message),
