@@ -15,7 +15,15 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_CROSS_WAIT = PANVK_G2_REC_SELF_WAIT + 3,
    /* cache flush on subqueue i: + i */
    PANVK_G2_REC_FLUSH = PANVK_G2_REC_CROSS_WAIT + 9,
-   PANVK_G2_REC_COUNT = PANVK_G2_REC_FLUSH + 3,
+   /* waits deferred at a barrier / emitted later, per waiting subqueue */
+   PANVK_G2_REC_LAZY_DEFER = PANVK_G2_REC_FLUSH + 3,
+   PANVK_G2_REC_LAZY_EMIT = PANVK_G2_REC_LAZY_DEFER + 3,
+   /* why a draw emitted the deferred vertex/tiler wait */
+   PANVK_G2_REC_LAZY_VT_TEX = PANVK_G2_REC_LAZY_EMIT + 3,
+   PANVK_G2_REC_LAZY_VT_VSSTORE,
+   PANVK_G2_REC_LAZY_VT_FSSTORE,
+   PANVK_G2_REC_LAZY_VT_COND,
+   PANVK_G2_REC_COUNT,
 };
 
 extern unsigned long panvk_g2_rec_stats[PANVK_G2_REC_COUNT];

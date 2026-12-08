@@ -3036,14 +3036,15 @@ static void
 update_prims_generated_query(struct panvk_cmd_buffer *cmdbuf,
                              const struct panvk_draw_info *draw)
 {
-   struct cs_builder *b =
-      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
    struct vk_input_assembly_state *ia = &cmdbuf->vk.dynamic_graphics_state.ia;
    struct panvk_prims_generated_query_state *state =
       &cmdbuf->state.gfx.prims_generated_query;
 
    if (!state->ptr)
       return;
+
+   struct cs_builder *b =
+      panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 
    assert(!draw->index.index_size || !ia->primitive_restart_enable);
 
@@ -3554,6 +3555,36 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
 
+#if PAN_ARCH == 15
+   {
+      /* A wait on the fragment subqueue a barrier deferred has to be emitted
+       * before vertex work that could see fragment output: textures or
+       * images read by the vertex shader (they may be attachments), memory
+       * fragment shaders stored to before that barrier (vertex and index
+       * buffers, indirect arguments, anything the vertex shader loads), or
+       * vertex shader stores (WAR against fragment reads). Predicates for
+       * conditional rendering are read by the command stream. */
+      __typeof__(cmdbuf->state.g2_lazy) *lazy = &cmdbuf->state.g2_lazy;
+      const struct panvk_shader_variant *fs_var =
+         panvk_shader_only_variant(get_fs(cmdbuf));
+
+      if (lazy->mask[PANVK_SUBQUEUE_VERTEX_TILER] &&
+          (vs->info.reads_images || vs->info.writes_global ||
+           lazy->fs_storage_before || cmdbuf->state.cond_render.enabled)) {
+         if (panvk_g2_diagnostics) {
+            panvk_g2_rec_stat(vs->info.reads_images ? PANVK_G2_REC_LAZY_VT_TEX
+                              : vs->info.writes_global ? PANVK_G2_REC_LAZY_VT_VSSTORE
+                              : lazy->fs_storage_before ? PANVK_G2_REC_LAZY_VT_FSSTORE
+                                                        : PANVK_G2_REC_LAZY_VT_COND);
+         }
+         panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
+      }
+
+      if (fs_var && fs_var->info.writes_global)
+         lazy->fs_storage_after = true;
+   }
+#endif
+
    if (cmdbuf->state.gfx.vi.base_instance != draw.instance.base) {
       cmdbuf->state.gfx.vi.base_instance = draw.instance.base;
       gfx_state_set_dirty(cmdbuf, BASE_INSTANCE);
@@ -3929,6 +3960,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                                   const VkRenderingInfo *pRenderingInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
+#if PAN_ARCH == 15
+   /* Until the pass ends, the draw path decides when the vertex/tiler
+    * subqueue emits barrier waits it deferred. */
+   cmdbuf->state.g2_lazy.in_render = true;
+#endif
    if (panvk_g2_diagnostics) {
       const VkRenderingAttachmentInfo *c0 =
          pRenderingInfo->colorAttachmentCount ? &pRenderingInfo->pColorAttachments[0] : NULL;
@@ -5002,6 +5038,10 @@ panvk_per_arch(CmdEndRendering2KHR)(
    /* If we're not suspending, we need to resolve attachments. */
    if (!suspending)
       panvk_per_arch(cmd_meta_resolve_attachments)(cmdbuf);
+
+#if PAN_ARCH == 15
+   cmdbuf->state.g2_lazy.in_render = false;
+#endif
 
    struct panvk_instr_end_args instr_info = {
       .render = {

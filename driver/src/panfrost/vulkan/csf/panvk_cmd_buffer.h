@@ -600,6 +600,28 @@ struct panvk_cmd_buffer {
          struct panvk_cache_flush_info flush[PANVK_SUBQUEUE_COUNT];
       } g2_last_barrier;
 
+      /* Cross-subqueue waits that barriers deferred (PANVK_G2_LAZY_WAITS):
+       * per waiting subqueue, the source subqueues, their relative sync
+       * points at the barrier and the cache flush to redo after waiting.
+       * Compute waits until it records anything; the vertex/tiler subqueue
+       * defers only its wait on the fragment subqueue, until a draw could
+       * observe fragment output or it records anything outside a render
+       * pass. */
+      struct {
+         uint32_t mask[PANVK_SUBQUEUE_COUNT];
+         int32_t sync_point[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+         struct panvk_cache_flush_info flush[PANVK_SUBQUEUE_COUNT];
+         bool in_render;
+         /* barrier and flush code touching the builders themselves */
+         bool suppress;
+         /* set around plain CmdPipelineBarrier2 barriers, the only ones that
+          * defer */
+         bool allow;
+         /* Fragment shaders with storage writes recorded before / after the
+          * last barrier the vertex/tiler wait was deferred at. */
+         bool fs_storage_before, fs_storage_after;
+      } g2_lazy;
+
       struct panvk_cond_render_state cond_render;
    } state;
 };
@@ -669,9 +691,22 @@ inherits_render_ctx(struct panvk_cmd_buffer *cmdbuf)
           (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT);
 }
 
+#if PAN_ARCH == 15
+void panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
+                                         uint32_t subqueue);
+#endif
+
 static inline struct cs_builder *
 panvk_get_cs_builder(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue)
 {
+#if PAN_ARCH == 15
+   /* Recording on a subqueue first emits the waits barriers deferred for it
+    * (PANVK_G2_LAZY_WAITS); inside a render pass the draw path decides for
+    * the vertex/tiler subqueue. */
+   if (cmdbuf->state.g2_lazy.mask[subqueue] && !cmdbuf->state.g2_lazy.suppress &&
+       (subqueue != PANVK_SUBQUEUE_VERTEX_TILER || !cmdbuf->state.g2_lazy.in_render))
+      panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, subqueue);
+#endif
    return &cmdbuf->state.cs[subqueue].builder;
 }
 

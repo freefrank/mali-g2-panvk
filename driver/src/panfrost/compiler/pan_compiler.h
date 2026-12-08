@@ -567,6 +567,8 @@ struct pan_shader_info {
    bool contains_barrier;
    bool separable;
    bool writes_global;
+   /* panvk v15: the shader samples or loads from textures or images */
+   bool reads_images;
    uint64_t outputs_written;
 
    /* Floating point controls that the driver should try to honour */

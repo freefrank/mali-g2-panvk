@@ -1296,6 +1296,28 @@ v9_build_gs_rast(struct panvk_device *dev, const struct v9_gs_out *outs, unsigne
 }
 #endif
 
+/* Whether the shader reads textures or images: barrier waits the vertex/tiler
+ * subqueue defers have to be emitted before such a vertex shader runs. */
+static bool
+g2_nir_reads_images(nir_shader *nir)
+{
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               return true;
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            const char *name =
+               nir_intrinsic_infos[nir_instr_as_intrinsic(instr)->intrinsic].name;
+            if (strstr(name, "image"))
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 static VkResult
 panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
                   VkShaderCreateFlagsEXT shader_flags,
@@ -1357,6 +1379,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       nir_serialize(&g2_dump, nir, true);
    }
    pan_shader_compile(nir, &input, &binary, &shader->info);
+   shader->info.reads_images = g2_nir_reads_images(nir);
    if (g2_dump.data && nir->info.stage == MESA_SHADER_FRAGMENT) {
       static uint32_t g2_fs_dumped;
       if (!g2_dump.out_of_memory && binary.size >= 14000 &&
@@ -2541,6 +2564,8 @@ panvk_per_arch(create_shader_from_binary)(struct panvk_device *dev,
 
    struct panvk_shader_variant *variant = &shader->variants[0];
    variant->info = *info;
+   /* No NIR to look at: assume the worst. */
+   variant->info.reads_images = true;
    variant->cs.local_size = local_size;
    variant->bin_ptr = bin_ptr;
    variant->bin_size = bin_size;
@@ -3597,6 +3622,7 @@ panvk_per_arch(create_internal_shader)(
 
    util_dynarray_init(&binary, nir);
    pan_shader_compile(nir, compiler_inputs, &binary, &shader->info);
+   shader->info.reads_images = g2_nir_reads_images(nir);
 
    panvk_per_arch(compiler_unlock)();
 

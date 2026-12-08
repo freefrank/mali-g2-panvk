@@ -13,6 +13,7 @@
 #include "genxml/gen_macros.h"
 
 #include "panvk_g2_trace.h"
+#include "util/hash_table.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
@@ -496,7 +497,16 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    const struct panvk_shader_variant *shader =
       panvk_shader_only_variant(cmdbuf->state.compute.shader);
    if (panvk_g2_diagnostics)
-      panvk_g2_trace("dispatch %ux%ux%u", groupCountX, groupCountY, groupCountZ);
+      panvk_g2_trace("dispatch %ux%ux%u sh=%08x wg=%ux%ux%u glob=%d tls=%u wls=%u",
+                     groupCountX, groupCountY, groupCountZ,
+                     shader && shader->bin_ptr ?
+                        _mesa_hash_data(shader->bin_ptr, shader->bin_size) : 0,
+                     shader ? shader->cs.local_size.x : 0,
+                     shader ? shader->cs.local_size.y : 0,
+                     shader ? shader->cs.local_size.z : 0,
+                     shader ? shader->info.writes_global : -1,
+                     shader ? shader->info.tls_size : 0,
+                     shader ? shader->info.wls_size : 0);
    struct panvk_dispatch_info info = {
       .wg_base = {baseGroupX, baseGroupY, baseGroupZ},
       .direct.wg_count = {groupCountX, groupCountY, groupCountZ},
