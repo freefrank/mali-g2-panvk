@@ -32,6 +32,7 @@ am force-stop $P
 sleep 2
 before=$(ls -t $LD/runtime-*.log 2>/dev/null | head -1)
 am start -n $P/.RuntimeActivity --es LO_SHADER_PACK_DOWNLOAD 0 >/dev/null
+t0=$(date +%s)
 F=/sys/class/devfreq/gpufreq_core/cur_freq
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 lim=${LOR_GPU_LIMIT_PAGES:-786432}   # 3 GiB of GPU pages, then stop the game
@@ -39,7 +40,7 @@ minavail=${LOR_MIN_AVAIL_KB:-1500000}
 GD=/sys/class/devfreq/gpufreq_core; omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
 sh $R/pinfreq.sh 979200000 $((300 + warm + samp)) > /dev/null 2>&1 &
 pin=$!
-t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; fs=0; fn=0
+t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   g=0; [ -n "$pid" ] && g=$(awk -v p=$pid '$1 == p { print $2 }' /proc/xgpu/gpu_memory)
@@ -57,18 +58,24 @@ while [ $t -lt $((300 + warm + samp)) ]; do
       # A confirm key landed on the update prompt and opened the browser: drop this run.
       killed="update prompt accepted t=$t"; break
     else
-      # Keys go by the log's clock (seconds since LOR started). A short keyevent is missed (down
-      # and up land in one frame), so hold the key. X is B: until 48 s it dismisses the update
-      # prompt, which shows up once the online check returns (~30 s) and swallows other keys.
-      # Then Enter is START (title screen) and Z is A (menu, save slot); see keyboard_map in
-      # LOR's settings.ini.
-      lt=$(tail -1 $log | sed 's/^\[ *\([0-9]*\).*/\1/'); lt=${lt:-0}
-      case "$lt" in *[!0-9]*) lt=0;; esac
-      if [ $lt -ge 24 ] && [ $((lt - lastkey)) -ge 6 ]; then
+      # A short keyevent is missed (down and up land in one frame), so hold the key; see
+      # keyboard_map in LOR's settings.ini. From 6 s after launch, every 3 s:
+      # - "update check:" says anything but up-to-date: X (B) once to dismiss the update prompt;
+      # - until the save list opens ("content create 'save'"), Enter (START, title screen) and
+      #   Z (A, picks the highlighted "continue" in the menu) in turn; Enter does nothing in the
+      #   menu;
+      # - then Z (A) on the save slot. Keys stop at "scene load".
+      lt=$(( $(date +%s) - t0 ))
+      if [ $lt -ge 6 ] && [ $((lt - lastkey)) -ge 3 ]; then
         lastkey=$lt; k=$((k + 1))
-        if [ $lt -lt 48 ]; then input keyevent --longpress KEYCODE_X; kb=$((kb + 1))
-        elif [ $(((k - kb) % 3)) = 1 ]; then input keyevent --longpress KEYCODE_ENTER
-        else input keyevent --longpress KEYCODE_Z; fi
+        u=$(grep -m1 'update check:' $log)
+        if [ -n "$u" ] && [ "${u#*up-to-date}" = "$u" ] && [ $kb = 0 ]; then
+          input keyevent --longpress KEYCODE_X; kb=1
+        elif grep -q "content create 'save'" $log || [ $((k % 2)) = 0 ]; then
+          input keyevent --longpress KEYCODE_Z
+        else
+          input keyevent --longpress KEYCODE_ENTER
+        fi
       fi
     fi
   fi
