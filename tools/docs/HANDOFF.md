@@ -103,7 +103,18 @@ Policy marker: biblioklept
 - **只读缓存失效每次约 3 µs**：模式 1 去掉缓存刷新（`BARRIER_SKIP=8`）后屏障本身几乎不花时间。TOTK 每帧约 1600 次 FLUSH_CACHE2，分布在三个队列上，之前两个减少刷新的开关在游戏里都没测出收益。
 - **跨队列等待的代价在被等的一方**：`QUIET_SKIP=1` 后模式 2 只剩计算队列 signal、VT 和 FRAG 各等一次，仍要 14 µs。拆开看：没人等时 4.9 µs，只有 VT 等 10.8 µs，只有 FRAG 等 15 µs。也就是说，有队列阻塞在 SYNC_WAIT 上时，计算队列每次派发会多花 5–10 µs。`QUIET_SKIP=3` 把空闲队列的等待推迟到它真正录命令（或者自己要 signal、或者 VT 进渲染通道）时，模式 2 降到 8–9 µs。
 - **TOTK 热缓存 A/B（exp8，回归 36/36）**：`QUIET_SKIP=3` 21.81 / 21.27，关闭 20.79 / 20.76 FPS，约 +3.6%，skipped≤1，标题画面截图一致。GPU profile 每帧忙碌 16.85 → 16.67 ms，dispatch 1.34 → 1.12 ms，收益主要来自队列间少了互相等待。
-- **每个 pass 的固定开销仍是大头**：单 draw pass 拟合固定 48 对 vendor 23 µs，每百万像素 0.069 对 0.038 ms。VT→FRAG 每个 pass 也是一次 SYNC_ADD + SYNC_WAIT，按上面的单价算约占 3–6 µs。
+- **每个 pass 的同步**：VT 每次 tiling 后、FRAG 每个 pass 后各做一次 SYNC_ADD，FRAG 再 SYNC_WAIT 等 VT。等这两个同步对象的只有屏障和 FRAG 对 VT 的等待；共享 scoreboard 接管后者以后，两次 SYNC_ADD 都可以省掉（`PANVK_G2_PASS_NOSIG`）。`tools/device/passlat.sh`（`vulkan_tiles` 64×64，每帧 600 个 pass，979 MHz，每 pass µs）：
+
+  | 配置 | 无屏障 | 附件屏障 | LOR 型屏障 |
+  | --- | --- | --- | --- |
+  | vendor | 5.3 | 6.6 | 16.7 |
+  | 基线 | 13.3 | 15.3 | 33.9 |
+  | 共享 SB | 11.9 | 13.5 | |
+  | 共享 SB + PASS_NOSIG=3 | 7.0 | 11.5 | 26.3（加 QUIET=3） |
+  | 再加 LAZY 规则的 VT→FRAG 推迟 | 7.0 | 11.5 | 16.0 |
+
+  附件屏障（COLOR_ATTACHMENT_OUTPUT→同阶段，只有附件写）多出的时间全在 FRAG 自等上一个 pass。vendor 不排空，RUN_FRAGMENT2 前只有 SHARED_SB_DEC，靠 `FLAGS_3 = 0x43`（`IRD serialize = Image region`、`IRD tile writeback wait`）和 IRD 缓冲指针让硬件按区域保序。我们没设 FLAGS_3，IRD 指针的含义也还不清楚。带 SHADER_READ 的屏障（LOR、TOTK 都是）vendor 也排空，所以这一项对两款游戏帮助不大。
+- **四个开关一起**（exp11，回归 36/36）：TOTK 21.91 / 21.90 / 22.09 对 20.95 / 20.89 FPS，约 +5%，截图一致。GPU profile 每帧忙碌 16.85 → 14.27 ms，单 draw pass 固定开销 48.8 → 39.2 µs，每百万像素 0.069 → 0.057 ms，dispatch 1.34 → 0.97 ms。exp12 起 `SHARED_SB`、`PASS_NOSIG=3`、`QUIET_SKIP=3`、`DISPATCH_NOSIG` 默认开启，属性设 0 可关。
 
 ## 3. 3 倍差距目前的结论
 
@@ -142,14 +153,15 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_TIB_SIZE` | 覆盖 tile buffer 大小（默认 32 KiB） |
 | `PANVK_KBASE_MEM_SET/CLR`、`PANVK_KBASE_FLUSH_MODE` | BO 内存标志、提交结束时的缓存刷新模式 |
 | `PANVK_G2_TILER_INITIAL_CHUNKS/MAX_CHUNKS`、`PANVK_G2_EXPERIMENTAL` | tiler heap 大小；关闭实验性特性 |
-| `PANVK_G2_SHARED_SB` | 1 时 VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步 |
+| `PANVK_G2_SHARED_SB` | 默认 1：VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步 |
+| `PANVK_G2_PASS_NOSIG` | 默认 3。位 0：FRAG 每个 pass 后不 signal；位 1（要求 SHARED_SB）：VT 每次 tiling 后不 signal |
 | `PANVK_G2_FRAG_IMPLICIT_INV` | 1 时片元队列在屏障处不再显式失效只读缓存，依赖 RUN_FRAGMENT 自带的失效 |
 | `PANVK_G2_FLUSH_DEDUP` | 1 时连续屏障之间没有新指令、也没有新的自等时，跳过已经做过的缓存刷新 |
 | `PANVK_G2_BARRIER_SKIP` | **不安全，只测量**。按位丢掉不涉及 HOST 的管线屏障里的部分内容：1 跨队列等待，2 片元自等，4 VT/计算自等，8 缓存刷新 |
 | `PANVK_G2_BARRIER_SKIP_PAIRS` | **不安全，只测量**。第 i*3+j 位：子队列 i 不再等 j（0 VT、1 FRAG、2 计算） |
 | `PANVK_G2_LAZY_WAITS` | 1 时 VT 对 FRAG 的等待和计算队列的等待推迟到可能读到结果的 draw/dispatch 前再发 |
-| `PANVK_G2_QUIET_SKIP` | 位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 或 VT 进入渲染通道前 |
-| `PANVK_G2_DISPATCH_NOSIG` | 1 时应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
+| `PANVK_G2_QUIET_SKIP` | 默认 3。位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前；VT 只等 FRAG 时按 LAZY_WAITS 的规则，等别的队列时在进入渲染通道前发出 |
+| `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |

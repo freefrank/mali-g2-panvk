@@ -33,15 +33,15 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_hsr, "PANVK_G2_HSR", 0)
  * tiling, SHARED_SB_DEC before the fragment job) instead of waiting on the vertex/tiler sync
  * object, which is what the vendor driver does. Every render pass that tiles does exactly one
  * of each, in the same command buffer. The sync object is still signalled for barriers and
- * submissions. Default off. */
+ * submissions. Default on. */
 #if PAN_ARCH == 15
-DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", true)
 #define G2_TILING_SHARED_SB 1
 /* PANVK_G2_PASS_NOSIG: bit 0, the fragment subqueue does not bump its sync object after each
  * render pass; bit 1, with PANVK_G2_SHARED_SB, neither does the vertex/tiler subqueue after
  * tiling. Only barriers wait on these sync objects, and they drain the subqueue and signal it
  * themselves. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 3)
 #endif
 
 #if PAN_ARCH >= 13

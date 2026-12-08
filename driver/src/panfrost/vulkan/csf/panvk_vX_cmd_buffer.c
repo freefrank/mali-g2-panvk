@@ -337,7 +337,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_lazy_waits, "PANVK_G2_LAZY_WAITS", false)
  * Bit 1 as well: pipeline barriers leave their waits pending (g2_lazy) until
  * the waiting subqueue records anything or signals, or for the vertex/tiler
  * subqueue a render pass starts. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
 #endif
 
 static void

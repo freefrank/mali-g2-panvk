@@ -104,9 +104,9 @@ void panvk_per_arch(cmd_signal_barrier)(
 }
 
 #if PAN_ARCH == 15
-/* Measurement: application dispatches don't bump the compute sync object.
+/* Application dispatches don't bump the compute sync object.
  * Barriers waiting on compute drain it and signal themselves. */
-DEBUG_GET_ONCE_BOOL_OPTION(g2_dispatch_nosig, "PANVK_G2_DISPATCH_NOSIG", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g2_dispatch_nosig, "PANVK_G2_DISPATCH_NOSIG", true)
 #endif
 
 static enum panvk_csf_barrier
