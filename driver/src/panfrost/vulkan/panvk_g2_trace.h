@@ -35,6 +35,8 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_IRD_SAME,
    PANVK_G2_REC_IRD_DIFF,
    PANVK_G2_REC_IRD_NOK,
+   /* ... or used IRD tile writeback wait instead (PANVK_G2_IRD bit 3) */
+   PANVK_G2_REC_IRD_WB,
    PANVK_G2_REC_COUNT,
 };
 

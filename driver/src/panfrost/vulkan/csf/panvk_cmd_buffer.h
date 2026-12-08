@@ -649,12 +649,17 @@ struct panvk_cmd_buffer {
          bool cur_ok;
          uint8_t cur_n;
          uint64_t cur[11];
-         /* Fragment jobs were recorded since the fragment subqueue last
-          * drained; all of them wrote exactly set[0..set_n) with IRD buffers
-          * unless set_mixed. */
+         /* set_jobs fragment jobs were recorded since the fragment subqueue
+          * last drained or ran a job with IRD tile writeback wait; all of
+          * them wrote exactly set[0..set_n) with IRD buffers unless
+          * set_mixed. */
          bool set_any, set_mixed;
          uint8_t set_n;
+         uint32_t set_jobs;
          uint64_t set[11];
+         /* What the job being recorded does about owed: nothing to order,
+          * rely on IRD, IRD tile writeback wait, or drain first. */
+         enum { G2_IRD_NONE, G2_IRD_SKIP, G2_IRD_WB, G2_IRD_DRAIN } decision;
          /* The fragment subqueue may have work in flight that IRD doesn't
           * order: fragment jobs without IRD buffers, fragment shader stores,
           * or work of an earlier or secondary command buffer. Cleared when a

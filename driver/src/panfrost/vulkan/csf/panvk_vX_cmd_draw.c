@@ -4624,13 +4624,22 @@ g2_emit_ird_state(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf)
                    i < n ? ptrs[i] : 0);
    }
 
-   /* Same test as issue_fragment_jobs() for skipping the drain. */
-   const __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
-   const bool same = ok && ird->set_any && !ird->set_mixed && n == ird->set_n &&
+   /* A barrier before this job left the fragment self-wait to it. */
+   __typeof__(cmdbuf->state.g2_ird) *ird = &cmdbuf->state.g2_ird;
+   const unsigned mode = panvk_per_arch(g2_ird_mode)();
+   const unsigned jobs = ird->set_any ? ird->set_jobs : 0;
+   const bool same = ok && jobs && !ird->set_mixed && n == ird->set_n &&
                      !memcmp(ptrs, ird->set, n * sizeof(ptrs[0]));
-   const bool wb_wait =
-      !ird->started ||
-      ((panvk_per_arch(g2_ird_mode)() & 8) && ird->owed && !same);
+   ird->decision = G2_IRD_NONE;
+   if (ird->owed && jobs) {
+      if (ok && (same || (mode & 4)))
+         ird->decision = G2_IRD_SKIP;
+      else if (ok && (mode & 8) && jobs == 1)
+         ird->decision = G2_IRD_WB;
+      else
+         ird->decision = G2_IRD_DRAIN;
+   }
+   const bool wb_wait = !ird->started || ird->decision == G2_IRD_WB;
 
    struct mali_fragment_flags_3_packed flags3 = {0};
    if (ok) {
@@ -4771,30 +4780,36 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
          ird->cur_n == ird->set_n &&
          !memcmp(ird->cur, ird->set, ird->cur_n * sizeof(ird->cur[0]));
 
-      /* A barrier left this job's ordering to IRD: fine for its own
-       * targets, but it may write what earlier jobs sample, or not use IRD
-       * at all. */
-      if (ird->owed) {
-         if (ird->cur_ok && (same || (ird_mode & 4))) {
-            panvk_g2_rec_stat(PANVK_G2_REC_IRD_SAME);
-         } else if (ird->cur_ok && (ird_mode & 8)) {
-            /* g2_emit_ird_state() set IRD tile writeback wait. */
-            panvk_g2_rec_stat(PANVK_G2_REC_IRD_DIFF);
-            ird->set_any = false;
-         } else {
-            panvk_g2_rec_stat(ird->cur_ok ? PANVK_G2_REC_IRD_DIFF
-                                          : PANVK_G2_REC_IRD_NOK);
-            cs_wait_slots(b, dev->csf.sb.all_iters_mask);
-            ird->set_any = false;
-         }
+      /* A barrier left this job's ordering to IRD (decided in
+       * g2_emit_ird_state()): fine for its own targets, but it may write
+       * what earlier jobs sample, or not use IRD at all. */
+      switch (ird->decision) {
+      case G2_IRD_SKIP:
+         panvk_g2_rec_stat(PANVK_G2_REC_IRD_SAME);
+         break;
+      case G2_IRD_WB:
+         panvk_g2_rec_stat(PANVK_G2_REC_IRD_WB);
+         ird->set_any = false;
+         break;
+      case G2_IRD_DRAIN:
+         panvk_g2_rec_stat(ird->cur_ok ? PANVK_G2_REC_IRD_DIFF
+                                       : PANVK_G2_REC_IRD_NOK);
+         cs_wait_slots(b, dev->csf.sb.all_iters_mask);
+         ird->set_any = false;
+         break;
+      default:
+         break;
       }
       if (!ird->set_any) {
          ird->set_any = true;
+         ird->set_jobs = 1;
          ird->set_mixed = !ird->cur_ok;
          ird->set_n = ird->cur_n;
          memcpy(ird->set, ird->cur, ird->cur_n * sizeof(ird->cur[0]));
-      } else if (!same) {
-         ird->set_mixed = true;
+      } else {
+         ird->set_jobs++;
+         if (!same)
+            ird->set_mixed = true;
       }
       if (!ird->cur_ok)
          ird->need_drain = true;

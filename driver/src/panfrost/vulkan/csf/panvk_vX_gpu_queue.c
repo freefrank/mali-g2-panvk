@@ -1605,11 +1605,12 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
                      rec[PANVK_G2_REC_LAZY_VT_TEX] / secs, rec[PANVK_G2_REC_LAZY_VT_VSSTORE] / secs,
                      rec[PANVK_G2_REC_LAZY_VT_FSSTORE] / secs, rec[PANVK_G2_REC_LAZY_VT_COND] / secs);
       panvk_g2_trace("irdstat per_s relax=%.0f keep=drain%.0f/waiter%.0f/other%.0f "
-                     "pass=same%.0f/diff%.0f/nok%.0f",
+                     "pass=same%.0f/diff%.0f/nok%.0f/wb%.0f",
                      rec[PANVK_G2_REC_IRD_RELAX] / secs, rec[PANVK_G2_REC_IRD_KEEP_DRAIN] / secs,
                      rec[PANVK_G2_REC_IRD_KEEP_WAITER] / secs,
                      rec[PANVK_G2_REC_IRD_KEEP_OTHER] / secs, rec[PANVK_G2_REC_IRD_SAME] / secs,
-                     rec[PANVK_G2_REC_IRD_DIFF] / secs, rec[PANVK_G2_REC_IRD_NOK] / secs);
+                     rec[PANVK_G2_REC_IRD_DIFF] / secs, rec[PANVK_G2_REC_IRD_NOK] / secs,
+                     rec[PANVK_G2_REC_IRD_WB] / secs);
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
    }

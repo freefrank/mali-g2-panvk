@@ -349,7 +349,9 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
  * earlier one samples (write-after-read). Bit 2, measurement only, unsafe:
  * skip that check, as the vendor driver does. */
 /* Bit 3 (with bit 1): such a job sets IRD tile writeback wait instead of
- * draining in the command stream. */
+ * draining in the command stream, when it is the only fragment job since the
+ * last drain or writeback wait (the wait is only known to order a job after
+ * its direct predecessor). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 0)
 
 unsigned

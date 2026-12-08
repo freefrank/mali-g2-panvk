@@ -5,7 +5,8 @@
  * usage: vulkan_ird <driver.so> [w] [h] [iters] [mode] [work]
  *   mode 0 (read after write): X <- write(k), barrier, Y[i] <- mirror(X), barrier; work slows
  *          the writer. mode 1 (write after read): Y[i] <- mirror(X) (work slows the reader),
- *          barrier, X <- write(k + 1), barrier.
+ *          barrier, X <- write(k + 1), barrier. mode 2: like mode 1 with a trivial pass to a
+ *          spare image between the read and the barrier (two jobs in flight at the barrier).
  *   IRD_BARRIER=none drops the barriers (the test should then fail), =totk (default) records the
  *   pair TOTKDroid uses: ALL_COMMANDS -> fragment stages memory, then fragment -> fragment
  *   attachment write -> shader read. IRD_BARRIER=full uses ALL_COMMANDS -> ALL_COMMANDS.
@@ -139,9 +140,9 @@ main(int argc, char **argv)
    DLOAD(vkCreateFence); DLOAD(vkQueueSubmit); DLOAD(vkWaitForFences);
 
    /* Images: X and Y[0..iters-1], RGBA8, optimal tiling (AFBC where the driver picks it). */
-   const uint32_t count = 1 + iters;
-   VkImage images[1 + MAX_Y];
-   VkImageView views[1 + MAX_Y];
+   const uint32_t count = (mode == 2 ? 2 : 1) + iters;
+   VkImage images[2 + MAX_Y];
+   VkImageView views[2 + MAX_Y];
    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM,
       .extent = {w, h, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -192,7 +193,7 @@ main(int argc, char **argv)
       .attachmentCount = 1, .pAttachments = &att, .subpassCount = 1, .pSubpasses = &sub};
    VkRenderPass rp;
    CHECK(vkCreateRenderPass(device, &rpi, NULL, &rp));
-   VkFramebuffer fbs[1 + MAX_Y];
+   VkFramebuffer fbs[2 + MAX_Y];
    for (uint32_t i = 0; i < count; i++) {
       VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
          .renderPass = rp, .attachmentCount = 1, .pAttachments = &views[i],
@@ -296,7 +297,7 @@ main(int argc, char **argv)
    CHECK(vkBeginCommandBuffer(cmd, &cbbi));
    vkCmdResetQueryPool(cmd, qp, 0, 2);
 
-   VkImageMemoryBarrier to_general[1 + MAX_Y];
+   VkImageMemoryBarrier to_general[2 + MAX_Y];
    for (uint32_t i = 0; i < count; i++)
       to_general[i] = (VkImageMemoryBarrier){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
          .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
@@ -345,7 +346,7 @@ main(int argc, char **argv)
    vkCmdDraw(cmd, 3, 1, 0, 0); \
    vkCmdEndRenderPass(cmd); } while (0)
 
-   if (mode == 1) {
+   if (mode != 0) {
       PASS(0, 0, 1, 0);
       VkMemoryBarrier first = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
@@ -362,6 +363,8 @@ main(int argc, char **argv)
          BARRIER();
       } else {
          PASS(1 + i, 1, 0, work);
+         if (mode == 2)
+            PASS(1 + iters, 0, 99, 0);
          BARRIER();
          PASS(0, 0, i + 2, 0);
          BARRIER();
@@ -406,7 +409,7 @@ main(int argc, char **argv)
       for (uint32_t y = 0; y < h; y++)
          for (uint32_t x = 0; x < w; x++) {
             uint32_t want = written(w - 1 - x, h - 1 - y, kk, wk);
-            if (mode == 1 && sentinel(x, y, work))
+            if (mode != 0 && sentinel(x, y, work))
                want = 0;
             if (px[(size_t)y * w + x] != want) {
                if (first_bad < 0)
