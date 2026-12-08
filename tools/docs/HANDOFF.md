@@ -77,6 +77,13 @@ Policy marker: biblioklept
 - **更正：3948dae 说的“TOTK 21→28 fps”是测量假象。** 游戏的 pipeline cache（`files/cache/vk_pipelines.bin`）一换驱动就作废，exp2 和 exp1 交替跑，每轮都是冷编译。游戏在 pipeline 没编好时会跳过对应的 draw，日志里是 `skipped (shader still building)`。exp2 遇到溢出的 shader 会编两次，最重的那个在设备上要编约 45 s。基准窗口里每 2 s 跳过 1200–1700 个 draw，所以帧率顶到 30。跳过停止后（t≈100 s），帧率回到 20。缓存热了以后，exp2 跑 20.5–21.6，和 exp1 一样。以后 A/B 一律先给每个驱动跑一轮预热，再用热缓存测，并且看每 2 s 那行 `[vk] t=` 里的 `skipped` 必须是 0（`chain-exp3.sh` 里有统计）。之前和 vendor 比的 28.32 也要按这个办法重测。
 - **lazy waits 在热缓存下**：开 21.19 / 21.62 / 21.28，关 21.04 / 20.51 / 21.17，约 +1.7%。
 - **寄存器溢出的根因（host 回放，TOTK 的 dump 在 `tools/work/totknir/`）**：SSA spiller 把需求压到 64 之后，LCRA 还要再溢出几百轮（fs-5 395 轮，vs-1 550 轮）。每轮都要重建干涉图，所以重 shader 在 host 上要编 10–20 s。最大活跃点在循环回边块的末尾：每个溢出的 phi 都先在前驱里 load 或物化到一个寄存器，跨过这条边，再到后继里 store 回去。于是一个循环要重置几十个溢出的累加器时，块边界上就有 60 多个寄存器同时活跃。现在改成：所有前驱都只有这一个后继、源槽也不是同块其他 phi 写的槽时，直接在前驱里写进槽。效果：fs-5 的 tls 3680→2704，fills 2970→2549；vs-1 的 tls 2816→1904，fills 1795→1215；全语料 TLS 21856→19680。同时把“编两次”限制在 LCRA 不超过 64 轮的 shader 上，重 shader 的编译时间减半。spiller 自己的需求计算里，`has_spill_pcopy_reserved` 会多算 8 个寄存器，但 LCRA 并不保留这 8 个，所以把 spiller 的目标往下调（`PAN_G2_SSA_SLACK` 实验）只会更糟。
+- **exp4（7f33854）热缓存 A/B**：vendor 28.69 / 28.74 / 28.12，exp4 20.72 / 20.84 / 20.47，exp2 20.87，全部 skipped=0。溢出修复对帧率没有影响。vs-1 在 host 上仍要 325 轮 LCRA。试过两种改法：按程序顺序分配，以及把 SPLIT 保留成 MOV，都没有效果（节点编号本来就接近程序顺序；失败点上真正的问题是 LD_PKA 的 128 位结果只剩 2–3 个分量还活着，却仍占着整块对齐的 4 个寄存器）。
+- **游戏自带的 GPU profile**：TOTKDroid 有 `LARECOMP_GPUPROF_AT=<帧号>` 和 `LARECOMP_GPUPROF_SLOW=<ms>`。后者每 91 帧采一帧，日志里每个 pass、dispatch、present 一行 timestamp 间隔。汇总脚本 `tools/totk_gpuprof.py`，会去掉每次提交的最后一行（它一直算到下一次提交开始，含 CPU 侧空闲）。同场景各 10 帧（vendor-16 / exp4-8）：
+  - 每帧 GPU 忙碌时间 vendor 8.4 ms，我们 15.4 ms。
+  - 小 pass（约 104 个，< 200k 像素）2.85 → 5.09 ms；大 pass（约 36 个）3.85 → 6.35 ms；present（SMAA，1920×1080 放大到 3408×1917 写交换链）0.78 → 2.02 ms；dispatch（约 16 个）0.50 → 1.26 ms。
+  - 单 draw 的 pass 拟合下来，固定开销 23 对 44 µs，每百万像素 0.038 对 0.058 ms；很小的 pass 中位数是 12 对 31 µs。也就是每个 pass 固定多约 20 µs，每帧约 140 个 pass，合计接近 3 ms，比合成测试量到的每通道差距（7.8 µs）大。
+  - 寄存器溢出最重的 shader 不在热点上：过场动画里没有哪个 pass 特别突出，而是几乎每个 pass 都慢 1.5–3 倍。
+  - present 每像素的耗时是 vendor 的 2.6 倍，其他大 pass 是 1.5 倍。交换链是线性（`MALI_GRALLOC_USAGE_NO_AFBC`），而且导入的 dma-buf 不带 memory group，`PANVK_G2_IMPORT_GROUP` 就是为测这个加的（默认 0）。
 - **60 fps 设置**：`files/totkrecompandroid.ini` 里 `frame_rate=60` 已经开着，基准场景是过场动画，游戏自己限制在 30。
 
 ## 3. 3 倍差距目前的结论
