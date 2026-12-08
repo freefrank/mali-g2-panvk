@@ -21,6 +21,8 @@ static pthread_once_t trace_once = PTHREAD_ONCE_INIT;
 static int trace_fd = -1;
 static int trace_file_fd = -1;
 static atomic_size_t trace_file_bytes;
+static long long trace_start_s;
+static long long trace_after_s;
 bool panvk_g2_diagnostics;
 unsigned long panvk_g2_rec_stats[PANVK_G2_REC_COUNT];
 
@@ -47,6 +49,13 @@ init_trace(void)
                                memory_order_relaxed);
       }
    }
+
+   /* Per-event lines only after this many seconds, so a capped log holds the
+    * scene being measured rather than loading. Statistics lines always go. */
+   struct timespec start;
+   clock_gettime(CLOCK_MONOTONIC, &start);
+   trace_start_s = start.tv_sec;
+   trace_after_s = debug_get_num_option("PANVK_G2_TRACE_AFTER_S", 0);
 }
 
 void
@@ -61,6 +70,9 @@ panvk_g2_trace(const char *format, ...)
 
    struct timespec now;
    clock_gettime(CLOCK_MONOTONIC, &now);
+   if (trace_after_s && now.tv_sec - trace_start_s < trace_after_s &&
+       strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7))
+      goto out;
    char message[1024];
    int prefix = snprintf(message, sizeof(message),
                          "PANVK_G2_V1 pid=%ld tid=%ld t=%lld.%06ld ",

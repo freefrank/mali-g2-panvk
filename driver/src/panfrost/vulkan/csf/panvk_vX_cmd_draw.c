@@ -4933,6 +4933,9 @@ panvk_per_arch(CmdEndRendering2KHR)(
    bool suspending = cmdbuf->state.gfx.render.flags & VK_RENDERING_SUSPENDING_BIT;
    VkResult result;
 
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("endpass suspend=%d", suspending);
+
    if (!suspending) {
       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
       panvk_per_arch(cmd_select_tile_size)(cmdbuf);

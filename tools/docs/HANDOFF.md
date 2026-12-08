@@ -54,7 +54,16 @@ Policy marker: biblioklept
 - **屏障不等片元**（`PANVK_G2_VT_NO_FRAG_WAIT=1`，不安全，只测量）：21.33 / 21.47 对 20.9 左右，约 +2%，不值得冒险。
 - **共享 scoreboard**（`PANVK_G2_SHARED_SB`，默认关）：照 vendor 做法，VT 在 FINISH_TILING 后 `SHARED_SB_INC entry=1 defer=indirect`，FRAG 在 RUN_FRAGMENT2 前 `SHARED_SB_DEC entry=1`，代替 SYNC_ADD64/SYNC_WAIT64 的内存同步。64×64 多通道合成测试每通道 13.4 → 11.6 µs（−13%，两轮一致，渲染结果全对，用的是环境变量）。用属性开启后的回归和游戏 A/B 结果见下。按每帧约 200 个通道算，这项最多省约 0.35 ms/帧。
 - **计数器里还没解释的大头**（每帧，我们/vendor）：CSHWIF0_WAIT_BLOCKED 12.7M / 0.68M（约等于 ITER_FRAG_ACTIVE，像是片元流在等自己的作业），EXEC_INSTR_CVT 2.87 倍，LS_MEM_READ_FULL 15 倍、LS_MEM_WRITE_FULL 5.7 倍、BEATS_RD/WR_LSC 3.3 倍（TLS/局部数组访存），EXEC_STARVE_ICACHE 2.1 倍，L2_SNP_MSG_IN 24 倍，L2_RD_MSG_IN_CU 157 倍。
-- **TOTK 每帧的屏障和刷新**（rst1，`debug.mesa.panvk.g2.diagnostics=1` 时日志里的 `recstat` 行，按 20.8 FPS 折算）：约 165 个渲染通道、550 个屏障（每通道约 3.3 个），片元队列自等 530 次，三个子队列各做约 530 次 FLUSH_CACHE2（只是 others invalidate）并阻塞等待，合计约 1600 次/帧。vendor 同类合成测试的命令流里一条 FLUSH 都没有。两个对应的实验开关见第 5 节：`PANVK_G2_FLUSH_DEDUP`（连续屏障之间没有任何新指令时，不再重复已做过的刷新）和 `PANVK_G2_FRAG_IMPLICIT_INV`（片元队列依赖 RUN_FRAGMENT 自带的只读缓存失效）。
+- **TOTK 每帧的屏障和刷新**（rst1，`debug.mesa.panvk.g2.diagnostics=1` 时日志里的 `recstat` 行，按 20.8 FPS 折算）：约 165 个渲染通道、550 个屏障（每通道约 3.3 个），片元队列自等 530 次，三个子队列各做约 530 次 FLUSH_CACHE2（只是 others invalidate）并阻塞等待，合计约 1600 次/帧。vendor 在 `vulkan_tiles` 的命令流（`tools/work/vendor-snap/tiles-vendor-late-decoded.txt`）里每个通道也有约 3 条 FLUSH_CACHE2，所以刷新条数本身不能说明差距。两个对应的实验开关见第 5 节，TOTK 里都看不出收益：
+  - `PANVK_G2_FRAG_IMPLICIT_INV`（片元队列依赖 RUN_FRAGMENT 自带的只读缓存失效）：回归 36/36；开 21.15 / 20.79，关 20.73 / 20.61 FPS，约 +1.4%，在噪声内。
+  - `PANVK_G2_FLUSH_DEDUP`（连续屏障之间没有任何新指令时，不再重复已做过的刷新）：回归 36/36，刷新从每秒约 11000 次降到 4435 次（−60%）；开 20.80 / 21.68，关 21.18 / 20.62 FPS，在噪声内。
+- **TOTK 屏障序列**（seq1，诊断日志里逐条记录屏障、dispatch 和通道，5.2 s 约 100 帧，原始日志在 `tools/work/totk/seq1-events.log`，未入库）。每帧大约：
+  - 158 个 `M:780>780`（片元阶段到片元阶段，附件写到附件读写），每个通道开始前一个，只让片元队列自等。
+  - 128 个 `M:700>80`（附件写到片元着色器采样读），在通道内部，是模拟器的纹理屏障（反馈环）。
+  - 108 个 `M:10000>10000`（ALL_COMMANDS 到 ALL_COMMANDS），大多夹在 50 个 1×1×1 的小 dispatch 前后，三个队列全部排空。
+  - 103 个 `M:10000>780`（ALL_COMMANDS 到片元阶段），在通道前。
+  - 14 个 `M:10000>4000`（到 HOST 读）。
+  其余只有零星几个图像布局转换。也就是说屏障几乎全是不带资源的全局内存屏障，驱动没法按资源缩小范围。
 - **每通道命令流**：`tools/work/cstrace/` 里有 `PANVK_DEBUG=trace` 解码的 3 通道命令流。每个通道结束时三个子队列都会遍历时间戳查询链（两次访存往返），现在没有写过时间戳查询的命令缓冲会跳过（默认开启，回归 36/36）。tiler OOM 上下文只写实际用到的 CRC 地址（默认开启，回归 36/36，合成测试里差别在噪声内）。共享 scoreboard 通过属性开启也确认生效（合成测试 135 对 151 ms），TOTK 里 21.22 / 21.21 对 20.70 / 21.42 FPS，计数器前后差 2% 以内，看不出收益。
 - **最大的两个片元着色器**：`4-9c431eee`（7450 条，BRANCH 1531、ICMP 969、CSEL 518、ATOM1_RETURN 104，像是间接下标被展开成 if-else 树），`4-0ea21a4a`（6245 条，LOAD 2365、STORE 990，局部数组放在 scratch）。panfrost 对 ≤8 个元素的数组用 if-else 树，更大的进 scratch。哪个着色器热还没测。
 
@@ -98,6 +107,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SHARED_SB` | 1 时 VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步 |
 | `PANVK_G2_FRAG_IMPLICIT_INV` | 1 时片元队列在屏障处不再显式失效只读缓存，依赖 RUN_FRAGMENT 自带的失效 |
 | `PANVK_G2_FLUSH_DEDUP` | 1 时连续屏障之间没有新指令、也没有新的自等时，跳过已经做过的缓存刷新 |
+| `PANVK_G2_BARRIER_SKIP` | **不安全，只测量**。按位丢掉不涉及 HOST 的管线屏障里的部分内容：1 跨队列等待，2 片元自等，4 VT/计算自等，8 缓存刷新 |
+| `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
 ## 6. 迁移到 Windows + adb

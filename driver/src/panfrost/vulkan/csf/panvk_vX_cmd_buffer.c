@@ -308,6 +308,10 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_frag_implicit_inv, "PANVK_G2_FRAG_IMPLICIT_INV", f
 /* Skip a cache flush a back-to-back barrier repeats on a subqueue that has no
  * new work to wait for. */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_flush_dedup, "PANVK_G2_FLUSH_DEDUP", false)
+/* Measurement only, unsafe: drop parts of pipeline barriers that don't involve
+ * the host. Bit 0 cross-subqueue waits, bit 1 fragment self-waits, bit 2
+ * vertex/tiler and compute self-waits, bit 3 cache flushes. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip, "PANVK_G2_BARRIER_SKIP", 0)
 #endif
 
 static void
@@ -886,12 +890,65 @@ panvk_per_arch(emit_barrier)(struct panvk_cmd_buffer *cmdbuf,
    emit_barrier_csf(cmdbuf, deps);
 }
 
+#if PAN_ARCH == 15
+static bool
+g2_barrier_touches_host(const VkDependencyInfo *d)
+{
+   const VkPipelineStageFlags2 host = VK_PIPELINE_STAGE_2_HOST_BIT;
+
+   for (uint32_t i = 0; i < d->memoryBarrierCount; i++) {
+      if ((d->pMemoryBarriers[i].srcStageMask | d->pMemoryBarriers[i].dstStageMask) & host)
+         return true;
+   }
+   for (uint32_t i = 0; i < d->bufferMemoryBarrierCount; i++) {
+      if ((d->pBufferMemoryBarriers[i].srcStageMask |
+           d->pBufferMemoryBarriers[i].dstStageMask) & host)
+         return true;
+   }
+   for (uint32_t i = 0; i < d->imageMemoryBarrierCount; i++) {
+      if ((d->pImageMemoryBarriers[i].srcStageMask |
+           d->pImageMemoryBarriers[i].dstStageMask) & host)
+         return true;
+   }
+   return false;
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_cs_deps deps = {0};
+
+   if (panvk_g2_diagnostics) {
+      const VkDependencyInfo *d = pDependencyInfo;
+      char line[768];
+      int n = snprintf(line, sizeof(line), "barrier m=%u b=%u i=%u rp=%d",
+                       d->memoryBarrierCount, d->bufferMemoryBarrierCount,
+                       d->imageMemoryBarrierCount,
+                       cmdbuf->state.gfx.render.tiler != 0);
+      for (uint32_t i = 0; i < d->memoryBarrierCount && n < 600; i++) {
+         const VkMemoryBarrier2 *m = &d->pMemoryBarriers[i];
+         n += snprintf(line + n, sizeof(line) - n, " M:%llx>%llx:%llx>%llx",
+                       (unsigned long long)m->srcStageMask, (unsigned long long)m->dstStageMask,
+                       (unsigned long long)m->srcAccessMask, (unsigned long long)m->dstAccessMask);
+      }
+      for (uint32_t i = 0; i < d->bufferMemoryBarrierCount && n < 600; i++) {
+         const VkBufferMemoryBarrier2 *m = &d->pBufferMemoryBarriers[i];
+         n += snprintf(line + n, sizeof(line) - n, " B:%llx>%llx:%llx>%llx",
+                       (unsigned long long)m->srcStageMask, (unsigned long long)m->dstStageMask,
+                       (unsigned long long)m->srcAccessMask, (unsigned long long)m->dstAccessMask);
+      }
+      for (uint32_t i = 0; i < d->imageMemoryBarrierCount && n < 600; i++) {
+         const VkImageMemoryBarrier2 *m = &d->pImageMemoryBarriers[i];
+         n += snprintf(line + n, sizeof(line) - n, " I:%llx>%llx:%llx>%llx:%d>%d:%x",
+                       (unsigned long long)m->srcStageMask, (unsigned long long)m->dstStageMask,
+                       (unsigned long long)m->srcAccessMask, (unsigned long long)m->dstAccessMask,
+                       m->oldLayout, m->newLayout, m->subresourceRange.aspectMask);
+      }
+      panvk_g2_trace("%s", line);
+   }
 
    panvk_per_arch(add_cs_deps)(cmdbuf, pDependencyInfo, &deps, false);
 
@@ -908,6 +965,32 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 
    panvk_per_arch(collect_crc_invalidation_deps)(pDependencyInfo, &deps,
                                                  crc_addrs);
+
+#if PAN_ARCH == 15
+   const unsigned skip = debug_get_option_g2_barrier_skip();
+   if (skip && !deps.crc.count && !g2_barrier_touches_host(pDependencyInfo)) {
+      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         bool self = i == PANVK_SUBQUEUE_FRAGMENT ? (skip & 2) : (skip & 4);
+
+         if (skip & 1)
+            deps.dst[i].wait_subqueue_mask = 0;
+         if (self)
+            deps.src[i].wait_sb_mask &= ~dev->csf.sb.all_iters_mask;
+         if (skip & 8)
+            deps.src[i].cache_flush = (struct panvk_cache_flush_info){0};
+      }
+
+      /* A subqueue someone still waits on has to drain before signalling. */
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         u_foreach_bit(j, deps.dst[i].wait_subqueue_mask) {
+            if (!(deps.src[j].wait_sb_mask & dev->csf.sb.all_iters_mask))
+               deps.dst[i].wait_subqueue_mask &= ~BITFIELD_BIT(j);
+         }
+      }
+   }
+#endif
 
    panvk_per_arch(emit_barrier)(cmdbuf, deps);
 
