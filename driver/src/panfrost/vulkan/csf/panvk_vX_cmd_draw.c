@@ -37,6 +37,11 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_hsr, "PANVK_G2_HSR", 0)
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", false)
 #define G2_TILING_SHARED_SB 1
+/* PANVK_G2_PASS_NOSIG: bit 0, the fragment subqueue does not bump its sync object after each
+ * render pass; bit 1, with PANVK_G2_SHARED_SB, neither does the vertex/tiler subqueue after
+ * tiling. Only barriers wait on these sync objects, and they drain the subqueue and signal it
+ * themselves. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 0)
 #endif
 
 #if PAN_ARCH >= 13
@@ -4362,17 +4367,19 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
 
    cs_move64_to(b, add_val, 1);
    cs_vt_end(b, cs_defer_indirect());
-   panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
-                          MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
-                          cs_defer_indirect());
 #if PAN_ARCH == 15
    if (debug_get_option_g2_shared_sb()) {
       cs_emit(b, SHARED_SB_INC, I) {
          I.shared_entry = G2_TILING_SHARED_SB;
          I.defer_mode = MALI_CS_SHARED_SB_INCREMENT_DEFER_MODE_DEFER_INDIRECT;
       }
+      if (debug_get_option_g2_pass_nosig() & 2)
+         return;
    }
 #endif
+   panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
+                          MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
+                          cs_defer_indirect());
 #else
    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
    struct cs_index iter_sb = cs_scratch_reg32(b, 2);
@@ -4891,6 +4898,9 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
          }
       }
 
+#if PAN_ARCH == 15
+      if (!(debug_get_option_g2_pass_nosig() & 1))
+#endif
       panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_FRAGMENT, true,
                              MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr, async);
    }
@@ -4902,6 +4912,9 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
    }
 
    /* Update the frag seqno. */
+#if PAN_ARCH == 15
+   if (!(debug_get_option_g2_pass_nosig() & 1))
+#endif
    ++cmdbuf->state.cs[PANVK_SUBQUEUE_FRAGMENT].relative_sync_point;
 
 

@@ -958,8 +958,17 @@ g2_quiet_defer(struct panvk_cmd_buffer *cmdbuf,
          point = MAX2(point, lazy->sync_point[i][x]);
       lazy->sync_point[i][x] = point;
       lazy->mask[i] |= BITFIELD_BIT(x);
-      if (i == PANVK_SUBQUEUE_VERTEX_TILER)
-         lazy->vt_any = true;
+      /* A wait on the fragment subqueue alone follows the PANVK_G2_LAZY_WAITS
+       * rules: the draw path emits it before vertex work that could see
+       * fragment output. Anything else is emitted before a pass starts. */
+      if (i == PANVK_SUBQUEUE_VERTEX_TILER) {
+         if (x == PANVK_SUBQUEUE_FRAGMENT) {
+            lazy->fs_storage_before |= lazy->fs_storage_after;
+            lazy->fs_storage_after = false;
+         } else {
+            lazy->vt_any = true;
+         }
+      }
    }
 
    return true;
