@@ -990,6 +990,27 @@ main(int argc, char **argv)
                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT};
                   vkCmdPipelineBarrier(command, frag, frag, 0, 1, &att, 0, NULL, 0, NULL);
+               } else if (getenv("MALI_G2_TILES_LOR2_BARRIER")) {
+                  /* MALI_G2_TILES_LOR2_BARRIER: the pair Lost Odyssey 1.2 records between passes
+                   * (driver diagnostics M:700>1780:500>fa0, then M:1780>700:1520>780). The
+                   * destination includes TRANSFER, which panvk also maps to the compute subqueue. */
+                  const VkPipelineStageFlags att_stages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+                  const VkPipelineStageFlags readers = att_stages | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+                     VK_PIPELINE_STAGE_TRANSFER_BIT;
+                  const VkAccessFlags att_rw = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+                     VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                  VkMemoryBarrier after = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                     .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                     .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | att_rw | VK_ACCESS_TRANSFER_READ_BIT};
+                  vkCmdPipelineBarrier(command, att_stages, readers, 0, 1, &after, 0, NULL, 0, NULL);
+                  VkMemoryBarrier before = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                     .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                      VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+                     .dstAccessMask = att_rw};
+                  vkCmdPipelineBarrier(command, readers, att_stages, 0, 1, &before, 0, NULL, 0, NULL);
                } else {
                const int lor = getenv("MALI_G2_TILES_LOR_BARRIER") != NULL;
                VkMemoryBarrier again = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,

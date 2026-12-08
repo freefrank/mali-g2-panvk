@@ -9,7 +9,8 @@
  *          spare image between the read and the barrier (two jobs in flight at the barrier).
  *   IRD_BARRIER=none drops the barriers (the test should then fail), =totk (default) records the
  *   pair TOTKDroid uses: ALL_COMMANDS -> fragment stages memory, then fragment -> fragment
- *   attachment write -> shader read. IRD_BARRIER=full uses ALL_COMMANDS -> ALL_COMMANDS.
+ *   attachment write -> shader read. IRD_BARRIER=full uses ALL_COMMANDS -> ALL_COMMANDS,
+ *   =lor2 the pair Lost Odyssey 1.2 records between passes (destination includes TRANSFER).
  * Prints IRD_RESULT mode=.. iters=.. bad=<pixels> first_bad=.. gpu_us=<per iteration>.
  */
 #define VK_NO_PROTOTYPES
@@ -326,6 +327,24 @@ main(int argc, char **argv)
             VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | \
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT}; \
       vkCmdPipelineBarrier(cmd, frag, frag, 0, 1, &a2, 0, NULL, 0, NULL); \
+   } else if (!strcmp(barrier, "lor2")) { \
+      /* Lost Odyssey 1.2 between passes; TRANSFER in the destination makes other subqueues \
+       * wait on the fragment one. */ \
+      const VkPipelineStageFlags att = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | \
+         VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT; \
+      const VkPipelineStageFlags rd = att | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | \
+         VK_PIPELINE_STAGE_TRANSFER_BIT; \
+      const VkAccessFlags rw = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | \
+         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT; \
+      VkMemoryBarrier b1 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, \
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, \
+         .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | rw | VK_ACCESS_TRANSFER_READ_BIT}; \
+      vkCmdPipelineBarrier(cmd, att, rd, 0, 1, &b1, 0, NULL, 0, NULL); \
+      VkMemoryBarrier b2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, \
+         .srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | \
+            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, \
+         .dstAccessMask = rw}; \
+      vkCmdPipelineBarrier(cmd, rd, att, 0, 1, &b2, 0, NULL, 0, NULL); \
    } else if (!strcmp(barrier, "full")) { \
       VkMemoryBarrier all = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, \
          .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT, \
