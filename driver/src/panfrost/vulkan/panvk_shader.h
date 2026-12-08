@@ -385,11 +385,25 @@ enum panvk_bifrost_desc_table_type {
 #define MAX_SYSVAL_FAUS     MAX2(MAX_COMPUTE_SYSVAL_FAUS, MAX_GFX_SYSVAL_FAUS)
 #define MAX_PUSH_CONST_FAUS (MAX_PUSH_CONSTANTS_SIZE / FAU_WORD_SIZE)
 
+/* PAN_G2_BDA_PUSH: a run of 32-bit words read through a 64-bit user push
+ * constant pointer at a constant offset, copied by the command stream into
+ * the FAU buffer before the draw. */
+#define PANVK_G2_MAX_PROMO_RUNS 32
+struct panvk_g2_promo_run {
+   uint8_t ptr_word;   /* user push constant offset of the pointer / 8 */
+   uint8_t nwords;     /* 1..16 */
+   uint8_t fau_word;   /* destination, in 32-bit FAU words */
+   uint8_t pad;
+   uint32_t src_off;   /* bytes from the pointer */
+};
+
 struct panvk_shader_fau_info {
    BITSET_DECLARE(used_sysvals, MAX_SYSVAL_FAUS);
    BITSET_DECLARE(used_push_consts, MAX_PUSH_CONST_FAUS);
    uint32_t sysval_count;
    uint32_t total_count;
+   uint32_t promo_count;
+   struct panvk_g2_promo_run promo[PANVK_G2_MAX_PROMO_RUNS];
 };
 
 struct panvk_shader_desc_info {

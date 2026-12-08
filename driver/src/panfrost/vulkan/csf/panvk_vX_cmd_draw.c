@@ -2267,6 +2267,83 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH == 15
+/* PAN_G2_BDA_PUSH: copy the constants the shader reads through user push
+ * constant pointers into its FAU buffer (see g2_promote_bda_consts()). The
+ * pointers are known now, so the addresses are immediates; the command stream
+ * does the copy when it reaches this draw, after any earlier waits. Loads are
+ * batched into the scratch registers, then stored with one wait. */
+static void
+g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+                        const struct panvk_shader_variant *shader,
+                        struct pan_ptr fau, uint32_t repeat_count)
+{
+   const uint32_t nruns = shader->fau.promo_count;
+   if (!nruns || !fau.gpu)
+      return;
+
+   const uint64_t *push = cmdbuf->state.push_constants.data;
+   const unsigned data_regs = 40;
+   struct cs_index src = cs_scratch_reg64(b, 40);
+   struct cs_index dst = cs_scratch_reg64(b, 42);
+   bool any = false;
+
+   for (uint32_t r = 0; r < repeat_count; r++) {
+      const uint64_t fau_gpu =
+         fau.gpu + (uint64_t)r * shader->fau.total_count * sizeof(uint64_t);
+      uint32_t *fau_cpu =
+         (uint32_t *)((uint8_t *)fau.cpu +
+                      (size_t)r * shader->fau.total_count * sizeof(uint64_t));
+      unsigned first = 0, reg = 0;
+      int cur_ptr = -1;
+
+      cs_move64_to(b, dst, fau_gpu);
+      for (uint32_t i = 0; i <= nruns; i++) {
+         const struct panvk_g2_promo_run *run =
+            i < nruns ? &shader->fau.promo[i] : NULL;
+
+         /* Flush the batch: one wait for its loads, then the stores. */
+         if (!run || reg + run->nwords > data_regs) {
+            unsigned breg = 0;
+            for (uint32_t j = first; j < i; j++) {
+               const struct panvk_g2_promo_run *q = &shader->fau.promo[j];
+               if (!push[q->ptr_word])
+                  continue;
+               cs_store(b, cs_scratch_reg_tuple(b, breg, q->nwords), dst,
+                        BITFIELD_MASK(q->nwords), q->fau_word * 4);
+               breg += q->nwords;
+            }
+            first = i;
+            reg = 0;
+            if (!run)
+               break;
+            /* The next loads reuse the registers these stores read. */
+            cs_flush_stores(b);
+         }
+
+         const uint64_t ptr = push[run->ptr_word];
+         if (!ptr) {
+            /* A null pointer is never read by a valid draw; give zeros. */
+            memset(fau_cpu + run->fau_word, 0, run->nwords * 4);
+            continue;
+         }
+
+         if (cur_ptr != run->ptr_word) {
+            cs_move64_to(b, src, ptr);
+            cur_ptr = run->ptr_word;
+         }
+         cs_load_to(b, cs_scratch_reg_tuple(b, reg, run->nwords), src,
+                    BITFIELD_MASK(run->nwords), run->src_off);
+         reg += run->nwords;
+         any = true;
+      }
+   }
+
+   if (any)
+      cs_flush_stores(b);
+}
+#endif
+
 static VkResult
 prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
                       const struct panvk_draw_info *draw,
@@ -2288,13 +2365,17 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          vs_repeat_count = draw->indirect.draw_count;
    }
 
-   if (gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS)) {
+   if (gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS) ||
+       (PAN_ARCH == 15 && vs->fau.promo_count)) {
       struct pan_ptr push_uniforms;
       result = panvk_per_arch(cmd_prepare_gfx_push_uniforms)(
          cmdbuf, vs, &push_uniforms, vs_repeat_count);
       if (result != VK_SUCCESS)
          return result;
       cmdbuf->state.gfx.vs.push_uniforms = push_uniforms.gpu;
+#if PAN_ARCH == 15
+      g2_copy_promoted_consts(cmdbuf, b, vs, push_uniforms, vs_repeat_count);
+#endif
 
       cs_update_vt_ctx(b) {
          cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_FAU),
@@ -2303,7 +2384,8 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
       }
    }
 
-   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS)) {
+   if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS) ||
+       (PAN_ARCH == 15 && fs && fs->fau.promo_count)) {
       uint64_t fau_ptr = 0;
 
       if (fs) {
@@ -2313,6 +2395,9 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          if (result != VK_SUCCESS)
             return result;
          cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
+#if PAN_ARCH == 15
+         g2_copy_promoted_consts(cmdbuf, b, fs, push_uniforms, 1);
+#endif
 
          fau_ptr = cmdbuf->state.gfx.fs.push_uniforms |
                    ((uint64_t)fs->fau.total_count << 56);

@@ -26,6 +26,11 @@ uint32_t pan_get_compiler_flags(unsigned arch);
  * code, for the shader cache keys. */
 uint32_t pan_g2_compiler_key(void);
 
+/* PAN_G2_BDA_PUSH: panvk promotes constant-offset loads through 64-bit push
+ * constant pointers into FAU words that the command stream fills before the
+ * draw. Bit 0 fragment, bit 1 vertex, bit 2 also loads under control flow. */
+unsigned pan_g2_bda_push(void);
+
 bool pan_will_dump_shaders(unsigned arch);
 bool pan_want_debug_info(unsigned arch);
 bool pan_use_kraid(unsigned arch, mesa_shader_stage stage, bool internal);

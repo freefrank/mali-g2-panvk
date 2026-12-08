@@ -4,6 +4,7 @@
  */
 
 #include "pan_compiler.h"
+#include "util/u_debug.h"
 #include "nir_xfb_info.h"
 #include "pan_nir.h"
 
@@ -112,10 +113,19 @@ pan_get_compiler_flags(unsigned arch)
    }
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH", 0)
+
+unsigned
+pan_g2_bda_push(void)
+{
+   return debug_get_option_g2_bda_push();
+}
+
 uint32_t
 pan_g2_compiler_key(void)
 {
-   return MIN2(pan_g2_uniform_if_min(), 0xffff);
+   return MIN2(pan_g2_uniform_if_min(), 0xffff) |
+          (MIN2(pan_g2_bda_push(), 0xff) << 16);
 }
 
 const nir_shader_compiler_options *

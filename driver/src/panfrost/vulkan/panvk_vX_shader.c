@@ -837,6 +837,272 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
             nir_metadata_control_flow, shader);
 }
 
+#if PAN_ARCH == 15
+/* PAN_G2_BDA_PUSH: like the vendor driver, keep constants read through a
+ * 64-bit user push constant pointer at a constant offset (Xenia/DXC
+ * RawBufferLoad(ptr + imm)) in FAU words instead of a per-thread global load.
+ * The pointer value is known when the draw is recorded, so the command stream
+ * copies the words from memory into the FAU buffer right before the draw.
+ * Runs after lower_load_push_consts(), so load_push_constant offsets are
+ * already final FAU byte offsets. */
+struct g2_promo_load {
+   nir_intrinsic_instr *intr;
+   uint32_t key; /* ptr_word << 16 | 32-bit word offset */
+};
+
+static char g2_promo_first_fail[32];
+
+static int
+g2_promo_cmp_u32(const void *a, const void *b)
+{
+   const uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+   return x < y ? -1 : x > y;
+}
+
+static bool
+g2_promo_match(const struct panvk_shader_variant *shader,
+               nir_intrinsic_instr *intr, bool allow_cf, uint32_t *key,
+               unsigned *why)
+{
+   if (intr->intrinsic != nir_intrinsic_load_global &&
+       intr->intrinsic != nir_intrinsic_load_global_constant)
+      return false;
+
+   *why = 1;
+   if (intr->def.bit_size != 32 || intr->def.num_components > 4)
+      return false;
+   if (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT))
+      return false;
+
+   *why = 2;
+   if (!allow_cf &&
+       intr->instr.block->cf_node.parent->type != nir_cf_node_function)
+      return false;
+
+   nir_scalar s = nir_get_scalar(intr->src[0].ssa, 0);
+   uint64_t off = 0;
+   for (unsigned depth = 0; depth < 4; depth++) {
+      s = nir_scalar_chase_movs(s);
+      if (!nir_scalar_is_alu(s) || nir_scalar_alu_op(s) != nir_op_iadd)
+         break;
+      nir_scalar x = nir_scalar_chase_alu_src(s, 0);
+      nir_scalar y = nir_scalar_chase_alu_src(s, 1);
+      if (nir_scalar_is_const(y)) {
+         off += nir_scalar_as_uint(y);
+         s = x;
+      } else if (nir_scalar_is_const(x)) {
+         off += nir_scalar_as_uint(x);
+         s = y;
+      } else {
+         *why = 3;
+         return false;
+      }
+   }
+
+   /* The pointer may be one 64-bit push constant, or two 32-bit halves of
+    * one put back together. */
+   unsigned half_off = 0;
+   if (nir_scalar_is_alu(s) &&
+       (nir_scalar_alu_op(s) == nir_op_pack_64_2x32_split ||
+        nir_scalar_alu_op(s) == nir_op_pack_64_2x32)) {
+      nir_scalar lo, hi;
+      if (nir_scalar_alu_op(s) == nir_op_pack_64_2x32_split) {
+         lo = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 0));
+         hi = nir_scalar_chase_movs(nir_scalar_chase_alu_src(s, 1));
+      } else {
+         nir_alu_instr *alu = nir_def_as_alu(s.def);
+         lo = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]));
+         hi = nir_scalar_chase_movs(
+            nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[1]));
+      }
+      *why = 5;
+      if (lo.def != hi.def || hi.comp != lo.comp + 1 ||
+          lo.def->bit_size != 32 || !nir_scalar_is_intrinsic(lo) ||
+          nir_scalar_intrinsic_op(lo) != nir_intrinsic_load_push_constant)
+         return false;
+      half_off = lo.comp * 4;
+      s = lo;
+   } else {
+      *why = 4;
+      if (!nir_scalar_is_intrinsic(s) ||
+          nir_scalar_intrinsic_op(s) != nir_intrinsic_load_push_constant) {
+         if (g2_promo_first_fail[0] == 0) {
+            snprintf(g2_promo_first_fail, sizeof(g2_promo_first_fail), "%s",
+                     nir_scalar_is_alu(s) ?
+                        nir_op_infos[nir_scalar_alu_op(s)].name :
+                     nir_scalar_is_intrinsic(s) ?
+                        nir_intrinsic_infos[nir_scalar_intrinsic_op(s)].name :
+                        "other");
+         }
+         return false;
+      }
+      *why = 5;
+      if (s.def->bit_size != 64 || s.comp != 0)
+         return false;
+   }
+
+   nir_intrinsic_instr *pc = nir_def_as_intrinsic(s.def);
+   *why = 5;
+   if (!nir_src_is_const(pc->src[0]))
+      return false;
+
+   const unsigned fau_off =
+      nir_intrinsic_base(pc) + nir_src_as_uint(pc->src[0]) + half_off;
+   if (fau_off % FAU_WORD_SIZE)
+      return false;
+
+   const unsigned fau_idx = fau_off / FAU_WORD_SIZE;
+   *why = 6;
+   if (fau_idx < shader->fau.sysval_count)
+      return false;
+
+   unsigned rank = fau_idx - shader->fau.sysval_count, w, ptr_word = ~0u;
+   BITSET_FOREACH_SET(w, shader->fau.used_push_consts, MAX_PUSH_CONST_FAUS) {
+      if (rank-- == 0) {
+         ptr_word = w;
+         break;
+      }
+   }
+
+   *why = 7;
+   if (ptr_word == ~0u || (off % 4) || off >= 32768)
+      return false;
+
+   *key = (ptr_word << 16) | (uint32_t)(off / 4);
+   return true;
+}
+
+static void
+g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
+{
+   shader->fau.promo_count = 0;
+
+   const unsigned mode = pan_g2_bda_push();
+   if (!mode)
+      return;
+   if (!((nir->info.stage == MESA_SHADER_FRAGMENT && (mode & 1)) ||
+         (nir->info.stage == MESA_SHADER_VERTEX && (mode & 2))))
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct util_dynarray loads = UTIL_DYNARRAY_INIT;
+   unsigned seen = 0, why_hist[8] = {0};
+   g2_promo_first_fail[0] = 0;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_load_global &&
+             intr->intrinsic != nir_intrinsic_load_global_constant)
+            continue;
+         seen++;
+         uint32_t key;
+         unsigned why = 0;
+         if (g2_promo_match(shader, intr, mode & 4, &key, &why)) {
+            struct g2_promo_load l = {intr, key};
+            util_dynarray_append(&loads, l);
+         } else {
+            why_hist[why]++;
+         }
+      }
+   }
+
+   const unsigned nloads = util_dynarray_num_elements(&loads, struct g2_promo_load);
+   uint32_t *keys = NULL;
+   unsigned nkeys = 0, nwords = 0;
+   const unsigned base_word = shader->fau.total_count * 2;
+   /* Leave 8 64-bit FAU slots to the compiler's promoted immediates. */
+   const int budget = (int)(FAU_WORD_COUNT - 8) * 2 - (int)base_word;
+
+   if (nloads && budget > 0) {
+      keys = malloc(nloads * 4 * sizeof(uint32_t));
+      util_dynarray_foreach(&loads, struct g2_promo_load, l) {
+         for (unsigned c = 0; c < l->intr->def.num_components; c++)
+            keys[nkeys++] = l->key + c;
+      }
+      qsort(keys, nkeys, sizeof(uint32_t), g2_promo_cmp_u32);
+      unsigned u = 0;
+      for (unsigned i = 0; i < nkeys; i++) {
+         if (u == 0 || keys[u - 1] != keys[i])
+            keys[u++] = keys[i];
+      }
+      nkeys = u;
+
+      /* Build runs of consecutive source words; keys beyond the FAU budget or
+       * the run limit are dropped (their loads stay global loads). */
+      for (unsigned i = 0; i < nkeys && (int)nwords < budget; i++) {
+         struct panvk_g2_promo_run *run =
+            shader->fau.promo_count ?
+               &shader->fau.promo[shader->fau.promo_count - 1] : NULL;
+         const unsigned ptr_word = keys[i] >> 16, woff = keys[i] & 0xffff;
+         if (run && run->ptr_word == ptr_word && run->nwords < 16 &&
+             run->src_off / 4 + run->nwords == woff) {
+            run->nwords++;
+         } else {
+            if (shader->fau.promo_count == PANVK_G2_MAX_PROMO_RUNS)
+               break;
+            shader->fau.promo[shader->fau.promo_count++] =
+               (struct panvk_g2_promo_run){
+                  .ptr_word = ptr_word,
+                  .nwords = 1,
+                  .fau_word = base_word + nwords,
+                  .src_off = woff * 4,
+               };
+         }
+         nwords++;
+      }
+   }
+
+   unsigned promoted = 0;
+   if (nwords) {
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&loads, struct g2_promo_load, l) {
+         nir_def *comps[4];
+         bool ok = true;
+         const unsigned ptr_word = l->key >> 16, woff = l->key & 0xffff;
+         b.cursor = nir_before_instr(&l->intr->instr);
+         for (unsigned c = 0; c < l->intr->def.num_components && ok; c++) {
+            ok = false;
+            for (unsigned r = 0; r < shader->fau.promo_count; r++) {
+               const struct panvk_g2_promo_run *run = &shader->fau.promo[r];
+               if (run->ptr_word == ptr_word &&
+                   woff + c >= run->src_off / 4 &&
+                   woff + c < run->src_off / 4 + run->nwords) {
+                  const unsigned fw = run->fau_word + woff + c - run->src_off / 4;
+                  comps[c] = nir_load_push_constant(&b, 1, 32,
+                                                    nir_imm_int(&b, fw * 4),
+                                                    .base = 0, .range = 0);
+                  ok = true;
+                  break;
+               }
+            }
+         }
+         if (!ok)
+            continue;
+         nir_def_replace(&l->intr->def,
+                         nir_vec(&b, comps, l->intr->def.num_components));
+         promoted++;
+      }
+      shader->fau.total_count = DIV_ROUND_UP(base_word + nwords, 2);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("bdapush stage=%u globals=%u cand=%u promoted=%u words=%u "
+                     "runs=%u base=%u keys=%u why=%u/%u/%u/%u/%u/%u/%u base_op=%s",
+                     nir->info.stage, seen, nloads, promoted, nwords,
+                     shader->fau.promo_count, base_word, nkeys, why_hist[1],
+                     why_hist[2], why_hist[3], why_hist[4], why_hist[5],
+                     why_hist[6], why_hist[7], g2_promo_first_fail);
+
+   free(keys);
+   util_dynarray_fini(&loads);
+}
+#endif
+
 struct lower_ycbcr_state {
    uint32_t set_layout_count;
    struct vk_descriptor_set_layout *const *set_layouts;
@@ -1351,6 +1617,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
             nir_metadata_control_flow, &lower_sysvals_ctx);
 
    lower_load_push_consts(nir, shader);
+#if PAN_ARCH == 15
+   g2_promote_bda_consts(nir, shader);
+#endif
 
    /* Reserve sysvals/push-const, the compiler may fill the remaining space with
     * promoted constants. */
