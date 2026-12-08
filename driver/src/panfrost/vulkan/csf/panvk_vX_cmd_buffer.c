@@ -358,7 +358,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
  * draining in the command stream, when it is the only fragment job since the
  * last drain or writeback wait (the wait is only known to order a job after
  * its direct predecessor). */
-DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 11)
 
 unsigned
 panvk_per_arch(g2_ird_mode)(void)

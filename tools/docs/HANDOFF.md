@@ -158,6 +158,7 @@ Policy marker: biblioklept
 - **改法**：新增 `deferred_timestamps`，只有在 render pass 内写、且推迟到 pass 结束的时间戳（`panvk_cs_defer_timestamp`）才置位；执行二级命令缓冲时并入主命令缓冲。`CmdEndRendering` 改用它判断（RESUMING 的情况不变）。
 - passlat（64×64，979 MHz，µs/pass，IRD=11 + INV_BY_STAGE=1）：TOTK 屏障加 LOAD exp20 9.60 → exp21 6.37，vendor 6.33；无屏障 6.82 → 6.26。LOR 型屏障 15.65 → 15.78，vendor 16.61（vendor 也排空）。不设属性时 TOTK 屏障仍是 16.36，所以 IRD=11、INV_BY_STAGE=1 的默认值要改。
 - 回归：exp21 不设属性、ird=11 + inv.by.stage=1 都是 36/36。
+- **LOR 1.2.0 游戏内**（`lorbench.sh`，979 MHz，同一存档进图，30 s 预热、60 s 采样，两边都开 ird=11 + inv.by.stage=1，交替三轮）：exp21 29.69 / 29.63 / 28.82，exp20 25.26 / 27.29 / 25.53，约 +13%。
 
 ## 3. 3 倍差距目前的结论
 
