@@ -160,6 +160,14 @@ Policy marker: biblioklept
 - 回归：exp21 不设属性、ird=11 + inv.by.stage=1 都是 36/36。
 - **LOR 1.2.0 游戏内**（`lorbench.sh`，979 MHz，同一存档进图，30 s 预热、60 s 采样，两边都开 ird=11 + inv.by.stage=1，交替三轮）：exp21 29.69 / 29.63 / 28.82，exp20 25.26 / 27.29 / 25.53，约 +13%。
 
+## 2.11 2026-12-08 IRD=11、INV_BY_STAGE=1 改为默认；LOR 1.2 的屏障对
+
+- **默认值**（1dc9adf、0b6ce75）：`PANVK_G2_IRD` 默认 11，`PANVK_G2_INV_BY_STAGE` 默认 1；设 0 关闭。
+- TOTK（exp23，979 MHz，交替三轮，日志 FPS，skipped≤1）：默认 21.64 / 21.70 / 21.38，属性设 0 后 20.65 / 20.08 / 20.70，约 +5%。回归 36/36。
+- **LOR 1.2 的屏障对**：每个 pass 之间是 `700>1780 : 500>fa0`（附件写 → 附件读、片元 shader 读、TRANSFER），紧接 `1780>700 : 1520>780`。dst 里的 TRANSFER 让计算子队列等 FRAG，所以第一个屏障里 FRAG 有等待者，IRD 放宽走不到（keep=waiter）。`vulkan_tiles` 的 `MALI_G2_TILES_LOR2_BARRIER=1` 复现这一对。
+- passlat（64×64，979 MHz，µs/pass）：LOR2 屏障 vendor 11.17，exp23 19.22，exp23 属性设 0 为 18.86；再加 REPEAT_LOAD：vendor 10.75，exp23 19.68。每 pass 多约 8 µs，按每帧约 160 个 pass 算约 1.3 ms。
+- LOR 游戏内 vendor 59.3 fps（60 封顶，GPU 一直满载，约 16.4 M 周期/帧），我们约 29 fps。按三角形数归一的计数器：GPU_ACTIVE 1.44 倍，片元线程 1.34 倍（多出来的基本是 late-ZS kill，LZS_TEST 2.1 倍），指令发射 2.05 倍（CVT 2.5、LD_PKA 2.6、SFU 2.6、LS 读 3.6 倍）。主要差距在 shader 侧，不在屏障。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
