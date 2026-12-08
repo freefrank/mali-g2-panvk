@@ -47,15 +47,20 @@ while [ $t -lt $((300 + warm + samp)) ]; do
   if [ ${g:-0} -gt $lim ] || [ $avail -lt $minavail ]; then killed="gpu=$g avail=$avail t=$t"; break; fi
   [ -z "$log" ] && { l=$(ls -t $LD/runtime-*.log 2>/dev/null | head -1); [ "$l" != "$before" ] && log=$l; }
   if [ -n "$log" ] && [ -z "$map" ]; then
-    m=$(grep -o 'map=[^- ][^ ]*' $log | tail -1)
+    # "scene load: map <package> id=N" is logged as soon as the save starts loading; the map=
+    # field of the renderer lines only every 10 s, and keys pressed after the load pause the game.
+    m=$(grep -m1 'scene load: map ' $log)
     if [ -n "$m" ]; then
-      map=${m#map=}; mapts=$(grep 'map=[^- ]' $log | head -1 | sed 's/^\[ *\([0-9.]*\).*/\1/')
+      map=$(echo "$m" | sed 's/.*scene load: map \([^ ]*\).*/\1/'); mapts=$(echo "$m" | sed 's/^\[ *\([0-9.]*\).*/\1/')
       screencap -p $out/$label-map.png
-    elif [ $t -ge 25 ] && [ $((t % 6)) = 0 ]; then
-      # A short keyevent is missed (down and up land in one frame), so hold the key. Enter is
-      # START (title screen), Z is A (menu, save slot); see keyboard_map in LOR's settings.ini.
+    elif [ $t -ge 20 ] && [ $((t % 6)) = 0 ]; then
+      # A short keyevent is missed (down and up land in one frame), so hold the key. X is B
+      # (skips the update prompt at launch), Enter is START (title screen), Z is A (menu, save
+      # slot); see keyboard_map in LOR's settings.ini.
       k=$((k + 1))
-      if [ $((k % 3)) = 1 ]; then input keyevent --longpress KEYCODE_ENTER; else input keyevent --longpress KEYCODE_Z; fi
+      if [ $k = 1 ]; then input keyevent --longpress KEYCODE_X
+      elif [ $((k % 3)) = 2 ]; then input keyevent --longpress KEYCODE_ENTER
+      else input keyevent --longpress KEYCODE_Z; fi
     fi
   fi
   if [ -n "$mapts" ]; then
