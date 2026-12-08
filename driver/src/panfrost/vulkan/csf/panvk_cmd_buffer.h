@@ -591,6 +591,15 @@ struct panvk_cmd_buffer {
       bool contains_timestamp_queries;
       bool uses_poly_heap;
 
+      /* The last barrier, so a barrier right after it (nothing emitted on any
+       * subqueue in between) can skip cache flushes it already did. */
+      struct {
+         bool valid;
+         uintptr_t pos[PANVK_SUBQUEUE_COUNT];
+         uint16_t self_wait[PANVK_SUBQUEUE_COUNT];
+         struct panvk_cache_flush_info flush[PANVK_SUBQUEUE_COUNT];
+      } g2_last_barrier;
+
       struct panvk_cond_render_state cond_render;
    } state;
 };

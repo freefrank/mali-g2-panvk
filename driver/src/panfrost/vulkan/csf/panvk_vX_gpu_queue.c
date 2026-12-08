@@ -1585,6 +1585,20 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
                      n / secs, sig / secs, inside / 1e6 / n, blocked / 1e6 / n, between / 1e6 / n,
                      max_inside / 1e6, max_between / 1e6, 100.0 * blocked / 1e9 / secs,
                      100.0 * (inside - blocked) / 1e9 / secs, 100.0 * between / 1e9 / secs);
+      unsigned long rec[PANVK_G2_REC_COUNT];
+      for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++)
+         rec[i] = __atomic_exchange_n(&panvk_g2_rec_stats[i], 0, __ATOMIC_RELAXED);
+      /* subqueues: 0 vertex/tiler, 1 fragment, 2 compute; xIJ = subqueue I waits for J */
+      panvk_g2_trace("recstat per_s passes=%.0f barriers=%.0f self=%.0f/%.0f/%.0f "
+                     "x01=%.0f x02=%.0f x10=%.0f x12=%.0f x20=%.0f x21=%.0f flush=%.0f/%.0f/%.0f",
+                     rec[PANVK_G2_REC_PASSES] / secs, rec[PANVK_G2_REC_BARRIERS] / secs,
+                     rec[PANVK_G2_REC_SELF_WAIT] / secs, rec[PANVK_G2_REC_SELF_WAIT + 1] / secs,
+                     rec[PANVK_G2_REC_SELF_WAIT + 2] / secs,
+                     rec[PANVK_G2_REC_CROSS_WAIT + 1] / secs, rec[PANVK_G2_REC_CROSS_WAIT + 2] / secs,
+                     rec[PANVK_G2_REC_CROSS_WAIT + 3] / secs, rec[PANVK_G2_REC_CROSS_WAIT + 5] / secs,
+                     rec[PANVK_G2_REC_CROSS_WAIT + 6] / secs, rec[PANVK_G2_REC_CROSS_WAIT + 7] / secs,
+                     rec[PANVK_G2_REC_FLUSH] / secs, rec[PANVK_G2_REC_FLUSH + 1] / secs,
+                     rec[PANVK_G2_REC_FLUSH + 2] / secs);
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
    }

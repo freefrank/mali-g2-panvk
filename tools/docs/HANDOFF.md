@@ -45,7 +45,18 @@ Policy marker: biblioklept
 - **TOTK 着色器统计**：`debug.mesa.panvk.g2.dump.bin=1` 把每个加载的着色器写到 `Download/panvk-bin`，再用 `tools/v15_bin_stats.py` 按 `isa-v15.xml` 解码。现成的反汇编器只支持 v9–v14，v15 用不了。标题画面的片元着色器（`fixtures/totk-fs-opcodes-bin1.txt`）里，MOV 占 13%（7745/59144），其中 6 成以上紧跟在 TEX_SINGLE / LOAD / LD_PKA / STORE / BLEND 前面，是给消息指令拼连续 staging 寄存器的搬移，不是分支汇合；LD_PKA 占 4.8%；最大的几个着色器有很重的 TLS 溢出。
 - **每个渲染通道的固定开销**（`vulkan_tiles` 64×64、空片元着色器、多通道，`tools/device/tilescnt.sh`）：我们每通道 13.2 µs，去掉通道间 barrier（`MALI_G2_TILES_NO_BARRIER=1`）11.5 µs；vendor 两种都是 5.4 µs。每通道 MCU_ACTIVE 9491 对 3811 周期。vendor 的 VT→FRAG 同步用共享 scoreboard 指令（opcode 30/31），panvk 用内存 syncobj（SYNC_ADD64/SYNC_WAIT64）。TOTK 每帧约 170–240 个通道，折合 1–1.4M 周期，只解释前端差距的一部分。共享 scoreboard 是未公开行为，有挂死风险，没有尝试。
 - **UBO 成本标定**：ATTR_ISSUE 计的是 warp 级 LD_PKA 次数。按合成测试每条 LD_PKA 的代价折算，TOTK 标题画面的 UBO 读取约 1 ms/帧，优先级低于着色器质量。
-- **进游戏**：还没解决。触屏、BUTTON_A/ENTER/DPAD_CENTER 都不生效。程序里有 `LARECOMP_INPUT` 脚本输入，格式未知（二进制里的候选格式串 `%lu:%7[a-z]:%399[^:]:%lu`、`%lu:%7[a-z]:%15[a-z_]:%39[^:]`）。
+- **进游戏**：还没解决。触屏、BUTTON_A/ENTER/DPAD_CENTER 都不生效。程序里有 `LARECOMP_INPUT` 脚本输入，格式未知（二进制里的候选格式串 `%lu:%7[a-z]:%399[^:]:%lu`、`%lu:%7[a-z]:%15[a-z_]:%39[^:]`）。试过 `900:press:a:20` 和 `2400:press:a:20`：日志显示“scripted run”生效、游戏在读手柄（`GetNpadState`），但 95 s 时仍停在标题菜单。格式串和按钮名在 `libmain.so`，要确定动词和按钮名得反汇编 sscanf 附近的代码。标题画面本身已经够做 A/B，暂不继续。
+
+## 2.3 2026-12-08 着色器质量、共享 scoreboard、每通道开销
+
+- **RA MOV 偏好**（`261db53`）：寄存器分配先试 MOV 两端同一个寄存器，TOTK 片元 MOV 减 31%。**FAU 常量成对**（`2d693c0`）：v15 一条指令只能用一个 64 位 uniform 槽，两个常量放进同一个对齐槽，片元 MOV+MOV_IMM 7177 → 5326，每 warp 发射槽减 6.5%。两项在 TOTK 里帧率都在噪声内（20.5–21.1）。片元约占 GPU_ACTIVE 的一半，发射槽少 6.5% 最多也只值约 3%，**FPS 分辨不出来**，不能据此说片元不受发射限制（EXEC_ISSUE_SLOT_ANY 仍是 vendor 的 1.67 倍，warp 数只多 18%）。
+- **帧时间构成**：in-flight=1 时帧时间约等于 CPU + GPU。vendor 28.57 FPS（35 ms）里 GPU_ACTIVE 14.5 ms，我们 21.3 FPS（47 ms）里 26.9 ms，差距基本就是 GPU 时间差，减 GPU 时间会 1:1 变成帧时间。
+- **屏障不等片元**（`PANVK_G2_VT_NO_FRAG_WAIT=1`，不安全，只测量）：21.33 / 21.47 对 20.9 左右，约 +2%，不值得冒险。
+- **共享 scoreboard**（`PANVK_G2_SHARED_SB`，默认关）：照 vendor 做法，VT 在 FINISH_TILING 后 `SHARED_SB_INC entry=1 defer=indirect`，FRAG 在 RUN_FRAGMENT2 前 `SHARED_SB_DEC entry=1`，代替 SYNC_ADD64/SYNC_WAIT64 的内存同步。64×64 多通道合成测试每通道 13.4 → 11.6 µs（−13%，两轮一致，渲染结果全对，用的是环境变量）。用属性开启后的回归和游戏 A/B 结果见下。按每帧约 200 个通道算，这项最多省约 0.35 ms/帧。
+- **计数器里还没解释的大头**（每帧，我们/vendor）：CSHWIF0_WAIT_BLOCKED 12.7M / 0.68M（约等于 ITER_FRAG_ACTIVE，像是片元流在等自己的作业），EXEC_INSTR_CVT 2.87 倍，LS_MEM_READ_FULL 15 倍、LS_MEM_WRITE_FULL 5.7 倍、BEATS_RD/WR_LSC 3.3 倍（TLS/局部数组访存），EXEC_STARVE_ICACHE 2.1 倍，L2_SNP_MSG_IN 24 倍，L2_RD_MSG_IN_CU 157 倍。
+- **TOTK 每帧的屏障和刷新**（rst1，`debug.mesa.panvk.g2.diagnostics=1` 时日志里的 `recstat` 行，按 20.8 FPS 折算）：约 165 个渲染通道、550 个屏障（每通道约 3.3 个），片元队列自等 530 次，三个子队列各做约 530 次 FLUSH_CACHE2（只是 others invalidate）并阻塞等待，合计约 1600 次/帧。vendor 同类合成测试的命令流里一条 FLUSH 都没有。两个对应的实验开关见第 5 节：`PANVK_G2_FLUSH_DEDUP`（连续屏障之间没有任何新指令时，不再重复已做过的刷新）和 `PANVK_G2_FRAG_IMPLICIT_INV`（片元队列依赖 RUN_FRAGMENT 自带的只读缓存失效）。
+- **每通道命令流**：`tools/work/cstrace/` 里有 `PANVK_DEBUG=trace` 解码的 3 通道命令流。每个通道结束时三个子队列都会遍历时间戳查询链（两次访存往返），现在没有写过时间戳查询的命令缓冲会跳过（默认开启，回归 36/36）。tiler OOM 上下文只写实际用到的 CRC 地址（默认开启，回归 36/36，合成测试里差别在噪声内）。共享 scoreboard 通过属性开启也确认生效（合成测试 135 对 151 ms），TOTK 里 21.22 / 21.21 对 20.70 / 21.42 FPS，计数器前后差 2% 以内，看不出收益。
+- **最大的两个片元着色器**：`4-9c431eee`（7450 条，BRANCH 1531、ICMP 969、CSEL 518、ATOM1_RETURN 104，像是间接下标被展开成 if-else 树），`4-0ea21a4a`（6245 条，LOAD 2365、STORE 990，局部数组放在 scratch）。panfrost 对 ≤8 个元素的数组用 if-else 树，更大的进 scratch。哪个着色器热还没测。
 
 ## 3. 3 倍差距目前的结论
 
@@ -84,6 +95,10 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_TIB_SIZE` | 覆盖 tile buffer 大小（默认 32 KiB） |
 | `PANVK_KBASE_MEM_SET/CLR`、`PANVK_KBASE_FLUSH_MODE` | BO 内存标志、提交结束时的缓存刷新模式 |
 | `PANVK_G2_TILER_INITIAL_CHUNKS/MAX_CHUNKS`、`PANVK_G2_EXPERIMENTAL` | tiler heap 大小；关闭实验性特性 |
+| `PANVK_G2_SHARED_SB` | 1 时 VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步 |
+| `PANVK_G2_FRAG_IMPLICIT_INV` | 1 时片元队列在屏障处不再显式失效只读缓存，依赖 RUN_FRAGMENT 自带的失效 |
+| `PANVK_G2_FLUSH_DEDUP` | 1 时连续屏障之间没有新指令、也没有新的自等时，跳过已经做过的缓存刷新 |
+| `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
 ## 6. 迁移到 Windows + adb
 

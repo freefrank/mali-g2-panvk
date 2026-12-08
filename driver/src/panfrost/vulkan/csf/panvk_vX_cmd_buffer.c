@@ -30,6 +30,7 @@
 #include "panvk_priv_bo.h"
 #include "panvk_tracepoints.h"
 #include "panvk_utrace.h"
+#include "panvk_g2_trace.h"
 
 #include "pan_desc.h"
 #include "pan_encoder.h"
@@ -300,6 +301,14 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
  * the fragment subqueue at barriers. Unsafe if a vertex shader reads what a fragment shader or an
  * attachment write produced before the barrier; only for measuring what the serialisation costs. */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_vt_no_frag_wait, "PANVK_G2_VT_NO_FRAG_WAIT", false)
+/* Experimental: rely on RUN_FRAGMENT's implicit read-only cache invalidation on the fragment
+ * subqueue instead of an explicit FLUSH_CACHE2 and wait at each barrier. */
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_BOOL_OPTION(g2_frag_implicit_inv, "PANVK_G2_FRAG_IMPLICIT_INV", false)
+/* Skip a cache flush a back-to-back barrier repeats on a subqueue that has no
+ * new work to wait for. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_flush_dedup, "PANVK_G2_FLUSH_DEDUP", false)
+#endif
 
 static void
 add_execution_dependency(uint32_t wait_masks[static PANVK_SUBQUEUE_COUNT],
@@ -426,6 +435,23 @@ collect_cache_flush_info(enum panvk_subqueue_id subqueue,
       panvk_get_subqueue_stages(subqueue) | VK_PIPELINE_STAGE_2_HOST_BIT;
    src_access = vk_filter_src_access_flags2(subqueue_stages, src_access);
    dst_access = vk_filter_dst_access_flags2(subqueue_stages, dst_access);
+
+#if PAN_ARCH == 15
+   /* RUN_FRAGMENT invalidates the read-only L1 caches itself since v13, so
+    * the fragment subqueue only needs the explicit invalidate around host
+    * accesses. */
+   if (subqueue == PANVK_SUBQUEUE_FRAGMENT &&
+       debug_get_option_g2_frag_implicit_inv()) {
+      struct panvk_cache_flush_info tmp = {0};
+      add_memory_dependency(&tmp, src_access, dst_access);
+      if (tmp.l2 == MALI_CS_FLUSH_MODE_NONE && tmp.lsc == MALI_CS_FLUSH_MODE_NONE)
+         tmp.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
+      cache_flush->l2 |= tmp.l2;
+      cache_flush->lsc |= tmp.lsc;
+      cache_flush->others |= tmp.others;
+      return;
+   }
+#endif
 
    add_memory_dependency(cache_flush, src_access, dst_access);
 }
@@ -605,12 +631,99 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH == 15
+static uintptr_t
+g2_cs_pos(struct cs_builder *b)
+{
+   if (cs_cur_block(b) != NULL)
+      return 0;
+
+   return (uintptr_t)((uint64_t *)b->cur_chunk.buffer.cpu + b->cur_chunk.pos);
+}
+
+static bool
+g2_flush_covered(const struct panvk_cache_flush_info *f,
+                 const struct panvk_cache_flush_info *done)
+{
+   return !(f->l2 & ~done->l2) && !(f->lsc & ~done->lsc) &&
+          !(f->others & ~done->others);
+}
+
+/* With nothing emitted on any subqueue since the last barrier, a subqueue that
+ * waits for no job the last barrier didn't already wait for is at the same
+ * point as when it flushed then, so the same flush again changes nothing. */
+static bool
+g2_dedup_flushes(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const uint16_t iters = dev->csf.sb.all_iters_mask;
+   __typeof__(cmdbuf->state.g2_last_barrier) *last = &cmdbuf->state.g2_last_barrier;
+
+   if (!debug_get_option_g2_flush_dedup() || !last->valid)
+      return false;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (deps->dst[i].conditional ||
+          g2_cs_pos(panvk_get_cs_builder(cmdbuf, i)) != last->pos[i])
+         return false;
+   }
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      uint16_t self = deps->src[i].wait_sb_mask & iters;
+
+      if (!(self & ~last->self_wait[i]) &&
+          g2_flush_covered(&deps->src[i].cache_flush, &last->flush[i]))
+         deps->src[i].cache_flush = (struct panvk_cache_flush_info){0};
+   }
+
+   return true;
+}
+
+static void
+g2_record_barrier(struct panvk_cmd_buffer *cmdbuf,
+                  const struct panvk_cs_deps *deps, bool adjacent)
+{
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const uint16_t iters = dev->csf.sb.all_iters_mask;
+   __typeof__(cmdbuf->state.g2_last_barrier) *last = &cmdbuf->state.g2_last_barrier;
+   bool valid = true;
+
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      const struct panvk_cache_flush_info *f = &deps->src[i].cache_flush;
+      uint16_t self = deps->src[i].wait_sb_mask & iters;
+      bool new_wait = !adjacent || (self & ~last->self_wait[i]);
+
+      if (!panvk_cache_flush_is_nop(f)) {
+         if (new_wait)
+            last->flush[i] = *f;
+         else {
+            last->flush[i].l2 |= f->l2;
+            last->flush[i].lsc |= f->lsc;
+            last->flush[i].others |= f->others;
+         }
+      } else if (new_wait) {
+         last->flush[i] = (struct panvk_cache_flush_info){0};
+      }
+
+      last->self_wait[i] = adjacent ? (last->self_wait[i] | self) : self;
+      last->pos[i] = g2_cs_pos(panvk_get_cs_builder(cmdbuf, i));
+      if (!last->pos[i] || deps->dst[i].conditional)
+         valid = false;
+   }
+
+   last->valid = valid;
+}
+#endif
+
 static void
 emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint32_t wait_subqueue_mask = 0;
    uint32_t utrace_subqueue_mask = 0;
+#if PAN_ARCH == 15
+   const bool g2_adjacent = g2_dedup_flushes(cmdbuf, &deps);
+#endif
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       /* no need to perform both types of waits on the same subqueue */
       if (deps.src[i].wait_sb_mask)
@@ -627,6 +740,18 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    u_foreach_bit(i, utrace_subqueue_mask)
       panvk_per_arch(panvk_instr_begin_work)(i, cmdbuf,
                                              PANVK_INSTR_WORK_TYPE_BARRIER);
+
+   if (panvk_g2_diagnostics && utrace_subqueue_mask) {
+      panvk_g2_rec_stat(PANVK_G2_REC_BARRIERS);
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+         if (deps.src[i].wait_sb_mask & dev->csf.sb.all_iters_mask)
+            panvk_g2_rec_stat(PANVK_G2_REC_SELF_WAIT + i);
+         u_foreach_bit(j, deps.dst[i].wait_subqueue_mask)
+            panvk_g2_rec_stat(PANVK_G2_REC_CROSS_WAIT + i * 3 + j);
+         if (!panvk_cache_flush_is_nop(&deps.src[i].cache_flush))
+            panvk_g2_rec_stat(PANVK_G2_REC_FLUSH + i);
+      }
+   }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
@@ -707,6 +832,11 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       panvk_per_arch(panvk_instr_end_work)(
          i, cmdbuf, PANVK_INSTR_WORK_TYPE_BARRIER, &info);
    }
+
+#if PAN_ARCH == 15
+   if (debug_get_option_g2_flush_dedup())
+      g2_record_barrier(cmdbuf, &deps, g2_adjacent);
+#endif
 }
 
 void
@@ -1119,6 +1249,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       primary->state.tls.info.tls.size =
          MAX2(primary->state.tls.info.tls.size,
               secondary->state.tls.info.tls.size);
+      primary->state.contains_timestamp_queries |=
+         secondary->state.contains_timestamp_queries;
       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
 
       /* Write the conditional rendering flag into the subqueue context

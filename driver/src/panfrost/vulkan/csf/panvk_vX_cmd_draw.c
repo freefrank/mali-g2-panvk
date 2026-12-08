@@ -28,6 +28,17 @@
  * is what tile-size selection gives whenever depth is the limiting factor. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_hsr, "PANVK_G2_HSR", 0)
 
+/* PANVK_G2_SHARED_SB: signal "tiling done" from the vertex/tiler subqueue to the fragment
+ * subqueue with shared scoreboard entry G2_TILING_SHARED_SB (SHARED_SB_INC deferred on the
+ * tiling, SHARED_SB_DEC before the fragment job) instead of waiting on the vertex/tiler sync
+ * object, which is what the vendor driver does. Every render pass that tiles does exactly one
+ * of each, in the same command buffer. The sync object is still signalled for barriers and
+ * submissions. Default off. */
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", false)
+#define G2_TILING_SHARED_SB 1
+#endif
+
 #if PAN_ARCH >= 13
 
 /* PANVK_G2_LOG_RT / PANVK_G2_FLAGS0_XOR, read once: render target diagnostics. */
@@ -4316,6 +4327,14 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
    panvk_instr_sync64_add(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER, true,
                           MALI_CS_SYNC_SCOPE_CSG, add_val, sync_addr,
                           cs_defer_indirect());
+#if PAN_ARCH == 15
+   if (debug_get_option_g2_shared_sb()) {
+      cs_emit(b, SHARED_SB_INC, I) {
+         I.shared_entry = G2_TILING_SHARED_SB;
+         I.defer_mode = MALI_CS_SHARED_SB_INCREMENT_DEFER_MODE_DEFER_INDIRECT;
+      }
+   }
+#endif
 #else
    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
    struct cs_index iter_sb = cs_scratch_reg32(b, 2);
@@ -4348,6 +4367,16 @@ wait_finish_tiling(struct panvk_cmd_buffer *cmdbuf)
    struct cs_index vt_sync_point = cs_scratch_reg64(b, 2);
    uint64_t rel_vt_sync_point =
       cmdbuf->state.cs[PANVK_SUBQUEUE_VERTEX_TILER].relative_sync_point;
+
+#if PAN_ARCH == 15
+   /* Pairs with the SHARED_SB_INC in flush_tiling, which only tiling render passes emit. */
+   if (debug_get_option_g2_shared_sb() &&
+       (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf))) {
+      cs_emit(b, SHARED_SB_DEC, I)
+         I.shared_entry = G2_TILING_SHARED_SB;
+      return;
+   }
+#endif
 
    cs_load64_to(b, vt_sync_addr, cs_subqueue_ctx_reg(b),
                 offsetof(struct panvk_cs_subqueue_context, syncobjs));
@@ -4444,13 +4473,15 @@ setup_tiler_oom_ctx(struct panvk_cmd_buffer *cmdbuf)
                  "crc_addrs must be a multiple of four");
    struct cs_index addr_regs = cs_scratch_reg_tuple(b, 8, 8);
 
-   for (uint32_t base = 0; base < ARRAY_SIZE(crc_addrs); base += 4) {
-      for (uint32_t i = 0; i < 4; i++) {
+   for (uint32_t base = 0; base < crc_addr_count; base += 4) {
+      uint32_t n = MIN2(crc_addr_count - base, 4);
+
+      for (uint32_t i = 0; i < n; i++) {
          cs_move64_to(b, cs_extract64(b, addr_regs, i * 2),
                       crc_addrs[base + i]);
       }
 
-      cs_store(b, addr_regs, cs_subqueue_ctx_reg(b), BITFIELD_MASK(8),
+      cs_store(b, addr_regs, cs_subqueue_ctx_reg(b), BITFIELD_MASK(n * 2),
                TILER_OOM_CTX_FIELD_OFFSET(crc_header_addrs) +
                   base * sizeof(crc_addrs[0]));
    }
@@ -4614,6 +4645,8 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
       td_count = DIV_ROUND_UP(cmdbuf->state.gfx.render.layer_count,
                               MAX_LAYERS_PER_TILER_DESC);
    }
+
+   panvk_g2_rec_stat(PANVK_G2_REC_PASSES);
 
    /* Update the Tiler OOM context */
    setup_tiler_oom_ctx(cmdbuf);
@@ -4936,7 +4969,12 @@ panvk_per_arch(CmdEndRendering2KHR)(
          flush_tiling(cmdbuf);
          issue_fragment_jobs(cmdbuf);
 
-         handle_deferred_queries(cmdbuf);
+         /* Deferred timestamps are only chained by timestamp writes inside a
+          * render pass, here or in an executed secondary (which marks this
+          * command buffer), or before a suspend this pass resumes from. */
+         if (cmdbuf->state.contains_timestamp_queries ||
+             (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))
+            handle_deferred_queries(cmdbuf);
       }
    } else if (!inherits_render_ctx(cmdbuf)) {
       /* If we're suspending the render pass and we didn't inherit the render

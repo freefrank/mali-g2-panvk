@@ -22,6 +22,7 @@ static int trace_fd = -1;
 static int trace_file_fd = -1;
 static atomic_size_t trace_file_bytes;
 bool panvk_g2_diagnostics;
+unsigned long panvk_g2_rec_stats[PANVK_G2_REC_COUNT];
 
 static void
 init_trace(void)
@@ -82,7 +83,8 @@ panvk_g2_trace(const char *format, ...)
       sendto(trace_fd, message, length, MSG_DONTWAIT,
              (const struct sockaddr *)&destination, sizeof(destination));
    /* Periodic statistics lines are few and must survive a log already full of per-pass lines. */
-   const bool is_stat = strncmp(format, "submitstat", 10) == 0;
+   const bool is_stat = strncmp(format, "submitstat", 10) == 0 ||
+                        strncmp(format, "recstat", 7) == 0;
    if (trace_file_fd >= 0 &&
        (atomic_fetch_add_explicit(&trace_file_bytes, length + 1,
                                   memory_order_relaxed) < 8388608 || is_stat)) {

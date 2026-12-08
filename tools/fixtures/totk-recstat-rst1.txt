@@ -1,0 +1,12 @@
+PANVK_G2_V1 pid=8745 tid=9189 t=31430.300118 submitstat per_s=235.7 signalling_per_s=235.7 inside_ms=0.67 blocked_ms=0.60 between_ms=3.57 max_inside_ms=7.1 max_between_ms=106.7 blocked_share=14% inside_share=2% between_share=84%
+PANVK_G2_V1 pid=8745 tid=9189 t=31430.300246 recstat per_s passes=3441 barriers=11466 self=4732/11032/4779 x01=2201 x02=2201 x10=0 x12=4496 x20=2635 x21=2635 flush=11032/11032/11032
+PANVK_G2_V1 pid=8745 tid=9189 t=31435.300622 submitstat per_s=229.4 signalling_per_s=229.4 inside_ms=0.67 blocked_ms=0.59 between_ms=3.69 max_inside_ms=5.5 max_between_ms=125.5 blocked_share=14% inside_share=2% between_share=85%
+PANVK_G2_V1 pid=8745 tid=9189 t=31435.300754 recstat per_s passes=3320 barriers=11079 self=4573/10657/4618 x01=2129 x02=2129 x10=0 x12=4344 x20=2551 x21=2551 flush=10657/10657/10657
+PANVK_G2_V1 pid=8745 tid=9189 t=31440.309087 submitstat per_s=240.0 signalling_per_s=240.0 inside_ms=0.63 blocked_ms=0.55 between_ms=3.54 max_inside_ms=5.4 max_between_ms=100.6 blocked_share=13% inside_share=2% between_share=85%
+PANVK_G2_V1 pid=8745 tid=9189 t=31440.309171 recstat per_s passes=3485 barriers=11620 self=4799/11180/4847 x01=2240 x02=2240 x10=0 x12=4559 x20=2680 x21=2680 flush=11180/11180/11180
+PANVK_G2_V1 pid=8745 tid=9189 t=31445.333979 submitstat per_s=228.7 signalling_per_s=228.7 inside_ms=0.65 blocked_ms=0.58 between_ms=3.72 max_inside_ms=7.6 max_between_ms=95.3 blocked_share=13% inside_share=2% between_share=85%
+PANVK_G2_V1 pid=8745 tid=9189 t=31445.334102 recstat per_s passes=3318 barriers=11065 self=4572/10645/4617 x01=2140 x02=2140 x10=0 x12=4344 x20=2560 x21=2560 flush=10645/10645/10645
+PANVK_G2_V1 pid=8745 tid=9189 t=31450.334582 submitstat per_s=242.4 signalling_per_s=242.4 inside_ms=0.79 blocked_ms=0.73 between_ms=3.34 max_inside_ms=6.7 max_between_ms=84.0 blocked_share=18% inside_share=1% between_share=81%
+PANVK_G2_V1 pid=8745 tid=9189 t=31450.334633 recstat per_s passes=3960 barriers=13052 self=5361/12611/5415 x01=2458 x02=2458 x10=0 x12=5119 x20=2899 x21=2899 flush=12611/12611/12611
+PANVK_G2_V1 pid=8745 tid=9189 t=31455.338593 submitstat per_s=241.0 signalling_per_s=241.0 inside_ms=0.66 blocked_ms=0.59 between_ms=3.49 max_inside_ms=6.6 max_between_ms=78.5 blocked_share=14% inside_share=2% between_share=84%
+PANVK_G2_V1 pid=8745 tid=9189 t=31455.338722 recstat per_s passes=3536 barriers=11785 self=4871/11342/4921 x01=2286 x02=2286 x10=0 x12=4630 x20=2728 x21=2728 flush=11342/11342/11342
