@@ -103,6 +103,22 @@ void panvk_per_arch(cmd_signal_barrier)(
    }
 }
 
+#if PAN_ARCH == 15
+/* Measurement: application dispatches don't bump the compute sync object.
+ * Barriers waiting on compute drain it and signal themselves. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_dispatch_nosig, "PANVK_G2_DISPATCH_NOSIG", false)
+#endif
+
+static enum panvk_csf_barrier
+g2_dispatch_barrier(void)
+{
+#if PAN_ARCH == 15
+   if (debug_get_option_g2_dispatch_nosig())
+      return PANVK_CSF_BARRIER_NONE;
+#endif
+   return PANVK_CSF_BARRIER_SYNC;
+}
+
 static VkResult
 prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -405,7 +421,8 @@ panvk_per_arch(cmd_dispatch_shader)(
       }
    }
 
-   panvk_per_arch(cmd_signal_barrier)(cmdbuf, info->barrier);
+   if (info->barrier != PANVK_CSF_BARRIER_NONE)
+      panvk_per_arch(cmd_signal_barrier)(cmdbuf, info->barrier);
 
    clear_dirty_after_dispatch(cmdbuf);
 }
@@ -510,7 +527,7 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
    struct panvk_dispatch_info info = {
       .wg_base = {baseGroupX, baseGroupY, baseGroupZ},
       .direct.wg_count = {groupCountX, groupCountY, groupCountZ},
-      .barrier = PANVK_CSF_BARRIER_SYNC,
+      .barrier = g2_dispatch_barrier(),
    };
 
    panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_COMPUTE, cmdbuf,
@@ -545,7 +562,7 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
    struct panvk_dispatch_info info = {
       .indirect.buffer_dev_addr = buffer_gpu,
-      .barrier = PANVK_CSF_BARRIER_SYNC,
+      .barrier = g2_dispatch_barrier(),
    };
 
    panvk_per_arch(panvk_instr_begin_work)(

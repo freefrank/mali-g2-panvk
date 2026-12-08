@@ -86,6 +86,25 @@ Policy marker: biblioklept
   - present 每像素的耗时是 vendor 的 2.6 倍，其他大 pass 是 1.5 倍。交换链是线性（`MALI_GRALLOC_USAGE_NO_AFBC`），而且导入的 dma-buf 不带 memory group，`PANVK_G2_IMPORT_GROUP` 就是为测这个加的（默认 0）。
 - **60 fps 设置**：`files/totkrecompandroid.ini` 里 `frame_rate=60` 已经开着，基准场景是过场动画，游戏自己限制在 30。
 
+## 2.5 2026-12-08 同步指令的固定开销
+
+- **派发微基准** `tools/vulkan_dispatch.c`（`tools/device/dispatchlat.sh`，979 MHz，1000 次 32 线程的 atomicAdd 派发，取 5 轮最好值，单位是每次派发的 GPU µs）。模式 0 不加屏障，1 是计算到计算（SHADER_WRITE→SHADER_READ|WRITE），2 是 ALL→ALL（MEMORY_WRITE→MEMORY_READ|WRITE），3 是每 4 次派发加一次模式 2 的屏障：
+
+  | 配置 | 模式 0 | 模式 1 | 模式 2 | 模式 3 |
+  | --- | --- | --- | --- | --- |
+  | vendor | 0.13 | 0.94 | 1.15 | 0.37 |
+  | 基线 | 2.9 | 6.0 | 23 | 9.2 |
+  | `QUIET_SKIP=1` | 2.9 | 6.0 | 14.5 | 7.1 |
+  | `QUIET_SKIP=3` | 2.9 | 6.0 | 8–9 | 4.9 |
+  | `DISPATCH_NOSIG=1` | 0.16 | 3.15 | 19–21 | 4.6–5.3 |
+  | 两个都开 | 0.16 | 3.15 | 4.7–5.2 | 1.45 |
+
+- **SYNC_ADD 每次约 2.8 µs**：上游每次派发后都在计算队列的同步对象上做一次 deferred SYNC_ADD。去掉之后模式 0 从 2.9 降到 0.16 µs，和 vendor 一样。同步对象是 kbase 的 CSF_EVENT 内存（GPU 不缓存），开销看起来是一次固件或非缓存内存的往返。屏障本身会先排空计算队列再 signal，所以派发后的这次 signal 是多余的；`PANVK_G2_DISPATCH_NOSIG` 只对应用的 vkCmdDispatch* 生效，图形内部的计算派发和 precomp 不受影响。
+- **只读缓存失效每次约 3 µs**：模式 1 去掉缓存刷新（`BARRIER_SKIP=8`）后屏障本身几乎不花时间。TOTK 每帧约 1600 次 FLUSH_CACHE2，分布在三个队列上，之前两个减少刷新的开关在游戏里都没测出收益。
+- **跨队列等待的代价在被等的一方**：`QUIET_SKIP=1` 后模式 2 只剩计算队列 signal、VT 和 FRAG 各等一次，仍要 14 µs。拆开看：没人等时 4.9 µs，只有 VT 等 10.8 µs，只有 FRAG 等 15 µs。也就是说，有队列阻塞在 SYNC_WAIT 上时，计算队列每次派发会多花 5–10 µs。`QUIET_SKIP=3` 把空闲队列的等待推迟到它真正录命令（或者自己要 signal、或者 VT 进渲染通道）时，模式 2 降到 8–9 µs。
+- **TOTK 热缓存 A/B（exp8，回归 36/36）**：`QUIET_SKIP=3` 21.81 / 21.27，关闭 20.79 / 20.76 FPS，约 +3.6%，skipped≤1，标题画面截图一致。GPU profile 每帧忙碌 16.85 → 16.67 ms，dispatch 1.34 → 1.12 ms，收益主要来自队列间少了互相等待。
+- **每个 pass 的固定开销仍是大头**：单 draw pass 拟合固定 48 对 vendor 23 µs，每百万像素 0.069 对 0.038 ms。VT→FRAG 每个 pass 也是一次 SYNC_ADD + SYNC_WAIT，按上面的单价算约占 3–6 µs。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -129,6 +148,9 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_BARRIER_SKIP` | **不安全，只测量**。按位丢掉不涉及 HOST 的管线屏障里的部分内容：1 跨队列等待，2 片元自等，4 VT/计算自等，8 缓存刷新 |
 | `PANVK_G2_BARRIER_SKIP_PAIRS` | **不安全，只测量**。第 i*3+j 位：子队列 i 不再等 j（0 VT、1 FRAG、2 计算） |
 | `PANVK_G2_LAZY_WAITS` | 1 时 VT 对 FRAG 的等待和计算队列的等待推迟到可能读到结果的 draw/dispatch 前再发 |
+| `PANVK_G2_QUIET_SKIP` | 位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 或 VT 进入渲染通道前 |
+| `PANVK_G2_DISPATCH_NOSIG` | 1 时应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
+| `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
