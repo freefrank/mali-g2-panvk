@@ -7,6 +7,7 @@
 
 #include "compiler/nir/nir_builder.h"
 #include "panfrost/compiler/pan_compiler.h"
+#include "util/u_debug.h"
 #include "util/u_hexdump.h"
 #include "util/u_qsort.h"
 
@@ -4230,13 +4231,23 @@ compare_u32(const void* a, const void* b, void* _)
    return va - vb;
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(g2_resched, "PAN_G2_RESCHED", true)
+
+static bool
+g2_resched_enabled(void)
+{
+   return debug_get_option_g2_resched();
+}
+
 static bi_context *
 bi_compile_variant_nir(nir_shader *nir,
                        const struct pan_compile_inputs *inputs,
                        struct util_dynarray *binary, struct pan_shader_info *pinfo,
-                       struct pan_stats *stats, enum bi_idvs_mode idvs)
+                       struct pan_stats *stats, enum bi_idvs_mode idvs,
+                       unsigned sched_mode)
 {
    bi_context *ctx = rzalloc(NULL, bi_context);
+   ctx->g2_sched_mode = sched_mode;
    struct bi_shader_info info = {
       .fau = &pinfo->fau,
       .bifrost = &pinfo->bifrost,
@@ -4585,8 +4596,36 @@ bi_compile_variant(nir_shader *nir,
    struct pan_stats *stats =
       idvs == BI_IDVS_VARYING ? &info->stats_idvs_varying : &info->stats;
 
+   struct pan_shader_info info_before = *info;
    bi_context *ctx =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs);
+      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0);
+
+   /* A shader that spills is compiled a second time with the other pre-RA schedules as
+    * candidates, and the one with fewer spill and fill instructions is kept. Which schedule
+    * wins is decided block by block on an estimate, and a lower estimate does not always give
+    * fewer spills, so both are compiled rather than trusting the estimate. */
+   if (ctx->arch >= 9 && (ctx->spills || ctx->fills) && g2_resched_enabled()) {
+      const size_t end = binary->size;
+      void *first = malloc(end - offset);
+      if (first) {
+         memcpy(first, (const uint8_t *)binary->data + offset, end - offset);
+         struct pan_shader_info info_first = *info;
+         *info = info_before;
+         binary->size = offset;
+         bi_context *other =
+            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 1);
+         if (other->spills + other->fills < ctx->spills + ctx->fills) {
+            ralloc_free(ctx);
+            ctx = other;
+         } else {
+            ralloc_free(other);
+            *info = info_first;
+            binary->size = offset;
+            memcpy(util_dynarray_grow_bytes(binary, 1, end - offset), first, end - offset);
+         }
+         free(first);
+      }
+   }
 
    /* A register is preloaded <==> it is live before the first block */
    bi_block *first_block = list_first_entry(&ctx->blocks, bi_block, link);

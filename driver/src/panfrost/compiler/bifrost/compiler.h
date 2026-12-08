@@ -1338,6 +1338,10 @@ typedef struct {
    unsigned spills;
    unsigned fills;
 
+   /* Pre-RA scheduling: 0 the greedy bottom-up pass alone, 1 also the depth-first and
+    * top-down candidates (see bi_pressure_schedule) */
+   unsigned g2_sched_mode;
+
    /* alignment needed for registers during register allocation */
    uint8_t *reg_alignment;
 

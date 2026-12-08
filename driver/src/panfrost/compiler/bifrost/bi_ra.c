@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <stdlib.h>
 #include "util/u_memory.h"
 #include "bi_debug.h"
 #include "bi_builder.h"
@@ -1407,6 +1408,7 @@ bi_register_allocate(bi_context *ctx)
    unsigned max_iters = 2000;
    /* Number of bytes of memory we've spilled into */
    unsigned spill_count = ctx->info.tls_size;
+   unsigned g2_ssa_spill_bytes = 0;
 
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
@@ -1441,6 +1443,7 @@ bi_register_allocate(bi_context *ctx)
           */
          if (ctx->arch >= 9)
             spill_count = ALIGN_POT(spill_count, 16);
+         g2_ssa_spill_bytes = spill_count;
          if (verbose) {
             fprintf(stderr, "\nspill_registers=%d\n", spill_count);
             bi_print_shader(ctx, stderr);
@@ -1508,6 +1511,10 @@ bi_register_allocate(bi_context *ctx)
    }
 
    compute_spill_cost(ctx);
+
+   if (getenv("PAN_G2_RA_STATS"))
+      fprintf(stderr, "RA_STATS ssa_spill_bytes=%u lcra_iters=%u final_bytes=%u\n",
+              g2_ssa_spill_bytes, iter_count, spill_count);
 
    assert(success);
    assert(l != NULL);
