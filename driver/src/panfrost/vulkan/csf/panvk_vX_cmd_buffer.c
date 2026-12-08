@@ -320,6 +320,12 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_host_access_by_stage, "PANVK_G2_HOST_BY_STAGE", fa
 /* Skip a cache flush a back-to-back barrier repeats on a subqueue that has no
  * new work to wait for. */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_flush_dedup, "PANVK_G2_FLUSH_DEDUP", false)
+/* Limit the visibility operation (read-only L1 invalidate) of a barrier to
+ * the subqueues that run one of its destination stages. A barrier whose
+ * destination is the fragment stages otherwise invalidates and waits on the
+ * vertex/tiler and compute subqueues too, because their shaders could do the
+ * same kind of read. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_inv_by_stage, "PANVK_G2_INV_BY_STAGE", false)
 /* Measurement only, unsafe: drop parts of pipeline barriers that don't involve
  * the host. Bit 0 cross-subqueue waits, bit 1 fragment self-waits, bit 2
  * vertex/tiler and compute self-waits, bit 3 cache flushes. */
@@ -498,8 +504,13 @@ collect_cache_flush_info(enum panvk_subqueue_id subqueue,
    const VkPipelineStageFlags2 subqueue_stages = panvk_get_subqueue_stages(subqueue);
    VkAccessFlags2 src_access =
       vk_filter_src_access_flags2(subqueue_stages | src_host, src.access);
+   VkPipelineStageFlags2 dst_stages = subqueue_stages;
+#if PAN_ARCH == 15
+   if (debug_get_option_g2_inv_by_stage())
+      dst_stages &= dst.stages;
+#endif
    VkAccessFlags2 dst_access =
-      vk_filter_dst_access_flags2(subqueue_stages | dst_host, dst.access);
+      vk_filter_dst_access_flags2(dst_stages | dst_host, dst.access);
 
 #if PAN_ARCH == 15
    /* RUN_FRAGMENT invalidates the read-only L1 caches itself since v13, so
