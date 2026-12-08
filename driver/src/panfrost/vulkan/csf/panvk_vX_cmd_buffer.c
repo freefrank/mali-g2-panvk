@@ -924,6 +924,11 @@ g2_quiet_prepare(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps,
 
    plan->on = true;
    plan->defer = debug_get_option_g2_quiet_skip() & 2;
+   uint32_t waited_on = 0;
+   if (panvk_g2_diagnostics) {
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+         waited_on |= deps->dst[i].wait_subqueue_mask;
+   }
    for (uint32_t j = 0; j < PANVK_SUBQUEUE_COUNT; j++) {
       plan->start[j] = g2_cs_pos(&cmdbuf->state.cs[j].builder);
       if (q->pos[j] && plan->start[j] == q->pos[j] &&
@@ -931,6 +936,13 @@ g2_quiet_prepare(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps,
           !(deps->src[j].wait_sb_mask & ~q->sb[j]) &&
           g2_flush_covered(&deps->src[j].cache_flush, &q->flush[j]))
          plan->quiet |= BITFIELD_BIT(j);
+      else if (waited_on & BITFIELD_BIT(j))
+         panvk_g2_trace("quietmiss sq=%u pos0=%d pos=%d d=%ld point=%d sb=%d flush=%d",
+                        j, q->pos[j] == 0, plan->start[j] == q->pos[j],
+                        (long)((intptr_t)plan->start[j] - (intptr_t)q->pos[j]) / 8,
+                        q->point[j] == cmdbuf->state.cs[j].relative_sync_point,
+                        !(deps->src[j].wait_sb_mask & ~q->sb[j]),
+                        g2_flush_covered(&deps->src[j].cache_flush, &q->flush[j]));
    }
 
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -1792,6 +1804,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
               secondary->state.tls.info.tls.size);
       primary->state.contains_timestamp_queries |=
          secondary->state.contains_timestamp_queries;
+      primary->state.deferred_timestamps |=
+         secondary->state.deferred_timestamps;
       panvk_per_arch(cmd_prepare_exec_cmd_for_draws)(primary, secondary);
 
       /* Write the conditional rendering flag into the subqueue context

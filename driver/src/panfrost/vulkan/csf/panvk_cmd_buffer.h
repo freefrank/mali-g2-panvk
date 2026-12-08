@@ -591,6 +591,10 @@ struct panvk_cmd_buffer {
       struct panvk_cs_state cs[PANVK_SUBQUEUE_COUNT];
       struct panvk_tls_state tls;
       bool contains_timestamp_queries;
+      /* A timestamp was deferred to the end of a render pass (written inside
+       * one, covering the fragment subqueue), here or in an executed
+       * secondary: only then can render.ts_chain hold nodes. */
+      bool deferred_timestamps;
       bool uses_poly_heap;
 
       /* The last barrier, so a barrier right after it (nothing emitted on any

@@ -5174,8 +5174,12 @@ panvk_per_arch(CmdEndRendering2KHR)(
 
          /* Deferred timestamps are only chained by timestamp writes inside a
           * render pass, here or in an executed secondary (which marks this
-          * command buffer), or before a suspend this pass resumes from. */
-         if (cmdbuf->state.contains_timestamp_queries ||
+          * command buffer), or before a suspend this pass resumes from.
+          * Timestamps written outside render passes don't chain anything, and
+          * walking the empty chain on every subqueue after each pass costs
+          * command-stream time and keeps the compute subqueue from counting
+          * as quiet at the next barrier. */
+         if (cmdbuf->state.deferred_timestamps ||
              (cmdbuf->state.gfx.render.flags & VK_RENDERING_RESUMING_BIT))
             handle_deferred_queries(cmdbuf);
       }

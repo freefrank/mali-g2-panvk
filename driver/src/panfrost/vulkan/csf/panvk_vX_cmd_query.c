@@ -567,9 +567,10 @@ panvk_cmd_write_timestamp_query(struct panvk_cmd_buffer *cmd,
    const bool defer =
       in_rp && (write_sq_mask & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT));
 
-   if (defer)
+   if (defer) {
       panvk_cs_defer_timestamp(cmd, stage, pool, query);
-   else
+      cmd->state.deferred_timestamps = true;
+   } else
       panvk_cs_write_timestamp(cmd, stage, pool, query);
 
    panvk_cs_write_ts_info(cmd, stage, pool, query);
