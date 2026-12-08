@@ -73,6 +73,8 @@ Policy marker: biblioklept
 - **跨队列等待按对拆分**（`PANVK_G2_BARRIER_SKIP_PAIRS`，只测量）：基线 20.91 / 20.60 / 20.92 / 21.36。只有去掉 VT 等 FRAG（x01，与 x21 一起去）有效，22.05 / 21.89，约 +5%。单去 x21、x02+x12、x20 都在噪声内。`PANVK_G2_LAZY_WAITS`（默认关）就是为了合法地拿到这 5%：把 VT 对 FRAG 的等待推迟到真正可能读到片元输出的 draw 前。回归和 A/B 结果待补。
 - **GPU heap（游戏的 `gpu_heap` 设置，`LARECOMP_VK_MEMFD=1`）**：8gen3 能跑 1080p60，是因为 Adreno 有 IO 一致性，游戏把 guest heap 直接当 GPU 内存。游戏帮助文本说关掉这项帧率约减半，Adreno 830 上是 15 对 35 fps。这颗 SoC 的 GPU 设备树是 `system-coherency = <0x1f>`（COHERENCY_NONE）。游戏的探测在我们驱动上报告 AHB 方式“GPU 看不到 CPU 写入的数据”，所以在 Mali 上，不管哪个驱动，游戏都走 CPU 拷贝（每帧约 34 MB）。这是平台限制，驱动补不上。
 - **kbase 内存导出**：原来声明可导出 opaque fd / dma-buf，但 `bo_export` 没实现，`vkGetMemoryFdKHR` 一直失败。现在可导出的分配改从 `/dev/dma_heap/system-uncached` 申请，再以 UMM 导入 kbase。导入的 dma-buf 保留一份 fd，可以再导出。带 dma-buf 的 BO 通过 dma-buf 本身 mmap，所以 placed map 对它们有效；kbase 自己的内存仍不接受 MAP_FIXED。
+  - 实测（exp1，回归 36/36）：游戏的探测改为“opaque / dma-buf 都能导出并映射，GPU 和 CPU 互相看得到”。开 `LARECOMP_VK_MEMFD=1` 后，游戏把 2144 MB guest heap 放进导出的内存（类型 1，coherent）。随后 svc 对 heap 里的地址做原子操作，报 SIGBUS 崩溃：这颗 SoC 不支持在非缓存内存上做原子/独占访问。换成带缓存的 `system` heap 又没有一致性。所以 GPU heap 在这个平台上，不光慢，连正确性都保证不了。默认（auto）模式不受影响：游戏仍走 CPU 拷贝，ex0a 20.94 fps，和之前一样。
+- **60 fps 设置**：`files/totkrecompandroid.ini` 里 `frame_rate=60` 已经开着，基准场景是过场动画，游戏自己限制在 30。
 
 ## 3. 3 倍差距目前的结论
 
