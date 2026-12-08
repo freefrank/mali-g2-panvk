@@ -200,6 +200,30 @@ pan_fau_emit_const(struct pan_fau_layout *fau, uint32_t imm)
    return fau->count++;
 }
 
+/* Push two constants into one aligned 64-bit FAU slot (lo in the even word),
+ * reusing an existing slot holding the same pair. Returns the word index of
+ * lo, or -1 if the FAU is full. */
+static inline int
+pan_fau_emit_const_pair(struct pan_fau_layout *fau, uint32_t lo, uint32_t hi)
+{
+   for (unsigned i = ALIGN_POT(fau->reserved, 2); i + 1 < fau->count; i += 2) {
+      if (BITSET_TEST(fau->is_const, i) && BITSET_TEST(fau->is_const, i + 1) &&
+          fau->words[i].constant == lo && fau->words[i + 1].constant == hi)
+         return i;
+   }
+
+   unsigned start = ALIGN_POT(fau->count, 2);
+   if (start + 2 > fau->max)
+      return -1;
+
+   if (start != fau->count)
+      pan_fau_emit_const(fau, 0);
+
+   pan_fau_emit_const(fau, lo);
+   pan_fau_emit_const(fau, hi);
+   return start;
+}
+
 static inline unsigned
 pan_fau_emit_reloc(struct pan_fau_layout *fau, struct pan_ubo_relocation reloc)
 {

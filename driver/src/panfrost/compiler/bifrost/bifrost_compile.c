@@ -4398,12 +4398,21 @@ bi_compile_variant_nir(nir_shader *nir,
          max_amount > 0 ? sorted[max_amount - 1] : UINT32_MAX;
       ralloc_free(sorted);
 
+      /* FAU words left once every constant counted above has its own word.
+       * Pairing constants into shared 64-bit slots may only use these, so it
+       * never pushes a frequently used constant out of the FAU. */
+      unsigned pair_budget =
+         ctx->inputs->fau.promote_immediates &&
+               pan_fau_available(ctx->info.fau) > const_amount
+            ? pan_fau_available(ctx->info.fau) - const_amount
+            : 0;
+
       bi_foreach_instr_global_safe(ctx, I) {
          /* Phis become single moves so shouldn't be affected */
          if (I->op == BI_OPCODE_PHI)
             continue;
 
-         va_lower_constants(ctx, I, const_hist, min_count_for_fau);
+         va_lower_constants(ctx, I, const_hist, min_count_for_fau, &pair_budget);
 
          bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
          va_repair_fau(&b, I);

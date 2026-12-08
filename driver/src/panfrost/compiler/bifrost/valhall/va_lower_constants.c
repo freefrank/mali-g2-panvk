@@ -250,10 +250,122 @@ va_resolve_swizzles(bi_context *ctx, bi_instr *I, unsigned s)
    return value;
 }
 
+static bool
+va_is_plain_constant(const bi_instr *I, unsigned s)
+{
+   return s < I->nr_srcs && I->src[s].type == BI_INDEX_CONSTANT &&
+          !I->src[s].neg && !I->src[s].abs;
+}
+
+/* Push a pair within the budget of spare FAU words */
+static int
+va_emit_pair(struct pan_fau_layout *fau, uint32_t lo, uint32_t hi,
+             unsigned *budget)
+{
+   unsigned before = fau->count;
+   unsigned max = fau->max;
+
+   fau->max = MIN2(max, fau->count + *budget);
+   int idx = pan_fau_emit_const_pair(fau, lo, hi);
+   fau->max = max;
+
+   *budget -= fau->count - before;
+   return idx;
+}
+
+static void
+va_set_fau_pair(bi_instr *I, unsigned s0, unsigned s1, int idx)
+{
+   enum bir_fau slot = (enum bir_fau)(BIR_FAU_UNIFORM | (idx >> 1));
+   I->src[s0] = bi_fau(slot, false);
+   I->src[s1] = bi_fau(slot, true);
+}
+
+/*
+ * An instruction reads at most one 64-bit uniform FAU slot, and a 64-bit
+ * source is an aligned register pair or one FAU slot. Constants are pushed one
+ * word at a time, so:
+ *
+ * - a 64-bit source made of two constants (the texture/sampler handle and
+ *   narrow indices of every texture instruction) became two moves into a
+ *   register pair;
+ * - two constants in different slots (the UBO index and constant offset of a
+ *   LD_PKA) cost a move for the second one.
+ *
+ * Push such constants as a pair in one slot instead.
+ */
+static void
+va_pair_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts,
+                  uint32_t min_fau_count, unsigned *budget)
+{
+   struct pan_fau_layout *fau = ctx->info.fau;
+   unsigned nr_staging = valhall_opcodes[I->op].nr_staging_srcs;
+
+   if (ctx->arch < 15 || !ctx->inputs->fau.promote_immediates)
+      return;
+
+   for (unsigned s = nr_staging; s + 1 < MIN2(I->nr_srcs, 4); ++s) {
+      struct va_src_info info = va_src_info(I->op, s);
+
+      if (info.size != VA_SIZE_64 || bi_count_read_registers(I, s) != 1 ||
+          !va_is_plain_constant(I, s) || !va_is_plain_constant(I, s + 1))
+         continue;
+
+      int idx = va_emit_pair(fau, va_resolve_swizzles(ctx, I, s),
+                             va_resolve_swizzles(ctx, I, s + 1), budget);
+      if (idx >= 0)
+         va_set_fau_pair(I, s, s + 1, idx);
+   }
+
+   /* Two constants that would each be pushed, and nothing else in a uniform
+    * slot */
+   unsigned pushed[2], nr_pushed = 0;
+   bi_foreach_src(I, s) {
+      bi_index src = I->src[s];
+
+      if (src.type == BI_INDEX_FAU && (src.value & BIR_FAU_UNIFORM) &&
+          !(src.value & BIR_FAU_IMMEDIATE))
+         return;
+
+      if (src.type != BI_INDEX_CONSTANT || s < nr_staging)
+         continue;
+
+      struct va_src_info info = va_src_info(I->op, s);
+      uint32_t value = va_resolve_swizzles(ctx, I, s);
+      bool is_signed = valhall_opcodes[I->op].is_signed;
+
+      if (!bi_is_null(va_lookup_constant(value, info, is_signed)))
+         continue;
+
+      uint32_t count = (uintptr_t)_mesa_hash_table_u64_search(counts, value);
+      if (count < min_fau_count || !va_is_plain_constant(I, s) ||
+          info.size != VA_SIZE_32 || src.swizzle != BI_SWIZZLE_H01)
+         return;
+
+      if (nr_pushed == 2)
+         return;
+      pushed[nr_pushed++] = s;
+   }
+
+   if (nr_pushed != 2)
+      return;
+
+   uint32_t a = I->src[pushed[0]].value, b = I->src[pushed[1]].value;
+   if (a == b)
+      return;
+
+   int idx = va_emit_pair(fau, a, b, budget);
+   if (idx >= 0)
+      va_set_fau_pair(I, pushed[0], pushed[1], idx);
+}
+
 void
-va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count)
+va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, uint32_t min_fau_count,
+                   unsigned *pair_budget)
 {
    bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+
+   va_pair_constants(ctx, I, counts, min_fau_count, pair_budget);
 
    bi_foreach_src(I, s) {
       if (I->src[s].type == BI_INDEX_CONSTANT) {
