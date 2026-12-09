@@ -57,6 +57,10 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_frag_skip, "PANVK_G2_FRAG_SKIP", 0)
 /* PANVK_G2_VARY_NOFS (debug.mesa.panvk.g2.vary.nofs), experiment, default off: draws without a
  * fragment shader report VARY_SIZE 0. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_vary_nofs, "PANVK_G2_VARY_NOFS", 0)
+/* PANVK_G2_HSR_DISCARD (debug.mesa.panvk.g2.hsr.discard), experiment, default off: a fragment
+ * shader that discards but writes no memory may still be culled by the HSR prepass (a hidden
+ * fragment has no visible effect whether or not it would discard). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_hsr_discard, "PANVK_G2_HSR_DISCARD", 0)
 
 #if PAN_ARCH >= 13
 
@@ -2853,7 +2857,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             *   tex_lod operations. */
          bool late_zs = out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE;
          cfg.hsr_can_be_culled =
-            !fs->info.fs.sidefx &&
+            !(debug_get_option_g2_hsr_discard() ? fs->info.writes_global
+                                                 : fs->info.fs.sidefx) &&
             !fs->info.fs.hsr.wait_or_tile_access_before_atest_zsemit &&
             !fs->info.fs.hsr.rasterizer_coverage_read &&
             !fs->info.fs.hsr.ld_tile &&
