@@ -423,6 +423,7 @@ Policy marker: biblioklept
 - **`PANVK_G2_VARY_NOFS=1`**（exp64，默认 0，运行时）：没有 FS 的 draw 把 `VARY_SIZE` 设成 0（这类 draw 本来就不跑 varying shader）。DVS 图元再翻倍到 6.9 万（59%），GPU_ACTIVE、片元时间、外部读写全都 1.00。
 - **结论**：DVS 比例和 varying 大小都不影响 LOR 的帧时间，两个开关保持关。剩下的差距仍是片元：每帧 `ITER_FRAG_ACTIVE` 25 M 对原厂 15 M，指令发射 2.07 倍。
 - **另外**：979 MHz 锁频、不开 ADPF 时每帧 GPU_ACTIVE 约 27 M（27.6 ms），帧率 26–28，GPU 只忙约 75%；原厂 16.6 M × 59 fps 约等于 979 M，基本满载。所以不开 ADPF 时 GPU 端的改进只有一部分会变成帧率，A/B 最好在开 ADPF 的条件下做。
+- **fs-3 的 NIR**（host `replay_nir`，`MALI_G2_REPLAY_PRINT_NIR=1`）：5×5 卷积加十字，31 个 texelFetch，各自在越界检查的 if 里，正常路径全部执行；25 个用 `.xy`。每次采样后有 isinf/isnan 检查（`preserve:inf,nan`），`MALI_G2_REPLAY_FASTMATH=1` 只小 1.5%。`pipeline-stats.txt` 里原厂的 Texture 14 / Arithmetic 592 是周期数（31 次 64 位 texel 约 0.5 周期一次），和我们的指令数不能直接比，"3.7 倍"不成立。
 - **PD / FC 计数器对**（exp61，979 MHz，各两轮）：`PRELOAD_DIRECT` 指令发射 0.999 / 1.008；`FUSE_CSEL` 0.980 / 0.974（CVT −5%），同状态 GPU_ACTIVE 0.98。编译器开关这条线空间很小。
 
 ## 3. 3 倍差距目前的结论
