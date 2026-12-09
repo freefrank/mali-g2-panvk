@@ -329,7 +329,10 @@ Policy marker: biblioklept
   - 真正在起作用的是“零也占一个 FAU 字”：3245 处修补（合并后约 1663 条 `MOV`）都是零加另外两个字。Kraid 说 v12 起零不占，但原厂样本里没有这种指令，v15 上没有证据。
 - **没覆盖到的**：gallium 一侧；compute dispatch 和预编译 shader 路径里有没有在 `cs_if`/`cs_while` 里取 builder（延迟等待会变成有条件的）。队列、kbase kmod、timeline 模拟、间接 draw、`PAN_G2_BDA_PUSH`、延迟等待见 2.19。本节所有结论都没有运行时验证。
 - **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp54（只是编译检查）：
-  1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复、3 个移植、2.19 的修复默认生效）。出问题时注意 `01f7f9b` 里有两处互不相关的改动（间接 draw 标脏、屏障冲等待），要按改动块分开排查，不能只按提交二分；`d0635cf` 是同步对象的代号。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
+  1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复、3 个移植、2.19 的修复默认生效）。出问题时注意 `01f7f9b` 里有两处互不相关的改动（间接 draw 标脏、屏障冲等待），要按改动块分开排查，不能只按提交二分；`d0635cf` 是同步对象的代号。
+     - 两个针对 2.19 修复的用例，只在 PC 上用 NDK 编译过，没在平板上跑过，先在 `fb1741a` 上跑一遍看它们能不能抓到原问题：
+       - `vulkan_draw <driver> instbase.vert.spv instbase.frag.spv instbase`（已加进 `test_android.py`）：两个 firstInstance=5 的间接 draw 后接一个同状态、base 都是 0 的直接 draw，顶点 shader 同时检查 push constant、`gl_InstanceIndex` 和按实例步进的属性。左半红、右半绿算过，出现蓝色说明直接 draw 用了间接 draw 留下的数据。
+       - `MALI_G2_COMPLETION_REUSE=1 vulkan_completion <driver> 16 64 1048576`：每帧两次重叠的提交 signal 同一个 semaphore，各取一次 sync file。第二次拿到 -1 而它的 fence 还没完成记一次 `early`，有 `early` 就是 `COMPLETION_REUSE_FAIL`；`overlapped=0` 时输出 `INCONCLUSIVE`，说明负载太轻没形成重叠，要加大参数。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
   2. `PAN_G2_PRELOAD_DIRECT=1`：回归、`MALI_G2_TEST_LOGIC_OP=1 vulkan_draw`（blend shader）、MSAA、多 RT、alpha test（discard），再测 LOR 帧率和每帧 `EXEC_INSTR_CVT`。
   3. `PAN_G2_FUSE_CSEL=1`：回归加 LOR 画面，先确认 `CSEL.f32` 结果对，再看计数器。
   4. `PANVK_G2_WSI_AFBC=1`：先看 logcat 里每个交换链 buffer 的 modifier 和有没有拒绝、警告，再看画面，最后测 present pass。交换链创建失败就关掉，改做 RT_NOWRITE 测量把着色和写回分开。

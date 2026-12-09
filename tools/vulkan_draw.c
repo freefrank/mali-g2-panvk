@@ -52,6 +52,9 @@ int main(int argc, char **argv)
     int vertex_store = argc == 5 && !strcmp(argv[4], "vertex_store");
     int fragcoord = argc == 5 && !strcmp(argv[4], "fragcoord");
     int drawid = argc == 5 && !strcmp(argv[4], "drawid");
+    /* Two indirect draws with firstInstance 5, then a direct draw with the same state and zero
+     * bases: the direct draw must not inherit the indirect draws' per-draw data. */
+    int instbase = argc == 5 && !strcmp(argv[4], "instbase");
     int vertex_input = argc == 5 && !strcmp(argv[4], "vertex_input");
     unsigned vertex_bindings = getenv("MALI_G2_TEST_VERTEX_BINDINGS") ?
         strtoul(getenv("MALI_G2_TEST_VERTEX_BINDINGS"), NULL, 10) : 32;
@@ -117,6 +120,7 @@ int main(int argc, char **argv)
     LOAD(vkCmdDraw);
     LOAD(vkCmdBindVertexBuffers);
     LOAD(vkCmdDrawIndirect);
+    LOAD(vkCmdPushConstants);
     LOAD(vkCmdEndRenderPass);
     LOAD(vkCmdPipelineBarrier);
     LOAD(vkCmdCopyImageToBuffer);
@@ -187,7 +191,7 @@ int main(int argc, char **argv)
     }
     VkPhysicalDeviceFeatures enabled = {.logicOp = getenv("MALI_G2_TEST_LOGIC_OP") != NULL,
         .vertexPipelineStoresAndAtomics = vertex_store,
-        .multiDrawIndirect = drawid};
+        .multiDrawIndirect = drawid || instbase};
     VkPhysicalDeviceShaderDrawParametersFeatures draw_features = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DRAW_PARAMETERS_FEATURES,
         .shaderDrawParameters = VK_TRUE};
@@ -301,6 +305,13 @@ int main(int argc, char **argv)
         const VkDrawIndirectCommand draws[2] = {{3, 1, 0, 0}, {3, 1, 0, 0}};
         memcpy((uint8_t *)pixels + 2048, draws, sizeof(draws));
     }
+    if (instbase) {
+        const VkDrawIndirectCommand draws[2] = {{3, 1, 0, 5}, {3, 1, 0, 5}};
+        memcpy((uint8_t *)pixels + 2048, draws, sizeof(draws));
+        uint32_t *per_instance = (void *)((uint8_t *)pixels + 3072);
+        for (unsigned i = 0; i < 16; i++)
+            per_instance[i] = 100 + i;
+    }
     VkImageViewCreateInfo view_info = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = image_info.format,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
@@ -410,6 +421,11 @@ int main(int argc, char **argv)
         layout_info.setLayoutCount = 1;
         layout_info.pSetLayouts = &set_layout;
     }
+    const VkPushConstantRange push_range = {VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
+    if (instbase) {
+        layout_info.pushConstantRangeCount = 1;
+        layout_info.pPushConstantRanges = &push_range;
+    }
     VkPipelineLayout layout;
     CHECK(vkCreatePipelineLayout(device, &layout_info, NULL, &layout));
     VkPipelineShaderStageCreateInfo stages[2] = {
@@ -430,6 +446,14 @@ int main(int argc, char **argv)
         vertex.vertexBindingDescriptionCount = vertex_bindings;
         vertex.pVertexBindingDescriptions = bindings;
         vertex.vertexAttributeDescriptionCount = 32;
+        vertex.pVertexAttributeDescriptions = attributes;
+    }
+    if (instbase) {
+        bindings[0] = (VkVertexInputBindingDescription){0, 4, VK_VERTEX_INPUT_RATE_INSTANCE};
+        attributes[0] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32_UINT, 0};
+        vertex.vertexBindingDescriptionCount = 1;
+        vertex.pVertexBindingDescriptions = bindings;
+        vertex.vertexAttributeDescriptionCount = 1;
         vertex.pVertexAttributeDescriptions = attributes;
     }
     VkPipelineInputAssemblyStateCreateInfo assembly = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -519,6 +543,14 @@ int main(int argc, char **argv)
         ;
     else if (drawid)
         vkCmdDrawIndirect(command, buffer, 2048, 2, sizeof(VkDrawIndirectCommand));
+    else if (instbase) {
+        const VkDeviceSize offset = 3072;
+        const uint32_t magic = 0x600d1234u;
+        vkCmdBindVertexBuffers(command, 0, 1, &buffer, &offset);
+        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &magic);
+        vkCmdDrawIndirect(command, buffer, 2048, 2, sizeof(VkDrawIndirectCommand));
+        vkCmdDraw(command, 3, 1, 0, 0);
+    }
     else
         vkCmdDraw(command, getenv("MALI_G2_TEST_VERTS") ? strtoul(getenv("MALI_G2_TEST_VERTS"), NULL, 0) : 3,
                   getenv("MALI_G2_TEST_INSTANCES") ? strtoul(getenv("MALI_G2_TEST_INSTANCES"), NULL, 0) : 1, 0, 0);
@@ -574,7 +606,7 @@ int main(int argc, char **argv)
         correct = 0;
         for (unsigned i = 0; i < 256; i++) {
             uint8_t expected[4] = {255,0,255,255};
-            if (drawid) {
+            if (drawid || instbase) {
                 expected[0] = i % 16 < 8 ? 255 : 0;
                 expected[1] = i % 16 < 8 ? 0 : 255;
                 expected[2] = 0;

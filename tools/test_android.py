@@ -24,7 +24,7 @@ def main():
     SHADERS.mkdir(parents=True, exist_ok=True)
     for shader in ['triangle.vert', 'triangle.frag', 'texture.vert',
                    'texture.frag', 'vertex_store.vert', 'fragcoord.frag',
-                   'drawid.vert', 'drawid.frag']:
+                   'drawid.vert', 'drawid.frag', 'instbase.vert', 'instbase.frag']:
         subprocess.run(['glslangValidator', '-V', str(ROOT / 'fixtures' / shader),
                         '-o', str(SHADERS / (shader + '.spv'))], check=True,
                        stdout=subprocess.DEVNULL)
@@ -38,6 +38,7 @@ def main():
         ('fragcoord', 'triangle.vert', 'fragcoord.frag', 'fragcoord'),
         ('fragcoord-clockwise', 'triangle.vert', 'fragcoord.frag', 'fragcoord'),
         ('drawid', 'drawid.vert', 'drawid.frag', 'drawid'),
+        ('instbase', 'instbase.vert', 'instbase.frag', 'instbase'),
     ]:
         tests.append((name, 'vulkan_draw',
                       [str(SHADERS / (vert + '.spv')),

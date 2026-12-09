@@ -88,7 +88,7 @@ main(int argc, char **argv)
    LOAD(vkCmdCopyBuffer); LOAD(vkCmdPipelineBarrier);
    LOAD(vkCreateQueryPool); LOAD(vkDestroyQueryPool);
    LOAD(vkCmdResetQueryPool); LOAD(vkCmdWriteTimestamp); LOAD(vkGetQueryPoolResults);
-   LOAD(vkCreateFence); LOAD(vkResetFences); LOAD(vkWaitForFences);
+   LOAD(vkCreateFence); LOAD(vkResetFences); LOAD(vkWaitForFences); LOAD(vkGetFenceStatus);
    LOAD(vkQueueSubmit); LOAD(vkDeviceWaitIdle);
    LOAD(vkCreateSemaphore); LOAD(vkDestroySemaphore); LOAD(vkGetSemaphoreFdKHR);
    LOAD(vkDestroyFence); LOAD(vkDestroyCommandPool);
@@ -144,7 +144,13 @@ main(int argc, char **argv)
       .queueFamilyIndex = family};
    VkCommandPool pool;
    CHECK(vkCreateCommandPool(device, &pci, NULL, &pool));
-   VkCommandBuffer *commands = calloc(count, sizeof(*commands));
+   /* MALI_G2_COMPLETION_REUSE: two submissions per frame overlap on the GPU and signal the same
+    * semaphore, whose sync file is taken (which resets it) after each. The second sync file
+    * must stand for the second submission; it must not read as done because the first
+    * submission completed. Needs a second set of command buffers. */
+   const bool reuse = getenv("MALI_G2_COMPLETION_REUSE") != NULL;
+   const uint32_t total = reuse ? count * 2 : count;
+   VkCommandBuffer *commands = calloc(total, sizeof(*commands));
    uint64_t *timings = calloc(frames, sizeof(*timings));
    uint64_t *gpu_timings = calloc(frames, sizeof(*gpu_timings));
    uint64_t *notify_timings = calloc(frames, sizeof(*notify_timings));
@@ -160,30 +166,34 @@ main(int argc, char **argv)
    VkQueryPool query;
    CHECK(vkCreateQueryPool(device, &query_info, NULL, &query));
    VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = count};
+      .commandPool = pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = total};
    CHECK(vkAllocateCommandBuffers(device, &cai, commands));
-   for (uint32_t i = 0; i < count; i++) {
+   for (uint32_t c = 0; c < total; c++) {
+      /* The second set repeats the first one's copies, without the timestamps. */
+      const uint32_t i = c % count;
+      const bool first_set = c < count;
       VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-      CHECK(vkBeginCommandBuffer(commands[i], &begin));
-      if (i == 0) {
-         vkCmdResetQueryPool(commands[i], query, 0, 2);
-         vkCmdWriteTimestamp(commands[i], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query, 0);
+      CHECK(vkBeginCommandBuffer(commands[c], &begin));
+      if (c == 0) {
+         vkCmdResetQueryPool(commands[c], query, 0, 2);
+         vkCmdWriteTimestamp(commands[c], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, query, 0);
       }
       VkMemoryBarrier dependency = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
          .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT};
-      vkCmdPipelineBarrier(commands[i], VK_PIPELINE_STAGE_TRANSFER_BIT,
+      vkCmdPipelineBarrier(commands[c], VK_PIPELINE_STAGE_TRANSFER_BIT,
          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &dependency, 0, NULL, 0, NULL);
       VkBufferCopy region = {.srcOffset = (VkDeviceSize)i * bytes,
          .dstOffset = (VkDeviceSize)(i + 1) * bytes, .size = bytes};
-      vkCmdCopyBuffer(commands[i], buffer, buffer, 1, &region);
+      vkCmdCopyBuffer(commands[c], buffer, buffer, 1, &region);
       if (i + 1 == count) {
          dependency.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-         vkCmdPipelineBarrier(commands[i], VK_PIPELINE_STAGE_TRANSFER_BIT,
+         vkCmdPipelineBarrier(commands[c], VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &dependency, 0, NULL, 0, NULL);
-         vkCmdWriteTimestamp(commands[i], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query, 1);
+         if (first_set)
+            vkCmdWriteTimestamp(commands[c], VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, query, 1);
       }
-      CHECK(vkEndCommandBuffer(commands[i]));
+      CHECK(vkEndCommandBuffer(commands[c]));
    }
    VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
    VkFence fence;
@@ -200,6 +210,66 @@ main(int argc, char **argv)
    VkSemaphoreCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, .pNext = &export_info};
    VkSemaphore semaphore;
    CHECK(vkCreateSemaphore(device, &sci, NULL, &semaphore));
+   if (reuse) {
+      VkFence fence_b;
+      CHECK(vkCreateFence(device, &fci, NULL, &fence_b));
+      unsigned early = 0, overlapped = 0;
+      printf("COMPLETION_TEST reused_semaphore_across_overlapping_submits\n");
+      for (uint32_t frame = 0; frame < frames; frame++) {
+         for (uint32_t j = 0; j < bytes / 4; j++)
+            mapped[j] = (frame + 17) * 0x123459u ^ (j * 0x1020301u);
+         CHECK(vkResetFences(device, 1, &fence));
+         CHECK(vkResetFences(device, 1, &fence_b));
+         VkSubmitInfo a = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .commandBufferCount = count, .pCommandBuffers = commands,
+            .signalSemaphoreCount = 1, .pSignalSemaphores = &semaphore};
+         VkSubmitInfo b = a;
+         b.pCommandBuffers = commands + count;
+         VkSemaphoreGetFdInfoKHR fd_info = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_GET_FD_INFO_KHR,
+            .semaphore = semaphore, .handleType = VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT};
+         int fd_a = -1, fd_b = -1;
+         CHECK(vkQueueSubmit(queue, 1, &a, fence));
+         CHECK(vkGetSemaphoreFdKHR(device, &fd_info, &fd_a));
+         CHECK(vkQueueSubmit(queue, 1, &b, fence_b));
+         CHECK(vkGetSemaphoreFdKHR(device, &fd_info, &fd_b));
+         /* The fence and the semaphore are signaled together by the second submission, so
+          * "no sync file" with the fence still pending means the semaphore was signaled by
+          * something else. */
+         const VkResult status_b = vkGetFenceStatus(device, fence_b);
+         if (fd_b < 0 && status_b == VK_NOT_READY)
+            early++;
+         if (fd_b >= 0) {
+            struct pollfd pfd = {.fd = fd_b, .events = POLLIN};
+            if (poll(&pfd, 1, 0) == 0) overlapped++;
+         }
+         CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(10000000000)));
+         CHECK(vkWaitForFences(device, 1, &fence_b, VK_TRUE, UINT64_C(10000000000)));
+         if (fd_b >= 0) {
+            struct pollfd pfd = {.fd = fd_b, .events = POLLIN};
+            int ret;
+            do { ret = poll(&pfd, 1, 1000); } while (ret < 0 && errno == EINTR);
+            if (ret <= 0) {
+               printf("COMPLETION_REUSE_FAIL frame=%u sync file not signaled after its fence\n", frame);
+               return 1;
+            }
+            close(fd_b);
+         }
+         if (fd_a >= 0) close(fd_a);
+         for (uint32_t i = 1; i <= count; i++) {
+            if (memcmp(mapped, (uint8_t *)mapped + (size_t)i * bytes, bytes)) {
+               printf("COMPLETION_REUSE_FAIL frame=%u command=%u\n", frame, i);
+               return 1;
+            }
+         }
+      }
+      CHECK(vkDeviceWaitIdle(device));
+      /* overlapped counts the frames where the second submission was still running when its
+       * sync file was taken; with none the case did not exercise anything. */
+      printf("COMPLETION_REUSE_%s frames=%u early=%u overlapped=%u\n",
+             early ? "FAIL" : overlapped ? "PASS" : "INCONCLUSIVE", frames, early, overlapped);
+      vkDestroyFence(device, fence_b, NULL);
+      return early ? 1 : 0;
+   }
    printf("COMPLETION_TEST separate_native_semaphore_and_host_fence idle_us=%u\n", idle_us);
    for (uint32_t frame = 0; frame < frames + 8; frame++) {
       if (idle_us) {
