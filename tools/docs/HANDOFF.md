@@ -231,8 +231,9 @@ Policy marker: biblioklept
 
 - **需求**（`PAN_G2_RA_STATS` 现在打印 `demand=`，即 SSA 阶段测出的寄存器需求）：fs-1 33（分到 48 档）、fs-2 42（48）、fs-3 49 和 fs-4 49（64）、fs-30 57（64）。几个重的后处理 shader 都是比档位多 1 个。
 - **`PAN_G2_RA_TIGHT=N`**（dbd8244，默认 0，进编译器 key）：v15 片元 shader 需求在 (32, 32+N] 或 (48, 48+N] 时封顶再编一次，SSA 溢出多留 4 个寄存器余量（用默认余量时 LCRA 自己再溢出，fs-1 要 35 条溢出/回填，多留后 14 条），溢出加回填不超过 4N 条才换用。
-- **离线结果**（WSL x86 `replay_nir`，50 个 LOR 片元 shader，N=4）：fs-1、fs-39 从 48 降到 32；fs-6、fs-15、fs-18、fs-20 从 64 降到 48，各多 32 字节 TLS；fs-3、fs-4 硬压要 180 条以上回填，自动放弃。安卓构建 exp40 已打包，LOR A/B 脚本是 `work/chain-tight.sh`（属性 `debug.mesa.pan.g2.ra.tight=4`）。
-- **texelFetch 对照**：`fixtures/tiles_fetch32.frag`、`tiles_samp32.frag`（32 次 texelFetch 对同位置 nearest textureLod），SPIR-V 已放进同步目录，脚本 `work/chain-tex.sh`，1920×1280 和 3408×2272，exp39 对原厂。
+- **离线结果**（WSL x86 `replay_nir`，50 个 LOR 片元 shader，N=4）：fs-1、fs-39 从 48 降到 32；fs-6、fs-15、fs-18、fs-20 从 64 降到 48，各多 32 字节 TLS；fs-3、fs-4 硬压要 180 条以上回填，自动放弃。
+- **另一种 RA 前排序**（d1479fd，同一个开关）：超过 32 个寄存器的片元 shader 再用 `g2_sched_mode=1` 编一次，取档位低的。单独用这种排序时 fs-30、fs-41、fs-45、fs-48 从 64 降到 48，但 fs-24、fs-32 从 48 升到 64，所以两种都编。合起来 N=4 时 10/50 个降一档、没有升档；fs-3、fs-4 两种排序都是 49。安卓构建 exp41，LOR A/B 脚本是 `work/chain-tight.sh`（属性 `debug.mesa.pan.g2.ra.tight=4`）。
+- **texelFetch 对照**：`fixtures/tiles_fetch32.frag`、`tiles_samp32.frag`（32 次 texelFetch 对同位置 nearest textureLod），SPIR-V 已放进同步目录，脚本 `work/chain-tex.sh`，1920×1280 和 3408×2272，exp41（开关默认关）对原厂。
 
 ## 3. 3 倍差距目前的结论
 
