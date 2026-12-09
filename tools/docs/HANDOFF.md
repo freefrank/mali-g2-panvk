@@ -248,6 +248,33 @@ Policy marker: biblioklept
     - fetch 和 samp 差不多。fetch32 按 0/48/64 档：3.01–3.15 / 3.10–3.18 / 3.17–3.19 ms。
   - **这组合成测试不能用来判断 shader 质量**（`tilescnt.sh`，600 pass）：每秒 FRAG_SHADER_THREADS 只有满屏应有的约 3%，TEX_FILT/线程约 3.4（shader 有 32 次采样），GPU 占空比约 17%。原厂几乎不写显存（L2_EXT_WRITE 0.5M 对 44M），应是每帧输出相同、被 CRC 跳过了写回。所以 texelFetch direct path 这条仍算未测；要重测得先改 fixture：全覆盖、不 LOAD、每 pass 输出不同，按线程数归一。
 
+## 2.17 2026-12-09 两类慢 pass 是两种问题；平板测试暂停，转离线检查
+
+- **用户决定**：平板测试先停，goal 取消。改做离线开发和逻辑验证：全量驱动逻辑检查、理论性能优化，并对照最新上游 panvk。
+- **数据**（每帧 = 计数器 × 316000 / TRIANGLES；原厂用 `vf9-cnt.json`，我们用 `x0`、`t0`；脚本 `work/pertri.py`）。跳过某类 pass 后减少的量：
+
+  | | 1920×1280 | 3408×2272 |
+  |---|---|---|
+  | ITER_FRAG_ACTIVE | −6.74 M | −3.68 M |
+  | 发射指令 | −284 M（原厂整帧 380 M） | −73 M |
+  | 发射 ÷ EXEC_CORE_ACTIVE | 2.68 | 1.24 |
+  | 外部读 / 写 | −48% / −60% | −1% / −12% |
+  | L2_EXT_W_STALL | −4% | −43% |
+
+  整帧：我们 2.24，原厂 1.81。也就是 1920×1280 这类是指令发射打满，3408×2272 这类是在等（写侧 L2 停顿；每条写消息约 12 次写查找，别处和原厂约 3.2）。
+- **含义**：
+  - 1920×1280：描述符层面的开关（纹理 interleave、预载 kill 模式、TE、dithering）救不了发射打满的 pass，只能减少实际执行的指令。跳过这类少掉的线程里每线程只有 3.1 次纹理采样、34.5 条指令，说明 32 次采样的路径大多被分支跳过，静态指令数不代表执行路径。下一步要拿到实际 UBO 值，在 `replay_nir` 里代入折叠后再看剩下什么。
+  - 3408×2272：唯一的线性颜色目标（交换链，gralloc NO_AFBC）。先做只测量的"照常着色但丢弃写回"，把着色和写回分开。
+- **外部内存不是瓶颈**：每帧外部读写 1.35 倍，和线程数 1.35 倍一致；RRESP 延迟分布和原厂一样；按每秒算原厂的外部流量是我们的 1.7 倍。
+- **排查出的未测差异**（子代理，原厂描述符都来自 64×64 或 1920×1080 的合成抓包，LOR 本身没有原厂描述符抓包）：
+  1. 纹理描述符 `Texel interleave`：我们 AFBC 纹理全是 true（`lib/pan_texture.c:1346`、`:1409`），原厂 25 个全是 false。证据只有 fetch32 合成（每次纹理操作的取数饥饿 1.04 对 0.65），LOR 里只有 1.24 倍。
+  2. 3408×2272 线性目标（见上）。
+  3. 颜色预载 kill 模式：我们 FORCE_EARLY（`panvk_vX_cmd_frame_shaders.c:722-725`），原厂 Weak Early 且允许被 kill。
+  4. Transaction elimination 覆盖：FRAG_TRANS_ELIM 原厂 73.5k、我们 20.8k（开 AFBC_CRC 也只有 34.4k）。限制在 `pan_desc.c:120`、`panvk_image.c:499`、`:513`。只省写，预期时间收益小。
+  5. FBD/RT 小标志：我们每个 RT 都开 dithering（`pan_desc.c:1125`、`:1147`），原厂关；原厂开 blend 的 Inf/NaN/负零抑制。
+- **r64 下 55% 的低档 warp** 是 frame shader（预载），`panvk_vX_cmd_frame_shaders.c:250-254` 是唯一没被 `PANVK_G2_FS_REGS_MIN` 覆盖的片元 SPD。约等于每帧 1.2 亿预载像素，但 ZS_PRELOAD=1 去掉这部分 quad 后时间不变。
+- **`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS`**：fetch32 合成里两个驱动都是 0，所以不是 texelFetch 编码造成的；要看慢 pass 的输入纹理是线性还是 u-interleaved。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -260,7 +287,7 @@ Policy marker: biblioklept
 - 片元 shader 用 48 寄存器档位、开 AFBC CRC：游戏里没有收益。
 
 **仍然存在**
-1. **单个 pass 慢约 1.5 倍。** 把 pass 串行跑来比，最差的是纯深度 pass（D32S8，阴影图一类，2.4–2.8 倍）和带深度的 1920×1308 pass（2.4–3.3 倍）。把最高频率压到 979 MHz，全屏 pass 的耗时几乎不变，说明是带宽或延迟受限。数据：`fixtures/lor-pass-timing-serial.txt`。
+1. **单个 pass 慢约 1.5 倍。** 把 pass 串行跑来比，最差的是纯深度 pass（D32S8，阴影图一类，2.4–2.8 倍）和带深度的 1920×1308 pass（2.4–3.3 倍）。把最高频率压到 979 MHz，全屏 pass 的耗时几乎不变（**这句已过时**：2.14 里降频到 0.765 倍时片元周期是 0.91–0.93，大部分片元周期跟着核心时钟走；按类的结论见 2.17）。数据：`fixtures/lor-pass-timing-serial.txt`。
 2. **GPU 空闲约 1.9 倍。** 在途数为 1 时，GPU 要等 CPU 录完下一次提交；LOR 在两次提交之间约 4.3 ms，governor 于是降频到 652 MHz。在途数改成 2 能多约 40%，但安卓界面会卡。降低组优先级、把调度周期缩到 20 ms 都没用，判断是 GPU 被我们占满，系统界面分不到资源。
 
 ## 4. 下一步
