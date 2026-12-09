@@ -362,8 +362,16 @@ panvk_image_get_explicit_mod(
    /* An AFBC buffer from outside (a gralloc swapchain buffer with PANVK_G2_WSI_AFBC) is
     * only taken in a layout this GPU and this image's usage can handle. The caller fails
     * image creation on an invalid modifier. */
+   /* panvk_image_can_use_mod only chooses among our own modifiers and lets AFBC flags we do
+    * not implement (CBR, DB, BCH, USM, 64x4 blocks) through, so the modifier must also be
+    * one of ours. Tiled headers without the solid-colour flag are taken as the same layout
+    * with it (MediaTek's gralloc reports it that way). */
+   PAN_SUPPORTED_MODIFIERS(supported_mods);
+   const uint64_t listed_mod =
+      drm_is_afbc(mod) && (mod & AFBC_FORMAT_MOD_TILED) ? mod | AFBC_FORMAT_MOD_SC : mod;
    if (panvk_g2_wsi_afbc() && drm_is_afbc(mod) &&
-       !panvk_image_can_use_mod(image, iusage, mod, false)) {
+       (!drm_find_modifier(listed_mod, supported_mods, ARRAY_SIZE(supported_mods)) ||
+        !panvk_image_can_use_mod(image, iusage, mod, false))) {
       mesa_loge("panvk: AFBC modifier 0x%" PRIx64 " cannot be imported (format %d, usage 0x%x)",
                 mod, image->vk.format, (unsigned)image->vk.usage);
       return DRM_FORMAT_MOD_INVALID;

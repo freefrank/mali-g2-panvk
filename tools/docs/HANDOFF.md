@@ -315,11 +315,11 @@ Policy marker: biblioklept
   - 实现：`bi_preload_reg` 在 v15 上直接返回 r0–r4；blend shader 的颜色输入挪到 r8–r11 / r12–r15；blend shader 不写 r0、r1；片元 shader 全程保留 r1，`BLEND` 的覆盖率固定在 r0；打包时不再发开头的 MOV。SPD 的预载掩码不变（50 个 LOR 加 7 个 TOTK 片元 shader 开关前后逐个比过）。只影响片元和 blend shader：13 个 TOTK 顶点 shader 开关前后二进制一致；构建时预编译的 shader 都是 kernel 阶段，不受影响。
   - 主机 replay（50 个 LOR 片元 shader）：全部编过；解码后 `ATEST` 读写 r0，`BLEND` 覆盖率 r0、颜色 r8，形式和原厂一致。静态指令数 106768 → 106797：开头少 110 条，别处多出一些 MOV；fs-12 因为少一个寄存器多溢出了 252 条（去掉 r1 保留就没有）。32/48/64 档 0/9/41 → 1/6/43。每个 warp 必走的是开头那几条，多出来的 MOV 是否在常走路径上要平板测。
   - blend shader 这一侧主机上测不到，只能上平板（logic op、MSAA 加 blend shader、多 RT）。
-- **`PANVK_G2_WSI_AFBC`（默认 0）**：打开后 kbase 上不再给交换链加 `MALI_GRALLOC_USAGE_NO_AFBC` 和 composer usage，gralloc 给什么布局就按什么导入。只改交换链，AHB 图像（`android_ahb_image_usage`）不动。只确认能编译，XRing 的 gralloc 会给什么完全不知道。
-  - 布局来源：先问 IMapper 5/4 的元数据（modifier、plane layout），问不到才解析 ARM 的 handle（`u_gralloc_fallback.c`，只认 Exynos、联发科两种）。
-  - 打开时会拒绝的情况（交换链创建失败，没法事后要回 linear）：modifier 是 AFBC 但 `panvk_image_can_use_mod` 不接受（比如交换链带 STORAGE usage）；按 modifier 算出的布局比 dma-buf 大；handle 布局不认识（默认是当 linear 猜，开关下改成拒绝）。
+- **`PANVK_G2_WSI_AFBC`（默认 0）**：打开后 kbase 上不再给交换链加 `MALI_GRALLOC_USAGE_NO_AFBC` 和 composer usage，gralloc 给什么布局就按什么导入。usage 只改交换链，AHB 图像（`android_ahb_image_usage`）照旧要 linear。只确认能编译，XRing 的 gralloc 会给什么、原厂在交换链上用不用 AFBC 都不知道。预期要压低：2.17 的合成测试里 3408×2272 线性和 AFBC 目标耗时一样。
+  - 布局来源：先问 IMapper 5/4 的元数据（modifier、plane layout），问不到才解析 ARM 的 handle（`u_gralloc_fallback.c`，只认 Exynos、联发科两种）。平板的旧 logcat（`work/eden-test45`）里是 `Using IMapper v5 API`，没有出现过 handle 解析的日志，所以 XRing 上走的是元数据这条路。
+  - 打开时会拒绝的情况（交换链创建失败，没法事后要回 linear）：modifier 是 AFBC 但不在 `PAN_SUPPORTED_MODIFIERS` 里（CBR、DB、BCH、USM、64×4 这些我们没实现的标志；TILED 不带 SC 按带 SC 算），或者 `panvk_image_can_use_mod` 不接受（比如交换链带 STORAGE usage）；按 modifier 算出的布局比 dma-buf 大；handle 布局不认识（默认是当 linear 猜，开关下改成拒绝；这一条对所有走 handle 解析的 buffer 生效，包括 AHB 导入）。
   - 每个交换链 buffer 打一行 `panvk: swapchain buffer … modifier … row pitch … layout … buffer …`。AFBC 导入不是严格模式，头部行跨度按图像宽度算，不取 gralloc 的 pitch；两者不一致时打 `AFBC header row stride` 警告，画面会斜。
-  - 没法离线确认的：gralloc 的 AFBC body 起始位置和 Mesa 算的是否一致（Exynos 上不一致但能用，因为读的一方按头部里的偏移走）；HWC 直接扫描我们写的 AFBC 是否正常；BGRA 请求在 ARM gralloc 里按 RGBA 存。
+  - 没法离线确认的：元数据给 AFBC buffer 报 modifier 0 的话发现不了，画面会花；gralloc 的 AFBC body 起始位置和 Mesa 算的是否一致（Exynos 上不一致但能用，因为读的一方按头部里的偏移走）；HWC 直接扫描我们写的 AFBC 是否正常；BGRA 请求在 ARM gralloc 里按 RGBA 存。
   - 平板上的顺序：先只看日志里的 modifier（是不是 AFBC、哪一种），画面对了再测 3408×2272 那个 pass 的 `GPU_ACTIVE` 和写侧停顿计数。
 - **`PAN_G2_FUSE_CSEL`（默认 0，进编译器 key）**：`m = FCMP/ICMP(a, b)`、`d = CSEL.eq(m, 0, x, y)` 且 m 只用一次时并成 `d = CSEL.cmp(a, b, y, x)`（`va_fuse_cmp_csel`）。
   - 50 个片元 shader 静态指令 107216 → 87520（−18.4%），47 个有变化；但两类慢 pass 用的 fs-1、fs-2、fs-3、fs-4 几乎不变（fs-1 −0.7%，其余 0），fs-30 −18%、fs-12 −13%。48 档的 shader 9 → 5（升到 64 档，按 2.16 档位不影响时间）。融合后一条 CSEL 要读三个 FAU 字的情况多出 3179 处，各补一条 MOV（已算在上面的数里）。
@@ -328,7 +328,7 @@ Policy marker: biblioklept
   - 上游 Kraid 说 v14 起一条指令可以读两个 uniform 槽。给校验器加开关后，50 个 shader 只少 4 处修补，其余完全一样，开关已删。原因是 `2d693c0` 已经把同一条指令的常量放进同一个槽。
   - 真正在起作用的是“零也占一个 FAU 字”：3245 处修补（合并后约 1663 条 `MOV`）都是零加另外两个字。Kraid 说 v12 起零不占，但原厂样本里没有这种指令，v15 上没有证据。
 - **没覆盖到的**：`csf/panvk_vX_gpu_queue.c` 和 `lib/kmod` 里提交、sync file 以外的部分；timeline semaphore 模拟的开销；间接 draw 的修补（`patch_vs_attribs`、`launch_indirect_draw`）；我们自己的 `PAN_G2_BDA_PUSH` 和 draw 路径里的延迟等待改动；gallium 一侧。本节所有结论都没有运行时验证。
-- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp49（只是编译检查）：
+- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp50（只是编译检查）：
   1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复加 3 个移植默认生效）。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
   2. `PAN_G2_PRELOAD_DIRECT=1`：回归、`MALI_G2_TEST_LOGIC_OP=1 vulkan_draw`（blend shader）、MSAA、多 RT、alpha test（discard），再测 LOR 帧率和每帧 `EXEC_INSTR_CVT`。
   3. `PAN_G2_FUSE_CSEL=1`：回归加 LOR 画面，先确认 `CSEL.f32` 结果对，再看计数器。
