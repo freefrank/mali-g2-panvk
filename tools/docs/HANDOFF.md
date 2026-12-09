@@ -14,7 +14,7 @@ Policy marker: biblioklept
 
 | 项目 | 值 |
 | --- | --- |
-| 代码 HEAD | `7f42858`（`PANVK_G2_HSR_DISCARD` 提交，整理时用 `git log` 核对）。之后的驱动改动见 `git log -- driver` |
+| 代码 HEAD | 以 `git log -- driver` 为准。最近的驱动改动是 `PAN_G2_GCM_VN`（`c707e58`，2.25） |
 | 日常包 | 文档里没有写 HEAD 对应的推荐包。test74（`cbb43fc`，`tools/artifacts/test74/`）的默认行为等同 test68 `flagsonly`（`647ee73`）。**2.5 和 2.11 之后多项默认已经改变（见 0.3），test68 和 test74 都不代表当前 HEAD 的默认行为。当前日常包待用户指定。** |
 | 设备属性 | `debug.mesa.panvk.g2.diagnostics=0`、`kbase.max.inflight=1`、`kbase.group.priority=-1`、`g2.vt.no.frag.wait=0`。残留的 `debug.mesa.panvk.debug=sync` 只在诊断开启时才生效 |
 | 当前 A/B 状态 | 文档中没有记录进行中的 A/B。平板回来的检查单见 2.18，第 1、4 步已完成（2.20），其余见第 4 节 |
@@ -29,7 +29,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | 每帧 GPU_ACTIVE | 26.2 M 周期（26.7 ms） | 16.4 M 周期 | 2.14 |
 | 每帧 ITER_FRAG_ACTIVE | 25 M | 15 M | 2.22 |
 
-**最重要的两条（2.24、2.25）**：(1) LOR 自带的环境光遮蔽（用户设置 `ambient_occlusion=1`）每帧花我们 5.0 M 个 GPU 周期，原厂只花 1.74 M；真正关掉它是 26.9 → 31.5 fps（2.24 写的 48.5 fps 不对，那次连呈现 shader 一起丢了）。(2) 关 AO 以后差得更多：我们 20.7 M、原厂 14.75 M 周期。`PAN_G2_GCM_VN=1`（默认 0）把 AO 的重复计算合并掉，LOR 26.6 / 27.6 → 29.7 / 30.0 fps。
+**最重要的两条（2.24、2.25）**：(1) LOR 自带的环境光遮蔽（用户设置 `ambient_occlusion=1`）每帧花我们 5.0 M 个 GPU 周期，原厂只花 1.74 M；真正关掉它是 26.9 → 31.5 fps（2.24 写的 48.5 fps 不对，那次连呈现 shader 一起丢了）。(2) 关 AO 以后差得更多：我们 20.7 M、原厂 14.75 M 周期。`PAN_G2_GCM_VN=1`（默认 0）把 AO 的重复计算合并掉，每帧 GPU_ACTIVE 27.19 M → 24.93 M（−8.3%，三轮交替）；帧率三轮平均 27.2 → 29.0，单轮波动比这个差值大。
 
 原厂对我们的每帧比值（2.14）：FRAG_ACTIVE 1.66 倍，ITER_FRAG_ACTIVE 1.6 倍，EXEC_ISSUE_SLOT_ANY（指令发射）2.06 倍，EXEC_STARVE_ICACHE 3.98 倍，EXEC_MSG_STALLED_LSC 7.3 倍，MCU_ACTIVE 6.25 倍，TILER_ACTIVE 2.4 倍，L2 外部读写 1.36 倍。
 
@@ -78,7 +78,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | 片元直接用 r0–r4 输入 | `PAN_G2_PRELOAD_DIRECT`（0） | LOR 帧率不变（2.20），指令发射 0.999 / 1.008（2.22） | 2.18、2.20、2.22 |
 | VS 只写 FS 用到的 varying | `PAN_G2_LINK_VARY`（0） | DVS 图元增加，外部写 −9%，帧时间不变 | 2.22 |
 | 没有 FS 的 draw 把 VARY_SIZE 设为 0 | `PANVK_G2_VARY_NOFS`（0） | GPU_ACTIVE、片元时间都是 1.00 | 2.22 |
-| NIR 末尾做带值编号的全局代码移动 | `PAN_G2_GCM_VN`（0，位 0 片元、位 1 其它） | LOR 两轮 26.56 / 27.60 → 29.67 / 30.00 fps，每帧 GPU_ACTIVE −4% 到 −8%；合成回归 36/36。TOTK 未测 | 2.25 |
+| 晚期 GCM 打开值编号 | `PAN_G2_GCM_VN`（0，位 0 片元、位 1 其它） | LOR 每帧 GPU_ACTIVE −8.3%（27.19 → 24.93 M，三轮交替）；帧率平均 27.2 → 29.0，在单轮波动内。合成回归 36/36。TOTK 未测 | 2.25 |
 | ADPF 性能提示会话 | `PANVK_G2_ADPF`（0）、`PANVK_G2_ADPF_THREADS`（0） | 979 MHz 锁频 +19%（exp57，32.96 对 27.68）。不锁频 19.7 → 36.5 fps。TOTK 无收益。**默认待用户决定** | 2.20 |
 | 在途数 2 | `PANVK_KBASE_MAX_INFLIGHT`（1） | 约 +40%，但安卓界面会卡 | 3 |
 | 降低组优先级、缩短调度周期 | `PANVK_KBASE_GROUP_PRIORITY`（−1） | 没有收益 | 3 |
@@ -510,7 +510,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
   - 按现有数据，1080p120 没有依据：原厂整帧 16.9 ms，按像素数线性缩到 1080p 也要约 14 ms。
 - **离线估算**（`tools/nir_uniform_share.py`，对打印出的 NIR）：fs-3、fs-4 里只依赖 uniform 的 ALU 占 10.5%（主要是 `f2i32`、`frcp`、`iadd`），加上全部 106 次 UBO 读，pilot 式提走的上限约 15% 的指令，解释不了几倍的差距。
 
-### 2.25 2026-12-09 AO 开关 2×2；`PAN_G2_GCM_VN`（默认 0）LOR +9–12%
+### 2.25 2026-12-09 AO 开关 2×2；`PAN_G2_GCM_VN`（默认 0）LOR 每帧 GPU 时间 −8.3%
 
 - **AO 开关 2×2**（exp66 对原厂，979 MHz，每帧，各两轮，两轮相差 1% 以内；改的是 LOR 的 `settings.ini` 里 `ambient_occlusion`，测完已恢复用户原值；`work/chain-ao67.sh`）：
 
@@ -535,12 +535,27 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **`PAN_G2_GCM_VN`**（`debug.mesa.pan.g2.gcm.vn`，默认 0，位 0 片元、位 1 其它阶段，进编译器缓存 key）：`bi_optimize_late` 里那次 `nir_opt_gcm` 打开值编号。各个兄弟块里算的同一个值，合并到离它们最近的公共支配块，不提到入口块，所以提前退出的像素不用为它付钱。`PAN_G2_HOIST` 当时变慢就是因为提到了入口块（2.15）。
   - 离线（`replay_nir`，LOR 的 50 个片元 shader）：AO 的 `composite` 两个变体 16768 → 9728 字节、17152 → 9984 字节（−42%），`visibility` 37376 → 35072（−6%），其余 45 个 ±1% 以内，合计 −2.1%。TLS 没有增加，只有 fs-1 的寄存器档位从 48 升到 64。
   - fs-3 的指令：2082 → 1207 条。采样 31 次、`FEXP` 26 条不变；`LD_PKA` 104 → 8，`FRCP` 94 → 14，`F32_TO_S32` 140 → 44，`FMUL` 359 → 143。少掉的是每个采样点各算一遍的 extent 换算。
-  - **LOR**（exp68，979 MHz，AO 开，交替两轮，`work/chain-gcm68.sh`）：fps 26.56 → 29.67，27.60 → 30.00。每帧 GPU_ACTIVE 26.06 / 27.13 M → 25.01 / 25.00 M，发射 0.92，FMA 0.87，SFU 0.79，LS 读 0.78，线程数和纹理操作 1.00。`skipped=0`，结束画面和基线一致。
+  - **LOR**（exp68，979 MHz，AO 开，默认 / 开关 / 开关加 `PAN_G2_RA_TIGHT=16` 三方交替三轮，`work/chain-gcm68b.sh`；九轮都在同一种状态）。每帧：
+
+    | | 默认 | `GCM_VN=1` | 加 `RA_TIGHT=16` |
+    |---|---|---|---|
+    | GPU_ACTIVE | 27.37 / 27.02 / 27.17 M | 24.97 / 25.11 / 24.71 M | 26.50 / 26.68 / 26.75 M |
+    | ITER_FRAG_ACTIVE | 24.48 M | 22.30 M | 24.05 M |
+    | EXEC_ISSUE_SLOT_ANY | 783 M | 718 M | 728 M |
+    | FMA / SFU | 102.3 M / 13.6 M | 89.3 M / 10.8 M | 89.5 M / 10.8 M |
+    | LS 读（short / full） | 75.1 M / 0.13 M | 58.7 M / 0.13 M | 61.3 M / 9.3 M |
+    | EXEC_CORE_OCCUPANCY_75 | 80.7 M | 81.6 M | 53.1 M |
+    | fps | 25.78 / 29.91 / 26.03 | 27.64 / 29.24 / 30.07 | 34.46 / 30.40 / 28.34 |
+
+    开关单独用：GPU_ACTIVE −8.3%，片元迭代 −8.9%，线程数和纹理操作不变。帧率三轮平均 27.2 → 29.0，但同一配置单轮能差 4–6 fps，帧率只能当旁证。上一条链（`work/chain-gcm68.sh`，两轮）是 26.56 / 27.60 → 29.67 / 30.00，同样不能单独当证据。`skipped=0`；`building=` 只出现在启动后 2 秒，不在采样窗口里。
+  - **`RA_TIGHT=16` 叠上去变差**（比只开 `GCM_VN` 多 6.9%）：fs-3、fs-4 用 16 条溢出进了 48 档，占用率计数器也变了，但同时有 23 个场景 shader 被压低一档并带上溢出（LS full 读 9.3 M、写 5.7 M）。溢出的代价比档位的好处大。只压 AO 两个 shader 的情况没有单独测。
   - 按 AO 开减 AO 关算，AO 部分现在是：发射 175 M（原厂 133 M），FMA 29.6 M（21.0 M），SFU 3.38 M（3.06 M），LS 读 1.0 M（0.02 M）。AO 关的那组没有带这个开关重测，用的是 exp66 的数。
-  - **合成回归**（`work/chain-syn68.sh`）：`regress.sh` 36/36 PASS；`vulkan_draw` 的 texture、vertex_store、fragcoord、drawid、instbase 与基线逐项相同。native、texture_native、texture_ahb、logicop 四项在这次环境里基线也没有输出，等于没测。
+  - **正确性证据有限**：结束画面和基线看上去一致，但两张截图不是同一时刻。`regress.sh` 36/36、`vulkan_draw` 五项与基线相同（`work/chain-syn68.sh`），可这些用例的 shader 很简单，不清楚开关有没有改到它们的二进制；native、texture_native、texture_ahb、logicop 四项在这次环境里基线也没有输出。默认开之前要补。
   - **没测**：TOTK；位 1（顶点等其它阶段，之前在 LOR 的顶点 shader 上让溢出从 6 KB 涨到 62 KB，见 `bifrost_nir.c` 里的注释）。
-- **这次测量里的两种状态**：同一个构建、同一个场景，有的轮次顶点侧更贵：COMPUTE_ACTIVE 39.5 M 对 47.5 M，TILER_ACTIVE 3.7 M 对 4.35 M，L2_EXT_W_STALL 10.3 M 对 12.8 M，GPU_ACTIVE 多约 1 M。g01 和 exp66 的两轮在便宜的状态，g02、g11、g12 在贵的状态。所以开关的效果按同状态比是 27.13 → 25.0 M（−8%），跨状态比是 26.06 → 25.0 M（−4%）。原因没查。
-- **占用率计数器**：AO 部分我们 `EXEC_CORE_OCCUPANCY_75` 是 62.8 M（占那部分 core 周期的 82%），原厂三个档都接近 0。fs-3、fs-4 用 64 寄存器档（需求 49，开关打开后 55）。开关加 `PAN_G2_RA_TIGHT=16` 能用 16 条溢出压进 48 档（以前要 180 条以上）。但 2.16 测过把全部片元抬到 64 档，时间不变，所以这条没有继续追。
+- **同一构建的两种状态**：有的轮次顶点侧更贵：COMPUTE_ACTIVE 39.5 M 对 47 M，TILER_ACTIVE 3.7 M 对 4.3 M，L2_EXT_W_STALL 10.3 M 对 12.8 M，GPU_ACTIVE 多 1.1–1.4 M。比较 GPU_ACTIVE 之前先看 COMPUTE_ACTIVE 是不是同一档。原因没查。
+- **`PANVK_G2_ZS_PRELOAD=1` 用每帧计数器复测**（exp68，`work/chain-zs68.sh`，两轮）：线程 0.745、光栅化 quad 0.80、纹理操作 0.815、LZS 0.45–0.48，都和原厂对上；外部读 0.86，外部写不变。GPU_ACTIVE 同状态下 26.0 M → 25.33 M（−2.6%），另一轮落在贵的状态，26.40 M 对那一档的 27.19 M（−2.9%）。和 2.12 的结论一致：每帧 1380 万个预载线程只值约 0.7 M 周期。和 `GCM_VN` 一起开（一轮）23.18 M，原厂 16.48 M。
+- **top 时钟域**：`gpufreq_top` 的 `gpufreq_usage` 在我们跑的时候只有 979200 那一行在涨（`work/topobs.sh`），所以 top 域跟着 core 走，`cur_freq` 的 238 MHz 是标称值。和 2.14 的结论一致，不用再查。
+- **占用率计数器**：AO 部分我们 `EXEC_CORE_OCCUPANCY_75` 是 62.8 M（占那部分 core 周期的 82%），原厂三个档都接近 0。fs-3、fs-4 用 64 寄存器档（需求 49，开关打开后 55）。把它们压进 48 档的尝试见上面 `RA_TIGHT=16` 一条。
 
 ## 3. 3 倍差距目前的结论
 
@@ -562,7 +577,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 
 （2026-12-09 深夜更新，见 2.25。）
 
-1. **`PAN_G2_GCM_VN=1` 要不要默认开**（只开位 0）：LOR 有 +9–12%，合成回归通过。还差 TOTK 的热缓存 A/B（先各自预热，看 `skipped=0`）和四项没跑出来的窗口类合成用例。
+1. **`PAN_G2_GCM_VN=1` 要不要默认开**（只开位 0）：LOR 每帧 GPU 时间 −8.3%。还差：TOTK 的热缓存 A/B（先各自预热，看 `skipped=0`）；离线先用 `work/totknir` 的 7 个片元 shader 看寄存器档位和 TLS；一个能证明 AO shader 输出没变的正确性用例。
 2. **呈现 shader 的 `pow`**：v15 的 ISA 里有两源的 `FPOW` 和单源的 `FEXPF`、`FLOG`，我们的 `bi_fpow_32` 是 8 条指令、2 次 SFU。先从原厂编出来的二进制里确认它对 `pow` 用什么指令、操作数怎么放，再加默认关的开关。这个程序每帧花我们约 3.8 M 周期（2.25）。
 3. **场景 shader**（AO 关时发射 2.18 倍、CVT 3.2 倍、LS 读 2.8 倍）：静态指令里 CSEL 22%、FCMP 12%、ICMP 11%、MOV 6%。2.17 说这类 pass 不是算力打满，指令减少未必换来时间，所以先找和时间相关的量：线程数 1.34 倍（预载的 quad）、L2_EXT_W_STALL 2.5 倍。
 4. **AO 剩下的 1.3 倍指令**：零扩展坐标的恒真判断；“有限且在 (0,1]”用两条有序比较；每个 draw 算一次的 pilot（`nir_opt_preamble`）。每项先用 `replay_nir` 看指令数。
@@ -626,7 +641,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_HOIST` | 0 | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。LOR 上无收益（2.15） |
 | `PAN_G2_BDA_PUSH` | 0 | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益（2.13） |
 | `PAN_G2_LINK_VARY` | 0 | 1：VS 和 FS 一起编译时删掉 FS 不读的 VS 输出（进编译器缓存 key）。LOR 上帧时间不变（2.22） |
-| `PAN_G2_GCM_VN` | 0 | 位 0 片元、位 1 其它阶段：NIR 末尾的 `nir_opt_gcm` 打开值编号，兄弟块里相同的值合并到最近的公共支配块（进编译器缓存 key）。LOR +9–12%，TOTK 未测（2.25） |
+| `PAN_G2_GCM_VN` | 0 | 位 0 片元、位 1 其它阶段：`bi_optimize_late` 里的 `nir_opt_gcm` 打开值编号，兄弟块里相同的值合并到最近的公共支配块（进编译器缓存 key）。LOR 每帧 GPU_ACTIVE −8.3%，TOTK 未测（2.25） |
 | `PAN_G2_PRELOAD_DIRECT` | 0 | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。LOR 帧率不变（2.18、2.20） |
 | `PAN_G2_FUSE_CSEL` | 0 | 只用一次的比较并进 CSEL，进编译器 key。LOR 帧率不变（2.18、2.20） |
 
