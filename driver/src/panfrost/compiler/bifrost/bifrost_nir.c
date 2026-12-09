@@ -631,8 +631,11 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    if (arch < 9)
       NIR_PASS(_, nir, bifrost_nir_opt_boolean_bitwise);
 
-   /* Hoist loop-invariant code out of loops */
-   NIR_PASS(_, nir, nir_opt_gcm, false /* value_number */);
+   /* Hoist loop-invariant code out of loops. With PAN_G2_GCM_VN, also merge equal values
+    * computed in sibling blocks at the nearest block that dominates them. */
+   NIR_PASS(_, nir, nir_opt_gcm,
+            arch >= 15 &&
+               (pan_g2_gcm_vn() & (nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 2)));
    NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, pan_nir_lower_bool_to_bitsize);

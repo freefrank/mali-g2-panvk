@@ -16,7 +16,7 @@ def ana(path):
         if op=='undefined': U.add(d); continue
         uni=all(s in U for s in srcs)
         if op.startswith('@'):
-            if op in('@load_ubo','@load_push_constant'):
+            if op in('@load_ubo','@load_push_constant','@load_global_constant'):
                 n['uload_u' if uni else 'uload_v']+=1
                 if uni: U.add(d)
             else: n['intr']+=1
