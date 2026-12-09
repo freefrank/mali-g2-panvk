@@ -113,7 +113,7 @@ while [ $t -lt $((300 + warm + samp)) ]; do
       # gpufreq_usage: per-frequency counters; the pinned 979.2 MHz row over the sample window,
       # against /proc/uptime, gives the GPU busy share if the counter is busy time in ms.
       u=$(awk -v k=$((HZ / 1000)) '$1 == k { print $2 }' $GD/gpufreq_usage); up=$(cut -d' ' -f1 /proc/uptime)
-      [ -z "$u0" ] && { u0=$u; up0=$up; cat $GD/gpufreq_usage > $R/lorbench-gu0; }
+      [ -z "$up0" ] && { u0=$u; up0=$up; cat $GD/gpufreq_usage > $R/lorbench-gu0; }
       cat $GD/gpufreq_usage > $R/lorbench-gu1
       u1=$u; up1=$up
       # LOR_CNT=1: one hardware counter capture (~6 s) 10 s into the sample window.
