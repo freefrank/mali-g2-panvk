@@ -4,6 +4,8 @@
 # warm_s, then reads FPS from the log's frame= counters over samp_s and stops the app.
 # usage: su -c sh lorbench.sh <label> <tag> [warm_s] [samp_s] [prop=val ...]
 #   tag: drv/<tag>, "orig" (the library LOR shipped with) or "vendor" (system driver).
+#   LOR_HZ=<hz> pins the GPU core at another frequency (default 979200000); LOR_TOP_HZ=<hz>
+#   also pins gpufreq_top for the run.
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
 # Output line: label tag map fps frames secs gpu_mhz top_mhz (gpufreq_top, not pinned); log and screenshot in Download/panvk-lor/.
 export PATH=/system/bin:/system/xbin
@@ -47,13 +49,20 @@ am start -n $P/.RuntimeActivity --es LO_SHADER_PACK_DOWNLOAD 0 >/dev/null
 t0=$(date +%s)
 F=/sys/class/devfreq/gpufreq_core/cur_freq
 FT=/sys/class/devfreq/gpufreq_top/cur_freq
+FD=/sys/class/devfreq/ddr_devfreq/cur_freq
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 lim=${LOR_GPU_LIMIT_PAGES:-786432}   # 3 GiB of GPU pages, then stop the game
 minavail=${LOR_MIN_AVAIL_KB:-1500000}
 GD=/sys/class/devfreq/gpufreq_core; omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
-sh $R/pinfreq.sh 979200000 $((300 + warm + samp)) > /dev/null 2>&1 &
+HZ=${LOR_HZ:-979200000}
+TD=/sys/class/devfreq/gpufreq_top; tmin=$(cat $TD/min_freq); tmax=$(cat $TD/max_freq); tpin=
+if [ -n "$LOR_TOP_HZ" ]; then
+  sh $R/pinfreq.sh $LOR_TOP_HZ $((300 + warm + samp)) 0 $TD > /dev/null 2>&1 &
+  tpin=$!
+fi
+sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
 pin=$!
-t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; u0=; u1=; up0=; up1=; cnt=
+t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   g=0; [ -n "$pid" ] && g=$(awk -v p=$pid '$1 == p { print $2 }' /proc/xgpu/gpu_memory)
@@ -95,10 +104,10 @@ while [ $t -lt $((300 + warm + samp)) ]; do
   if [ -n "$mapts" ]; then
     now=$(tail -1 $log | sed 's/^\[ *\([0-9.]*\).*/\1/')
     if awk -v n=$now -v m=$mapts -v w=$warm -v s=$samp 'BEGIN { exit !(n >= m + w && n <= m + w + s) }'; then
-      fs=$((fs + $(cat $F) / 1000000)); ft=$((ft + $(cat $FT) / 1000000)); fn=$((fn + 1))
+      fs=$((fs + $(cat $F) / 1000000)); ft=$((ft + $(cat $FT) / 1000000)); fdd=$((fdd + $(cat $FD) / 1000000)); fn=$((fn + 1))
       # gpufreq_usage: per-frequency counters; the pinned 979.2 MHz row over the sample window,
       # against /proc/uptime, gives the GPU busy share if the counter is busy time in ms.
-      u=$(awk '$1 == 979200 { print $2 }' $GD/gpufreq_usage); up=$(cut -d' ' -f1 /proc/uptime)
+      u=$(awk -v k=$((HZ / 1000)) '$1 == k { print $2 }' $GD/gpufreq_usage); up=$(cut -d' ' -f1 /proc/uptime)
       [ -z "$u0" ] && { u0=$u; up0=$up; }
       u1=$u; up1=$up
       # LOR_CNT=1: one hardware counter capture (~6 s) 10 s into the sample window.
@@ -117,6 +126,7 @@ if [ $tag = vendor ] && [ -s $R/lor-gpu_driver.xml.bak ]; then
   cat $R/lor-gpu_driver.xml.bak > $GP; rm -f $R/lor-gpu_driver.xml.bak
 fi
 kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
+[ -n "$tpin" ] && { kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
 for p in "$@"; do setprop ${p%%=*} ""; done
 [ -n "$log" ] && cp $log $out/$label.log
 res=none
@@ -127,4 +137,4 @@ if [ -n "$mapts" ]; then
 fi
 busy=-
 [ -n "$u0" ] && busy=$(awk -v a=$u0 -v b=$u1 -v s=$up0 -v e=$up1 'BEGIN { if (e > s) printf "%.1f%%", (b - a) / ((e - s) * 1000) * 100; else print "-" }')
-echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) top_mhz=$([ $fn -gt 0 ] && echo $((ft / fn)) || echo -) busy979=$busy ${killed:+KILLED $killed}"
+echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) top_mhz=$([ $fn -gt 0 ] && echo $((ft / fn)) || echo -) ddr_mhz=$([ $fn -gt 0 ] && echo $((fdd / fn)) || echo -) busy979=$busy ${killed:+KILLED $killed}"
