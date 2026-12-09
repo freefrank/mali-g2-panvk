@@ -7,6 +7,8 @@
 #   LOR_HZ=<hz> pins the GPU core at another frequency (default 979200000; 0 leaves the
 #   governor alone); LOR_TOP_HZ=<hz>
 #   also pins gpufreq_top for the run.
+#   LOR_DDR=1 holds the DDR at its top frequency step for the run; use it for every A/B that
+#   compares per-frame GPU time.
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
 # Output line: label tag map fps frames secs gpu_mhz top_mhz (gpufreq_top, not pinned); log and screenshot in Download/panvk-lor/.
 export PATH=/system/bin:/system/xbin
@@ -66,6 +68,11 @@ if [ "$HZ" != 0 ]; then
   sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
   pin=$!
 fi
+# LOR_DDR=1 holds the DDR at its top step for the run. Left alone, the DDR governor settles on
+# different steps from one run to the next and our per-frame GPU time follows it by 13-16%
+# (HANDOFF 2.26), which is more than most A/B differences.
+DD=/sys/class/devfreq/ddr_devfreq; dmin=
+if [ "${LOR_DDR:-0}" = 1 ]; then dmin=$(cat $DD/min_freq); cat $DD/max_freq > $DD/min_freq; fi
 rm -f $R/lorbench-gu0 $R/lorbench-gu1
 t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=
 while [ $t -lt $((300 + warm + samp)) ]; do
@@ -133,6 +140,7 @@ if [ $tag = vendor ] && [ -s $R/lor-gpu_driver.xml.bak ]; then
 fi
 [ -n "$pin" ] && kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
 [ -n "$tpin" ] && { kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
+[ -n "$dmin" ] && echo $dmin > $DD/min_freq
 for p in "$@"; do setprop ${p%%=*} ""; done
 [ -n "$log" ] && cp $log $out/$label.log
 res=none
