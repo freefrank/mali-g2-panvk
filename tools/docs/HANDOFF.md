@@ -227,6 +227,13 @@ Policy marker: biblioklept
 - **合成测试注意**：`vulkan_tiles` tiles.frag、LOAD、9 pass，1920×1308 我们 1.6–2.0 ms、原厂 1.4–1.8 ms；3408×2272 我们 8.1–8.4 ms、原厂 4.6–4.8 ms，线性和 AFBC 目标一样。每 pass 要读一张同尺寸纹理再写回，3408×2272 下完全受带宽限制，而测试纹理内容规律、容易压缩，所以这个差距不能直接当成 LOR 3408×2272 pass 的原因。
 - **工具**：`tools/build_helpers.py` 的 `build_android_replay` 可以在 WSL 里对着 `driver/build-android` 链出 `replay_nir_android`，推到平板上用 `BIFROST_MESA_DEBUG=shaders` 看最终 MIR。
 
+## 2.16 2026-12-09 寄存器需求刚过档位（PAN_G2_RA_TIGHT，待平板验证）
+
+- **需求**（`PAN_G2_RA_STATS` 现在打印 `demand=`，即 SSA 阶段测出的寄存器需求）：fs-1 33（分到 48 档）、fs-2 42（48）、fs-3 49 和 fs-4 49（64）、fs-30 57（64）。几个重的后处理 shader 都是比档位多 1 个。
+- **`PAN_G2_RA_TIGHT=N`**（dbd8244，默认 0，进编译器 key）：v15 片元 shader 需求在 (32, 32+N] 或 (48, 48+N] 时封顶再编一次，SSA 溢出多留 4 个寄存器余量（用默认余量时 LCRA 自己再溢出，fs-1 要 35 条溢出/回填，多留后 14 条），溢出加回填不超过 4N 条才换用。
+- **离线结果**（WSL x86 `replay_nir`，50 个 LOR 片元 shader，N=4）：fs-1、fs-39 从 48 降到 32；fs-6、fs-15、fs-18、fs-20 从 64 降到 48，各多 32 字节 TLS；fs-3、fs-4 硬压要 180 条以上回填，自动放弃。安卓构建 exp40 已打包，LOR A/B 脚本是 `work/chain-tight.sh`（属性 `debug.mesa.pan.g2.ra.tight=4`）。
+- **texelFetch 对照**：`fixtures/tiles_fetch32.frag`、`tiles_samp32.frag`（32 次 texelFetch 对同位置 nearest textureLod），SPIR-V 已放进同步目录，脚本 `work/chain-tex.sh`，1920×1280 和 3408×2272，exp39 对原厂。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -284,6 +291,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |
+| `PAN_G2_RA_TIGHT` | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。见 2.16 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
