@@ -4241,7 +4241,9 @@ g2_resched_enabled(void)
 
 DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
 
-/* PAN_G2_RA_TIGHT=N (default 0): a fragment shader whose register demand is at most N above
+/* PAN_G2_RA_TIGHT=N (default 0): a fragment shader above 32 registers is also compiled with the
+ * other pre-RA schedule, keeping whichever needs fewer registers. Then a shader whose register
+ * demand is at most N above
  * 32 or 48 is compiled again capped at that size, spilling the excess, and the capped variant
  * is kept if it has at most 4*N spill and fill instructions. The capped variant spills down to
  * 4 more registers below the cap than usual before LCRA: with the usual slack, LCRA could not
@@ -4671,6 +4673,36 @@ bi_compile_variant(nir_shader *nir,
    }
 
    const unsigned tight = pan_g2_ra_tight();
+   /* The other pre-RA schedule sometimes needs one register step less (and sometimes one
+    * more): compile both and keep the one with fewer registers. */
+   if (tight && ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !inputs->is_blend && ctx->info.work_reg_count > 32 && !ctx->g2_sched_mode &&
+       !ctx->g2_lcra_gave_up) {
+      const size_t end = binary->size;
+      void *first = malloc(end - offset);
+      if (first) {
+         memcpy(first, (const uint8_t *)binary->data + offset, end - offset);
+         struct pan_shader_info info_first = *info;
+         *info = info_before;
+         binary->size = offset;
+         bi_context *other =
+            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 1,
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0);
+         if (!other->g2_lcra_gave_up &&
+             other->info.work_reg_count < ctx->info.work_reg_count &&
+             other->spills + other->fills <= ctx->spills + ctx->fills) {
+            ralloc_free(ctx);
+            ctx = other;
+         } else {
+            ralloc_free(other);
+            *info = info_first;
+            binary->size = offset;
+            memcpy(util_dynarray_grow_bytes(binary, 1, end - offset), first, end - offset);
+         }
+         free(first);
+      }
+   }
+
    if (tight && ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
        !inputs->is_blend && ctx->info.work_reg_count > 32) {
       const unsigned cap = ctx->info.work_reg_count > 48 ? 48 : 32;
@@ -4683,8 +4715,8 @@ bi_compile_variant(nir_shader *nir,
             *info = info_before;
             binary->size = offset;
             bi_context *capped =
-               bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0,
-                                      ctx->g2_ssa_slack + 4, 4, cap);
+               bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
+                                      ctx->g2_sched_mode, ctx->g2_ssa_slack + 4, 4, cap);
             if (!capped->g2_lcra_gave_up && capped->info.work_reg_count <= cap &&
                 capped->spills + capped->fills <= 4 * tight) {
                ralloc_free(ctx);
