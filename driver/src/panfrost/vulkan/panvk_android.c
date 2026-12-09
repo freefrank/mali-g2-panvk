@@ -11,12 +11,18 @@
 #include "panvk_physical_device.h"
 
 #include "kmod/kbase_kmod.h"
+#include "pan_afbc.h"
 
 #include <errno.h>
+#include <inttypes.h>
 #include <poll.h>
 #include <unistd.h>
 
+#include "drm-uapi/drm_fourcc.h"
+#include "util/format/u_format.h"
 #include "util/log.h"
+#include "util/u_drm.h"
+#include "util/u_debug.h"
 #include "vndk/hardware_buffer.h"
 #include "vulkan/vk_android_native_buffer.h"
 
@@ -119,6 +125,12 @@ panvk_android_get_buffer_mem_reqs(VkDevice dev_handle, VkBuffer buf_handle,
    return VK_SUCCESS;
 }
 
+/* PANVK_G2_WSI_AFBC=1 (default 0): do not ask gralloc for linear swapchain buffers on kbase.
+ * The buffer is then imported in whatever layout gralloc reports, and refused when that is
+ * not one this driver can render to (see panvk_image_get_explicit_mod), when the layout we
+ * compute does not fit in the buffer, or when the handle is one u_gralloc can only guess at.
+ * Refusing fails swapchain creation: there is no way to get a linear buffer after the fact. */
+
 static VkResult
 panvk_android_anb_init(struct panvk_device *dev,
                        const VkImageCreateInfo *create_info,
@@ -143,7 +155,49 @@ panvk_android_anb_init(struct panvk_device *dev,
 
    VkImageCreateInfo local_create = *create_info;
    local_create.pNext = &external_info;
-   return panvk_image_init(img, &local_create);
+   result = panvk_image_init(img, &local_create);
+   if (result != VK_SUCCESS || !panvk_g2_wsi_afbc())
+      return result;
+
+   /* Say what gralloc gave us, and make sure the layout we derived from it fits. */
+   const VkNativeBufferANDROID *anb =
+      vk_find_struct_const(create_info->pNext, NATIVE_BUFFER_ANDROID);
+   const struct pan_image_layout *layout = &img->planes[0].plane.layout;
+   const uint64_t need = layout->slices[0].offset_B + layout->data_size_B;
+   /* The buffer's dma-buf is not always the handle's first fd; take the largest. */
+   off_t have = -1;
+   for (int i = 0; anb->handle && i < anb->handle->numFds; i++) {
+      const off_t sz = lseek(anb->handle->data[i], 0, SEEK_END);
+      lseek(anb->handle->data[i], 0, SEEK_SET);
+      have = MAX2(have, sz);
+   }
+   mesa_logi("panvk: swapchain buffer %ux%u format %d modifier 0x%" PRIx64
+             " row pitch %" PRIu64 " offset %" PRIu64 " layout %" PRIu64
+             " bytes, buffer %lld bytes",
+             img->vk.extent.width, img->vk.extent.height, img->vk.format,
+             img->vk.drm_format_mod, (uint64_t)layouts[0].rowPitch,
+             (uint64_t)layouts[0].offset, need, (long long)have);
+   if (drm_is_afbc(img->vk.drm_format_mod)) {
+      /* The import does not take the header row stride from gralloc's pitch but from the
+       * image width. When the two disagree the picture comes out sheared. */
+      const enum pipe_format pfmt = img->planes[0].image.props.format;
+      const unsigned gralloc_width_px =
+         layouts[0].rowPitch / util_format_get_blocksize(pfmt);
+      const unsigned gralloc_hdr_stride = pan_afbc_row_stride(
+         pfmt, img->vk.drm_format_mod, gralloc_width_px);
+      const unsigned our_hdr_stride = layout->slices[0].afbc.header.row_stride_B;
+      if (gralloc_hdr_stride != our_hdr_stride)
+         mesa_logw("panvk: AFBC header row stride: gralloc's pitch gives %u bytes, the "
+                   "import uses %u",
+                   gralloc_hdr_stride, our_hdr_stride);
+   }
+
+   if (have > 0 && need > (uint64_t)have) {
+      mesa_loge("panvk: swapchain buffer is smaller than its layout, refusing it");
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+   }
+
+   return VK_SUCCESS;
 }
 
 VkResult
@@ -427,7 +481,8 @@ panvk_GetSwapchainGrallocUsageANDROID(VkDevice device, VkFormat format,
 {
    VkResult result =
       vk_common_GetSwapchainGrallocUsageANDROID(device, format, imageUsage, grallocUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device))
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device) &&
+       !panvk_g2_wsi_afbc())
       *grallocUsage |= MALI_GRALLOC_USAGE_NO_AFBC | GRALLOC_USAGE_HW_COMPOSER;
    return result;
 }
@@ -443,7 +498,8 @@ panvk_GetSwapchainGrallocUsage2ANDROID(VkDevice device, VkFormat format,
    VkResult result = vk_common_GetSwapchainGrallocUsage2ANDROID(
       device, format, imageUsage, swapchainImageUsage, grallocConsumerUsage,
       grallocProducerUsage);
-   if (result == VK_SUCCESS && panvk_android_is_kbase(device)) {
+   if (result == VK_SUCCESS && panvk_android_is_kbase(device) &&
+       !panvk_g2_wsi_afbc()) {
       *grallocProducerUsage |= MALI_GRALLOC_USAGE_NO_AFBC;
       *grallocConsumerUsage |= GRALLOC_USAGE_HW_COMPOSER;
    }

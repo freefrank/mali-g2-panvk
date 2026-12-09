@@ -20,7 +20,7 @@ set -e
 export PATH=/usr/lib/llvm-17/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 cd /root/mali-g2-project
 git cat-file -e $head 2>/dev/null || git fetch -q origin
-git checkout -q -- driver
+git checkout -q -- driver tools
 git clean -fdq driver/src
 git checkout -q --detach $head
 if [ -s '$wout/driver.patch' ]; then git apply '$wout/driver.patch'; fi

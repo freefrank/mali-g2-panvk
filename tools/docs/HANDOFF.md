@@ -303,7 +303,7 @@ Policy marker: biblioklept
   - `PAN_G2_RA_TIGHT`（默认关）封顶到 32 时，溢出循环会把刚失败的 32 寄存器分配再做一遍（`bi_ra.c:1546` 对 `:1573`）；`PAN_G2_SSA_SLACK` 设得过大时 `bi_ra.c:1514` 会下溢；`panvk_physical_device_can_use_afbc` 没算 v15 的深度规则和 3D 图像，会多报。
   - 潜在问题（按代码阅读）：blend shader 从 r29（v14 的 r61）读 sample ID，但片元 shader 的寄存器分配没有保留它，寄存器用满时会被覆盖。`PAN_G2_PRELOAD_DIRECT` 模式下改成保留。
 - **未测的性能线索**（都要平板）：
-  - 交换链和 AHB 图像被强制 linear（`panvk_android.c:430-448`、`panvk_physical_device.c:561-563` 加 `NO_AFBC`），3408×2272 的写侧停顿 pass 正是这个目标。导入方是为 Exynos、联发科的 gralloc 加的，没在 XRing 上验证过。做法：开关下去掉 `NO_AFBC`，用 IMapper4 元数据确认布局和我们的 16×16 YTR SPARSE 一致才导入，否则退回 linear。
+  - 交换链和 AHB 图像被强制 linear（`panvk_android.c:430-448`、`panvk_physical_device.c:561-563` 加 `NO_AFBC`），3408×2272 的写侧停顿 pass 正是这个目标。导入方是为 Exynos、联发科的 gralloc 加的，没在 XRing 上验证过。开关已写，见下面的 `PANVK_G2_WSI_AFBC`。
   - 深度/模板带 mip 或数组时不用 AFBC（`panvk_image.c:241`），来自早期调通阶段，没有记录原因。
   - tiler hierarchy mask 写 0（上游注释说硬件会当成 0xAC，和原厂值相同，v15 未验证）。
 - **原厂 shader 当对照**：`tools/v15_trace_shaders.py` 在 `libtrace_ioctl` 抓包（`tools/work/tr-vendor`、`vendor-snap`）里找 v15 shader 代码并用 `isa-v15.xml` 解码，共 52 个 shader、2896 条指令（样本小，以内部和 compute shader 为主）。看到的：
@@ -315,6 +315,12 @@ Policy marker: biblioklept
   - 实现：`bi_preload_reg` 在 v15 上直接返回 r0–r4；blend shader 的颜色输入挪到 r8–r11 / r12–r15；blend shader 不写 r0、r1；片元 shader 全程保留 r1，`BLEND` 的覆盖率固定在 r0；打包时不再发开头的 MOV。SPD 的预载掩码不变（50 个 LOR 加 7 个 TOTK 片元 shader 开关前后逐个比过）。只影响片元和 blend shader：13 个 TOTK 顶点 shader 开关前后二进制一致；构建时预编译的 shader 都是 kernel 阶段，不受影响。
   - 主机 replay（50 个 LOR 片元 shader）：全部编过；解码后 `ATEST` 读写 r0，`BLEND` 覆盖率 r0、颜色 r8，形式和原厂一致。静态指令数 106768 → 106797：开头少 110 条，别处多出一些 MOV；fs-12 因为少一个寄存器多溢出了 252 条（去掉 r1 保留就没有）。32/48/64 档 0/9/41 → 1/6/43。每个 warp 必走的是开头那几条，多出来的 MOV 是否在常走路径上要平板测。
   - blend shader 这一侧主机上测不到，只能上平板（logic op、MSAA 加 blend shader、多 RT）。
+- **`PANVK_G2_WSI_AFBC`（默认 0）**：打开后 kbase 上不再给交换链加 `MALI_GRALLOC_USAGE_NO_AFBC` 和 composer usage，gralloc 给什么布局就按什么导入。只改交换链，AHB 图像（`android_ahb_image_usage`）不动。只确认能编译，XRing 的 gralloc 会给什么完全不知道。
+  - 布局来源：先问 IMapper 5/4 的元数据（modifier、plane layout），问不到才解析 ARM 的 handle（`u_gralloc_fallback.c`，只认 Exynos、联发科两种）。
+  - 打开时会拒绝的情况（交换链创建失败，没法事后要回 linear）：modifier 是 AFBC 但 `panvk_image_can_use_mod` 不接受（比如交换链带 STORAGE usage）；按 modifier 算出的布局比 dma-buf 大；handle 布局不认识（默认是当 linear 猜，开关下改成拒绝）。
+  - 每个交换链 buffer 打一行 `panvk: swapchain buffer … modifier … row pitch … layout … buffer …`。AFBC 导入不是严格模式，头部行跨度按图像宽度算，不取 gralloc 的 pitch；两者不一致时打 `AFBC header row stride` 警告，画面会斜。
+  - 没法离线确认的：gralloc 的 AFBC body 起始位置和 Mesa 算的是否一致（Exynos 上不一致但能用，因为读的一方按头部里的偏移走）；HWC 直接扫描我们写的 AFBC 是否正常；BGRA 请求在 ARM gralloc 里按 RGBA 存。
+  - 平板上的顺序：先只看日志里的 modifier（是不是 AFBC、哪一种），画面对了再测 3408×2272 那个 pass 的 `GPU_ACTIVE` 和写侧停顿计数。
 - **`PAN_G2_FUSE_CSEL`（默认 0，进编译器 key）**：`m = FCMP/ICMP(a, b)`、`d = CSEL.eq(m, 0, x, y)` 且 m 只用一次时并成 `d = CSEL.cmp(a, b, y, x)`（`va_fuse_cmp_csel`）。
   - 50 个片元 shader 静态指令 107216 → 87520（−18.4%），47 个有变化；但两类慢 pass 用的 fs-1、fs-2、fs-3、fs-4 几乎不变（fs-1 −0.7%，其余 0），fs-30 −18%、fs-12 −13%。48 档的 shader 9 → 5（升到 64 档，按 2.16 档位不影响时间）。融合后一条 CSEL 要读三个 FAU 字的情况多出 3179 处，各补一条 MOV（已算在上面的数里）。
   - `CSEL.f32` 默认输出里从没出现过，v15 上没跑过。`test_v15_encode.py` 加了 f32/s32/u32 × 6 种条件的编码测试，和 `isa-v15.xml` 一致；`gtlt`、`total` 两种条件不融合。能不能在硬件上跑要平板确认。
@@ -322,11 +328,11 @@ Policy marker: biblioklept
   - 上游 Kraid 说 v14 起一条指令可以读两个 uniform 槽。给校验器加开关后，50 个 shader 只少 4 处修补，其余完全一样，开关已删。原因是 `2d693c0` 已经把同一条指令的常量放进同一个槽。
   - 真正在起作用的是“零也占一个 FAU 字”：3245 处修补（合并后约 1663 条 `MOV`）都是零加另外两个字。Kraid 说 v12 起零不占，但原厂样本里没有这种指令，v15 上没有证据。
 - **没覆盖到的**：`csf/panvk_vX_gpu_queue.c` 和 `lib/kmod` 里提交、sync file 以外的部分；timeline semaphore 模拟的开销；间接 draw 的修补（`patch_vs_attribs`、`launch_indirect_draw`）；我们自己的 `PAN_G2_BDA_PUSH` 和 draw 路径里的延迟等待改动；gallium 一侧。本节所有结论都没有运行时验证。
-- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp47（只是编译检查）：
+- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp49（只是编译检查）：
   1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复加 3 个移植默认生效）。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
   2. `PAN_G2_PRELOAD_DIRECT=1`：回归、`MALI_G2_TEST_LOGIC_OP=1 vulkan_draw`（blend shader）、MSAA、多 RT、alpha test（discard），再测 LOR 帧率和每帧 `EXEC_INSTR_CVT`。
   3. `PAN_G2_FUSE_CSEL=1`：回归加 LOR 画面，先确认 `CSEL.f32` 结果对，再看计数器。
-  4. 交换链去掉 `NO_AFBC`（先写开关）；或先做 RT_NOWRITE 测量把着色和写回分开。
+  4. `PANVK_G2_WSI_AFBC=1`：先看 logcat 里每个交换链 buffer 的 modifier 和有没有拒绝、警告，再看画面，最后测 present pass。交换链创建失败就关掉，改做 RT_NOWRITE 测量把着色和写回分开。
   5. IRD 乒乓测试（渐变加 `1-uv` 采样，3 个 pass 来回，对 IRD=3）；SHARED_SB（`PANVK_G2_TILER_MAX_CHUNKS=8`，300 个以上无屏障 pass）。
   6. 2.17 的未测差异清单（Texel interleave、颜色预载 kill 模式、dithering）；fs-1、fs-3 的实际 UBO 值。
 
@@ -392,6 +398,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_RA_TIGHT` | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。见 2.16 |
 | `PAN_G2_PRELOAD_DIRECT` | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。未上平板。见 2.18 |
 | `PAN_G2_FUSE_CSEL` | 只用一次的比较并进 CSEL，进编译器 key。未上平板。见 2.18 |
+| `PANVK_G2_WSI_AFBC` | 交换链不再向 gralloc 要 linear，按 gralloc 报的布局导入，不能用就拒绝。未上平板。见 2.18 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 

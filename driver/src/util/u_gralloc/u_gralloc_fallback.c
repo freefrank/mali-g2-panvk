@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include "util/macros.h"
+#include "util/u_debug.h"
 #include "util/u_memory.h"
 #include "util/u_xclipse_log.h"
 
@@ -313,6 +314,12 @@ arm_gralloc_get_buffer_info(struct u_gralloc_buffer_handle *hnd,
          mesa_logw("ARM gralloc: unknown handle layout (%d fds, %d ints, magic at %d, request "
                    "format 0x%x stride %d); taken as linear. ints:%s",
                    handle->numFds, handle->numInts, m, hnd->hal_format, hnd->pixel_stride, ints);
+      }
+      /* With PANVK_G2_WSI_AFBC the swapchain no longer asks for a linear buffer, so "linear"
+       * is a guess that would show garbage when wrong. Refuse instead. */
+      if (debug_get_bool_option("PANVK_G2_WSI_AFBC", false)) {
+         mesa_loge("ARM gralloc: unknown handle layout, refused because PANVK_G2_WSI_AFBC is set");
+         return -EINVAL;
       }
       const uint32_t req_bpp = get_hal_format_bpp(hnd->hal_format);
       const int req_fourcc = get_fourcc_from_hal_format(hnd->hal_format);

@@ -161,6 +161,8 @@ panvk_image_stencil_only_pfmt(const struct panvk_image *image)
       image->planes[image->plane_count - 1].image.props.format);
 }
 
+bool panvk_g2_wsi_afbc(void);
+
 VkResult panvk_image_init(struct panvk_image *image,
                           const VkImageCreateInfo *pCreateInfo);
 

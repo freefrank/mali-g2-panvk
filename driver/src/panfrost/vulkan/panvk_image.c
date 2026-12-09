@@ -339,6 +339,16 @@ panvk_image_can_use_mod(struct panvk_image *image,
    return true;
 }
 
+/* PANVK_G2_WSI_AFBC=1 (default 0): see panvk_android.c. */
+bool
+panvk_g2_wsi_afbc(void)
+{
+   static int enabled = -1;
+   if (enabled < 0)
+      enabled = debug_get_bool_option("PANVK_G2_WSI_AFBC", false);
+   return enabled;
+}
+
 static uint64_t
 panvk_image_get_explicit_mod(
    struct panvk_image *image, const struct pan_image_usage *iusage,
@@ -349,6 +359,16 @@ panvk_image_get_explicit_mod(
    assert(!vk_format_is_depth_or_stencil(image->vk.format));
    assert(image->vk.samples == 1);
    assert(image->vk.image_type != VK_IMAGE_TYPE_3D);
+   /* An AFBC buffer from outside (a gralloc swapchain buffer with PANVK_G2_WSI_AFBC) is
+    * only taken in a layout this GPU and this image's usage can handle. The caller fails
+    * image creation on an invalid modifier. */
+   if (panvk_g2_wsi_afbc() && drm_is_afbc(mod) &&
+       !panvk_image_can_use_mod(image, iusage, mod, false)) {
+      mesa_loge("panvk: AFBC modifier 0x%" PRIx64 " cannot be imported (format %d, usage 0x%x)",
+                mod, image->vk.format, (unsigned)image->vk.usage);
+      return DRM_FORMAT_MOD_INVALID;
+   }
+
    assert(panvk_image_can_use_mod(image, iusage, mod, false));
 
    return mod;
