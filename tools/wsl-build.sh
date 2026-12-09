@@ -6,14 +6,20 @@
 #   applies `git diff HEAD -- driver` on top, runs driver/build.sh, and copies the stripped
 #   libvulkan_panfrost.so to tools/work/builds/<label>/. With --pkg it also packages a ZIP
 #   (the label must be new, or the app keeps the old driver) into the same folder.
+#   REV=<commit> builds that commit as is, without the working-tree diff.
 set -eu
 label=${1:?label}
 pkg=${2:-}
 root=$(cd "$(dirname "$0")/.." && pwd)
 out="$root/tools/work/builds/$label"
 mkdir -p "$out"
-head=$(git -C "$root" rev-parse HEAD)
-git -C "$root" diff HEAD --binary -- driver > "$out/driver.patch"
+if [ -n "${REV:-}" ]; then
+   head=$(git -C "$root" rev-parse "$REV")
+   : > "$out/driver.patch"
+else
+   head=$(git -C "$root" rev-parse HEAD)
+   git -C "$root" diff HEAD --binary -- driver > "$out/driver.patch"
+fi
 wout=$(wsl -d Ubuntu-26.04 -u root -- wslpath -a "$(cygpath -m "$out")" | tr -d '\r')
 cat > "$out/inner.sh" <<EOF
 set -e

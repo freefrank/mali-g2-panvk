@@ -372,6 +372,20 @@ Policy marker: biblioklept
   | `MALI_G2_COMPLETION_REUSE=1 vulkan_completion … 16 64 1048576`（两次） | FAIL，early=64/64 | PASS，early=0，overlapped=64 |
 
   也就是 exp42 上每帧复用 semaphore 时，第二次导出的 sync file 每帧都拿到 -1（合成器不等 GPU）。
+- 两个编译器开关的合成正确性（`work/chain-syn55.sh`，exp55）：`PAN_G2_PRELOAD_DIRECT=1`、`PAN_G2_FUSE_CSEL=1` 各自回归 36/36，`vulkan_draw` 的 texture、vertex_store、fragcoord、drawid、instbase 全过，`MALI_G2_TEST_LOGIC_OP=1`（logic op 一定走 blend shader，`panvk_vX_blend.c` 的 `blend_needs_shader`）三种设置都过。LOR 结束画面三种设置都正常。没测到：MSAA 加 blend shader、多 RT。
+  - `vulkan_draw` 的 native、texture_native、texture_ahb 模式在 `adb shell su -c` 下卡在 `AHardwareBuffer_allocate`（exp42 一样），是运行环境的问题，不是驱动。
+- `PANVK_G2_WSI_AFBC=1`（`work/chain-afbc55.sh`）：LOR 的 10 个交换链 buffer 全是 `3408x2272 format 37 modifier 0x0 row pitch 13632`，即去掉 NO_AFBC 后 gralloc 照样给 linear；没有拒绝、没有警告。这个开关对 LOR 没有作用，2.18 检查单第 4 步结束。（toybox grep 不认 `\|`，链里的过滤没打出来，是事后 `logcat -s MESA` 看到的。）
+- **LOR 帧率分两种状态**，A/B 必须按状态分组：`busy979≈10%`（`gpufreq_usage` 979 行每秒在涨）的轮次约 27 fps，`busy979=0.0%`（这一行不动）的约 30 fps，哪一轮落在哪种状态和驱动、开关无关。另外：换驱动库会让 LOR 的管线缓存失效（`building` 上千，跳 draw，帧率虚高），exp42 和 exp55 不能交错跑，要分块、每块先预热；PD/FC 只改编译器 key，可以交错。
+  - 979 MHz 锁频，采样窗口内 building 都是 0（`work/chain-lor55.sh`、`chain-lor55c.sh`）：
+
+    | | 慢状态 | 快状态 |
+    |---|---|---|
+    | exp42 | 28.14 / 27.88 / 27.77（另一轮 33.33 离群） | 29.84 / 29.91 |
+    | exp55 | 26.85 / 26.77 / 26.79 / 27.68 / 25.89 / 27.90（均值 26.98） | 29.83 |
+    | exp55 + PRELOAD_DIRECT | 26.89 / 28.18 / 26.78 / 26.85 | 29.98 / 29.97 |
+    | exp55 + FUSE_CSEL | 27.21 / 28.24 / 27.07 / 26.95 / 27.42 | 30.27 |
+
+  - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
 
 ## 3. 3 倍差距目前的结论
 
