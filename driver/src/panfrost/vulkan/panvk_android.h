@@ -35,7 +35,15 @@ VkResult panvk_android_allocate_ahb_memory(
    VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
    const VkAllocationCallbacks *pAllocator, VkDeviceMemory *pMemory);
 
+/* PANVK_G2_ADPF (default 0): see panvk_android.c. */
+void panvk_g2_adpf_note_thread(void);
+
 #else /* VK_USE_PLATFORM_ANDROID_KHR */
+
+static inline void
+panvk_g2_adpf_note_thread(void)
+{
+}
 
 static inline bool
 panvk_android_is_gralloc_image(const VkImageCreateInfo *pCreateInfo)

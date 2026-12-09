@@ -13,14 +13,21 @@
 #include "kmod/kbase_kmod.h"
 #include "pan_afbc.h"
 
+#include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <inttypes.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/format/u_format.h"
 #include "util/log.h"
+#include "util/os_time.h"
 #include "util/u_drm.h"
 #include "util/u_debug.h"
 #include "vndk/hardware_buffer.h"
@@ -525,4 +532,220 @@ panvk_AcquireImageANDROID(VkDevice device, VkImage image, int nativeFenceFd,
    }
 
    return vk_common_AcquireImageANDROID(device, image, nativeFenceFd, semaphore, fence);
+}
+
+/* PANVK_G2_ADPF=<fps> (default 0, off): an Android performance hint session (ADPF) for the
+ * threads that submit and present. With in-flight 1 the CPU side mostly waits for the GPU, so
+ * the governor keeps the cluster these threads run on at its floor, which lengthens the CPU
+ * part of every frame. Each present reports the time since the previous one against a target
+ * of 1/fps, so a frame slower than the target asks for more CPU. The NDK functions are looked
+ * up at run time (API 33; setThreads API 34), and nothing is loaded while the switch is off.
+ * PANVK_G2_ADPF_THREADS=<k> (default 0) also puts the k threads of this process that used the
+ * most CPU over the last ~4 s into the session, since the threads that run the game itself
+ * (rather than the ones calling Vulkan) share the same cluster.
+ * The application knows its own threads and frame budget better; this is a measurement aid.
+ */
+typedef struct APerformanceHintManager APerformanceHintManager;
+typedef struct APerformanceHintSession APerformanceHintSession;
+
+static struct {
+   pthread_mutex_t lock;
+   int state; /* 0 not tried, 1 ready, -1 unavailable */
+   int64_t target_ns;
+   APerformanceHintManager *(*get_manager)(void);
+   APerformanceHintSession *(*create_session)(APerformanceHintManager *, const int32_t *,
+                                              size_t, int64_t);
+   int (*report)(APerformanceHintSession *, int64_t);
+   int (*set_threads)(APerformanceHintSession *, const pid_t *, size_t);
+   APerformanceHintManager *manager;
+   APerformanceHintSession *session;
+   int32_t tids[8];
+   unsigned tid_count;
+   int64_t last_present_ns;
+   int64_t last_scan_ns;
+   struct {
+      int32_t tid;
+      uint64_t ticks;
+   } prev[256];
+   unsigned prev_count;
+} g2_adpf = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static int
+panvk_g2_adpf_fps(void)
+{
+   static int fps = -1;
+   if (fps < 0)
+      fps = MAX2(debug_get_num_option("PANVK_G2_ADPF", 0), 0);
+   return fps;
+}
+
+static bool
+g2_adpf_init_locked(void)
+{
+   if (g2_adpf.state)
+      return g2_adpf.state > 0;
+   g2_adpf.state = -1;
+   void *lib = dlopen("libandroid.so", RTLD_NOW | RTLD_LOCAL);
+   if (!lib) {
+      mesa_logw("panvk: ADPF: %s", dlerror());
+      return false;
+   }
+   g2_adpf.get_manager = dlsym(lib, "APerformanceHint_getManager");
+   g2_adpf.create_session = dlsym(lib, "APerformanceHint_createSession");
+   g2_adpf.report = dlsym(lib, "APerformanceHint_reportActualWorkDuration");
+   g2_adpf.set_threads = dlsym(lib, "APerformanceHint_setThreads");
+   if (!g2_adpf.get_manager || !g2_adpf.create_session || !g2_adpf.report) {
+      mesa_logw("panvk: ADPF: APerformanceHint functions missing");
+      return false;
+   }
+   g2_adpf.manager = g2_adpf.get_manager();
+   if (!g2_adpf.manager) {
+      mesa_logw("panvk: ADPF: no hint manager");
+      return false;
+   }
+   g2_adpf.target_ns = 1000000000ll / panvk_g2_adpf_fps();
+   g2_adpf.state = 1;
+   return true;
+}
+
+void
+panvk_g2_adpf_note_thread(void)
+{
+   static __thread bool noted;
+   if (noted || !panvk_g2_adpf_fps())
+      return;
+   noted = true;
+
+   pthread_mutex_lock(&g2_adpf.lock);
+   if (g2_adpf_init_locked() && g2_adpf.tid_count < ARRAY_SIZE(g2_adpf.tids)) {
+      g2_adpf.tids[g2_adpf.tid_count++] = gettid();
+      int ret = -1;
+      if (g2_adpf.session && g2_adpf.set_threads)
+         ret = g2_adpf.set_threads(g2_adpf.session, g2_adpf.tids, g2_adpf.tid_count);
+      if (ret && !g2_adpf.session) {
+         g2_adpf.session = g2_adpf.create_session(g2_adpf.manager, g2_adpf.tids,
+                                                  g2_adpf.tid_count, g2_adpf.target_ns);
+         ret = g2_adpf.session ? 0 : -1;
+      }
+      mesa_logi("panvk: ADPF: thread %d added (%u threads, target %" PRId64 " ns): %s",
+                gettid(), g2_adpf.tid_count, g2_adpf.target_ns, ret ? "failed" : "ok");
+   }
+   pthread_mutex_unlock(&g2_adpf.lock);
+}
+
+/* The CPU ticks (utime + stime) of each thread of this process. */
+static unsigned
+g2_adpf_read_threads(int32_t *tids, uint64_t *ticks, unsigned max)
+{
+   DIR *dir = opendir("/proc/self/task");
+   if (!dir)
+      return 0;
+   unsigned n = 0;
+   struct dirent *e;
+   while (n < max && (e = readdir(dir))) {
+      if (e->d_name[0] < '0' || e->d_name[0] > '9')
+         continue;
+      char path[64], buf[512];
+      snprintf(path, sizeof(path), "/proc/self/task/%s/stat", e->d_name);
+      FILE *f = fopen(path, "re");
+      if (!f)
+         continue;
+      size_t len = fread(buf, 1, sizeof(buf) - 1, f);
+      fclose(f);
+      buf[len] = 0;
+      /* Fields after the ")" that ends the name: state is 3, utime 14, stime 15. */
+      const char *q = strrchr(buf, ')');
+      unsigned long long ut, st;
+      if (!q || sscanf(q + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu",
+                       &ut, &st) != 2)
+         continue;
+      tids[n] = atoi(e->d_name);
+      ticks[n] = ut + st;
+      n++;
+   }
+   closedir(dir);
+   return n;
+}
+
+/* Every ~4 s: the session's threads become the noted ones plus the k busiest of the process. */
+static void
+g2_adpf_rescan_locked(int64_t now)
+{
+   const int k = MIN2(debug_get_num_option("PANVK_G2_ADPF_THREADS", 0), 6);
+   if (k <= 0 || !g2_adpf.set_threads || now - g2_adpf.last_scan_ns < 4000000000ll)
+      return;
+   g2_adpf.last_scan_ns = now;
+
+   int32_t tids[256];
+   uint64_t ticks[256], delta[256];
+   const unsigned n = g2_adpf_read_threads(tids, ticks, ARRAY_SIZE(tids));
+   for (unsigned i = 0; i < n; i++) {
+      delta[i] = 0;
+      for (unsigned j = 0; j < g2_adpf.prev_count; j++) {
+         if (g2_adpf.prev[j].tid == tids[i]) {
+            delta[i] = ticks[i] - g2_adpf.prev[j].ticks;
+            break;
+         }
+      }
+   }
+   const bool have_prev = g2_adpf.prev_count > 0;
+   g2_adpf.prev_count = n;
+   for (unsigned i = 0; i < n; i++) {
+      g2_adpf.prev[i].tid = tids[i];
+      g2_adpf.prev[i].ticks = ticks[i];
+   }
+   if (!have_prev)
+      return;
+
+   pid_t set[ARRAY_SIZE(g2_adpf.tids) + 6];
+   unsigned count = 0;
+   for (unsigned i = 0; i < g2_adpf.tid_count; i++)
+      set[count++] = g2_adpf.tids[i];
+   for (int pick = 0; pick < k; pick++) {
+      int best = -1;
+      for (unsigned i = 0; i < n; i++) {
+         if (delta[i] > 0 && (best < 0 || delta[i] > delta[best]))
+            best = i;
+      }
+      if (best < 0)
+         break;
+      bool dup = false;
+      for (unsigned i = 0; i < count; i++)
+         dup |= set[i] == tids[best];
+      if (!dup)
+         set[count++] = tids[best];
+      delta[best] = 0;
+   }
+   const int ret = g2_adpf.set_threads(g2_adpf.session, set, count);
+   static unsigned logged;
+   if (logged++ < 4)
+      mesa_logi("panvk: ADPF: %u threads in the session: %s", count, ret ? "failed" : "ok");
+}
+
+static void
+panvk_g2_adpf_frame(void)
+{
+   if (!panvk_g2_adpf_fps())
+      return;
+   panvk_g2_adpf_note_thread();
+
+   const int64_t now = os_time_get_nano();
+   pthread_mutex_lock(&g2_adpf.lock);
+   const int64_t dt = now - g2_adpf.last_present_ns;
+   if (g2_adpf.session && g2_adpf.last_present_ns && dt > 0 && dt < 1000000000ll)
+      g2_adpf.report(g2_adpf.session, dt);
+   if (g2_adpf.session)
+      g2_adpf_rescan_locked(now);
+   g2_adpf.last_present_ns = now;
+   pthread_mutex_unlock(&g2_adpf.lock);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+panvk_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
+                                     const VkSemaphore *pWaitSemaphores, VkImage image,
+                                     int *pNativeFenceFd)
+{
+   panvk_g2_adpf_frame();
+   return vk_common_QueueSignalReleaseImageANDROID(queue, waitSemaphoreCount, pWaitSemaphores,
+                                                   image, pNativeFenceFd);
 }

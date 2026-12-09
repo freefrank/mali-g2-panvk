@@ -9,6 +9,7 @@
 #include "genxml/cs_builder.h"
 #include "genxml/decode.h"
 
+#include "panvk_android.h"
 #include "panvk_buffer.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_device_memory.h"
@@ -1786,6 +1787,7 @@ VkResult
 panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_submit *vk_submit)
 {
    PAN_TRACE_FUNC(PAN_TRACE_VK_CSF);
+   panvk_g2_adpf_note_thread();
    struct panvk_queue_submit_stack_storage stack_storage;
    struct panvk_queue_submit submit;
    VkResult result = VK_SUCCESS;
