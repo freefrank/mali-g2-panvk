@@ -203,7 +203,13 @@ Policy marker: biblioklept
 - **tile 数来源是 tile buffer 预算**：G2 登记的 tile buffer 是 32 KiB，RGBA16F 目标得到 2048 px 的 tile；原厂用 4096 px。`PANVK_G2_TIB_SIZE=65536` 后，`vulkan_tiles` RGBA16F（`tib64cnt.sh`，Settings 在前台，负载覆盖抓取窗口）每 quad 的 PTILES 从原厂的 1.79 倍降到 0.97 倍，输出和原厂一致；LOR（tc0 对 tc1）每帧 PTILES 29.4 万 → 19.7 万（原厂 19.6 万），但 FRAG_ACTIVE 0.98、GPU_ACTIVE 0.99，时间不变。第四个“计数器对齐、时间不动”的改动，保持默认 32 KiB。
 - **AFBC CRC 在 LOR 无效**：`PANVK_G2_AFBC_CRC=1`（k0 对 k1）每帧 PTILES、TIB 写入、L2 外部写都是 0.98–1.00。
 - **BDA 复测**（exp34b，三个配置各自预热到 `building=0`）：g0 对 g1（`bda.push=1`）同一场景，LS 读 0.55，FRAG_ACTIVE 0.99，GPU_ACTIVE 0.98。帧率三轮 h1 29.34 / 29.10 / 28.03、h0 27.79 / 26.56 / 26.68，但每轮都是 h1 先跑；CRC 那组同样是先跑的偏快（27.85 / 29.86 对 27.85 / 27.92），所以这点差距当作顺序偏差，不当作收益。
-- **`gpufreq_top`**：governor 是 `userspace`，由 `vendor.xring.hardware.perfflinger.service` 管（`schedgenius` 写 core 的 `linked_freq_disable`、`user_valid`）。原厂跑 LOR 时 top 跟到 979 MHz（core 负载 99%），我们一直停在 238 MHz。锁 top 到 979 MHz 只跑了一对帧率（o0a 31.60 / o1a 27.77），计数器没跑成，还不能说 top 频率不影响 MCU、tiler。
+- **`gpufreq_top`**：governor 是 `userspace`，由 `vendor.xring.hardware.perfflinger.service` 管（`schedgenius` 写 core 的 `linked_freq_disable`、`user_valid`）。sysfs 标称值：原厂跑 LOR 时 top 约 979 MHz，我们 238 MHz。但 GPU_ACTIVE × fps 在我们的抓取里是 572–812 M/s，高于 238.7 MHz，所以 238 只能当标称值看。`LOR_TOP_HZ=979200000` 锁 top（ot1）后每帧 TILER、COMPUTE、GPU_ACTIVE 和没锁的 g0、k1 一样，看不出影响。
+- **64 KiB 帧率**（t 组，轮换顺序）：开 30.29 / 26.88 / 28.18，关 29.80 / 26.84 / 29.81，无差别，dmesg 无错误。
+- **变频敏感度**（只改我们自己的 core 频率，exp34 默认）：748.8 对 979.2 MHz（频率比 0.765），每帧 ITER_FRAG_ACTIVE 周期 0.91–0.93，GPU_ACTIVE 0.90–0.93，TILER_ACTIVE 0.71–0.82，顶点 COMPUTE_ACTIVE 0.67–0.78。片元大部分随 core 时钟走（核内执行为主），tiler 和顶点更多受别的东西限制。原厂 vf7/vf9 的 GPU_ACTIVE × fps 都是 979 M/s，748.8 MHz 那次 core 锁频可能没生效，不能作参照。
+- **排除**：我们自己的几轮之间 EXEC_STARVE_ICACHE（56–70 M）、EXEC_MSG_STALLED_LSC（5.5–7.6 M）、顶点 COMPUTE_ACTIVE（39–49 M）、TILER_ACTIVE 都摆动 25% 左右，每帧 GPU_ACTIVE 不动，所以它们都不是片元时间的瓶颈。默认配置五次抓取 GPU_ACTIVE 26.2–27.4 M/帧，单对 5% 以内的差别分辨不出来。
+- **CPU 采样**（`simpleperf record -p <LOR> -e cpu-clock`，15 s）：驱动只占 LOR 进程 CPU 的 7%，`GPU CmdProc` 约 0.3 个核、`Guest Main` 约 0.35 个核，没有线程跑满；`Guest 82beca90` 主要在自旋、nanosleep 和取时钟。测量时整机可用内存只有约 470 MB，swap 用了 5.3 GB。
+- **帧率波动在空档里**：GPU 时间各轮都是 26–28 ms，空档（1/fps − GPU 时间）在 `busy979=0.0%` 的轮次是 5.6–5.8 ms，约 10% 的轮次是 7.9–10.9 ms，`dynamic/util` 同一轮里也在 71 和 94 之间翻。`gpufreq_usage` 不是连续计时（原厂运行时 5 s 内一行不变），lorbench 现在打印 `usage=` 各频点的增量。在途数为 1 时帧时间约等于 CPU 段 + GPU 段；原厂 GPU 时间约等于帧间隔，CPU 和 GPU 完全重叠。
+- **按 pass 归因**（exp35，`PANVK_G2_FRAG_SKIP=W*10000+H`，只测量，默认关）：渲染区域等于 W×H 的 pass 片元范围缩成一个 tile，tiler 不变，看每帧 ITER_FRAG_ACTIVE 少多少；每帧 TRIANGLES 必须不变。
 - **测量注意**：帧率的轮次先后偏差约 1–2 fps，A/B 要轮换顺序；判断收益看每帧 GPU_ACTIVE、ITER_FRAG_ACTIVE（重复性 2% 以内），不只看帧率。诊断时 core 负载用 `gpufreq_core/dynamic/util`，`tools/work/topsample.sh` 每 2 s 采一次。
 
 ## 3. 3 倍差距目前的结论
@@ -261,6 +267,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_OPS` | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2` |
 | `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
+| `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 

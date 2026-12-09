@@ -62,6 +62,7 @@ if [ -n "$LOR_TOP_HZ" ]; then
 fi
 sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
 pin=$!
+rm -f $R/lorbench-gu0 $R/lorbench-gu1
 t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
@@ -104,11 +105,12 @@ while [ $t -lt $((300 + warm + samp)) ]; do
   if [ -n "$mapts" ]; then
     now=$(tail -1 $log | sed 's/^\[ *\([0-9.]*\).*/\1/')
     if awk -v n=$now -v m=$mapts -v w=$warm -v s=$samp 'BEGIN { exit !(n >= m + w && n <= m + w + s) }'; then
-      fs=$((fs + $(cat $F) / 1000000)); ft=$((ft + $(cat $FT) / 1000000)); fdd=$((fdd + $(cat $FD) / 1000000)); fn=$((fn + 1))
+      fs=$((fs + $(cat $F) / 1000000)); ft=$((ft + $(cat $FT) / 1000000)); dv=$(cat $FD); fdd=$((fdd + ${dv%??????})); fn=$((fn + 1))
       # gpufreq_usage: per-frequency counters; the pinned 979.2 MHz row over the sample window,
       # against /proc/uptime, gives the GPU busy share if the counter is busy time in ms.
       u=$(awk -v k=$((HZ / 1000)) '$1 == k { print $2 }' $GD/gpufreq_usage); up=$(cut -d' ' -f1 /proc/uptime)
-      [ -z "$u0" ] && { u0=$u; up0=$up; }
+      [ -z "$u0" ] && { u0=$u; up0=$up; cat $GD/gpufreq_usage > $R/lorbench-gu0; }
+      cat $GD/gpufreq_usage > $R/lorbench-gu1
       u1=$u; up1=$up
       # LOR_CNT=1: one hardware counter capture (~6 s) 10 s into the sample window.
       if [ "${LOR_CNT:-0}" = 1 ] && [ -z "$cnt" ] &&
@@ -137,4 +139,4 @@ if [ -n "$mapts" ]; then
 fi
 busy=-
 [ -n "$u0" ] && busy=$(awk -v a=$u0 -v b=$u1 -v s=$up0 -v e=$up1 'BEGIN { if (e > s) printf "%.1f%%", (b - a) / ((e - s) * 1000) * 100; else print "-" }')
-echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) top_mhz=$([ $fn -gt 0 ] && echo $((ft / fn)) || echo -) ddr_mhz=$([ $fn -gt 0 ] && echo $((fdd / fn)) || echo -) busy979=$busy ${killed:+KILLED $killed}"
+echo "$label $tag map=${map:-none} mapts=${mapts:-none} keys=$k $res gpu_mhz=$([ $fn -gt 0 ] && echo $((fs / fn)) || echo -) top_mhz=$([ $fn -gt 0 ] && echo $((ft / fn)) || echo -) ddr_mhz=$([ $fn -gt 0 ] && echo $((fdd / fn)) || echo -) usage=$([ -s $R/lorbench-gu0 ] && awk 'NR == FNR { a[$1] = $2; next } $2 != a[$1] { printf "%s%d:%d", sep, $1 / 1000, $2 - a[$1]; sep = "," }' $R/lorbench-gu0 $R/lorbench-gu1) busy979=$busy ${killed:+KILLED $killed}"
