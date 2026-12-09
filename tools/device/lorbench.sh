@@ -4,7 +4,8 @@
 # warm_s, then reads FPS from the log's frame= counters over samp_s and stops the app.
 # usage: su -c sh lorbench.sh <label> <tag> [warm_s] [samp_s] [prop=val ...]
 #   tag: drv/<tag>, "orig" (the library LOR shipped with) or "vendor" (system driver).
-#   LOR_HZ=<hz> pins the GPU core at another frequency (default 979200000); LOR_TOP_HZ=<hz>
+#   LOR_HZ=<hz> pins the GPU core at another frequency (default 979200000; 0 leaves the
+#   governor alone); LOR_TOP_HZ=<hz>
 #   also pins gpufreq_top for the run.
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
 # Output line: label tag map fps frames secs gpu_mhz top_mhz (gpufreq_top, not pinned); log and screenshot in Download/panvk-lor/.
@@ -60,8 +61,11 @@ if [ -n "$LOR_TOP_HZ" ]; then
   sh $R/pinfreq.sh $LOR_TOP_HZ $((300 + warm + samp)) 0 $TD > /dev/null 2>&1 &
   tpin=$!
 fi
-sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
-pin=$!
+pin=
+if [ "$HZ" != 0 ]; then
+  sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
+  pin=$!
+fi
 rm -f $R/lorbench-gu0 $R/lorbench-gu1
 t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=
 while [ $t -lt $((300 + warm + samp)) ]; do
@@ -127,7 +131,7 @@ am force-stop $P
 if [ $tag = vendor ] && [ -s $R/lor-gpu_driver.xml.bak ]; then
   cat $R/lor-gpu_driver.xml.bak > $GP; rm -f $R/lor-gpu_driver.xml.bak
 fi
-kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
+[ -n "$pin" ] && kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
 [ -n "$tpin" ] && { kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
 for p in "$@"; do setprop ${p%%=*} ""; done
 [ -n "$log" ] && cp $log $out/$label.log

@@ -389,7 +389,12 @@ Policy marker: biblioklept
     - GPU 电源（`work/chain-pm55.sh`、`chain-pm55b.sh`，exp55）：`power_policy=always_on` 30.18 / 27.73 / 28.32，`idle_hysteresis_time` 5 ms 28.45 / 27.33 / 29.88，`mcu_shader_pwroff_timeout` 5 ms 29.94 / 29.93，两者都 5 ms 28.01 / 28.00；同期默认 26.63 / 26.80 / 29.94 / 27.82 / 29.92。都不能稳定进入快状态。`gpufreq_usage` 不跳只说明 GPU 没下电，是结果不是原因。
     - 采样（`work/chain-st55.sh`，每秒读各簇 `scaling_cur_freq`）：LOR 的线程都在 4–7 号核（policy4，硬件上限 3.69 GHz）。26.7 fps 的轮次 policy4 平均 556 MHz（最低档），28 fps 的轮次 810–1120 MHz。在途数为 1 时 CPU 线程多半在等 GPU，负载看起来低，调频器（`xres`）就把这簇压在最低，CPU 段变长，GPU 再跟着空等。
     - 锁 policy4 下限（`work/chain-cpu55.sh`）：默认 27.74 / 27.96 / 29.82，1.4688 GHz 32.42 / 30.67 / 30.67，2.1312 GHz 31.64 / 31.73 / 31.62。只要不停在最低档就有约 +10%，再往上没有差别。perf HAL 会动态改 `scaling_min/max_freq`（链结束时读到过 3686400），写这两个值只适合测量。
-    - 驱动侧可行的做法是 ADPF（`APerformanceHint`，平板是 Android 17 / SDK 37，`dumpsys performance_hint` 显示支持会话、首选上报间隔 1 ms）：把调用 Vulkan 的线程登记进 hint session，present 时报告帧时间。这是调频策略，按第 4 节要先问用户；更适合在应用侧做，因为应用知道自己的线程和目标帧时间。
+    - 原厂对照（`work/chain-vst55.sh`）：原厂 59.07 / 59.61 fps，policy4 平均 2428 / 2671 MHz，GPU util 94–99%，还有一个 `mali-compiler` 线程常驻 30–45%；同期 exp55 26.62 / 26.71，policy4 556 MHz。两种驱动下 LOR 都没有 hint session（`dumpsys performance_hint`），原厂的高频来自更高的帧率和后台编译线程，不是 ADPF。
+    - LOR 的线程（`work/thcpu.sh`，10 s）：`GPU CmdProc`（提交和 present，37%）、`Guest Main`（36%）、`Guest 82beca90` 几个（35%、20%、8%…）、`Guest 82cc4d98`（20%），全在 4–7 号核。驱动直接见到的只有 `GPU CmdProc`。
+    - **`PANVK_G2_ADPF=<fps>`（默认 0，`6a07418`）**：开关打开时才 `dlopen` libandroid.so，给调用提交和 present 的线程建 hint session，每次 present 按 1/fps 的目标上报两次 present 的间隔。`PANVK_G2_ADPF_THREADS=<k>`（默认 0，最多 6）再每约 4 s 扫一次 `/proc/self/task`，把本进程最忙的 k 个线程放进会话（`APerformanceHint_setThreads`）。
+      - 979 MHz 锁频，各 3 轮：exp56 只登记 Vulkan 线程 27.81 / 29.78 / 27.95，对关 26.67 / 27.74 / 26.72；exp57 同样设置 27.46 / 26.29 / 26.46，对关 27.68 / 26.54 / 32.00（32.00 那轮没有会话、policy4 1130 MHz，是离群值）。只登记 Vulkan 线程的收益不可靠。
+      - exp57 `ADPF=60` + `ADPF_THREADS=6`：33.40 / 34.48 / 31.00，均值 32.96，比关的中位数 27.68 高约 19%；会话里 6 个线程，policy4 平均 2254 MHz，GPU util 87%（关 76%），dmesg 无错误。和锁 policy4 下限的结果（31–32）一致。
+      - 这是调频策略，按第 4 节要先问用户才能默认开。代价是 CPU 功耗；更合适的位置是 LOR 自己（应用知道自己的线程和目标帧时间）。
   - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
 
 ## 3. 3 倍差距目前的结论
@@ -449,6 +454,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
+| `PANVK_G2_ADPF` | 目标帧率，默认 0 关。给提交和 present 的线程建 Android performance hint 会话，每次 present 上报帧间隔。见 2.20 |
+| `PANVK_G2_ADPF_THREADS` | 默认 0。和 `PANVK_G2_ADPF` 一起用：每约 4 s 把本进程最忙的 k 个线程（最多 6）放进会话。LOR 979 MHz 锁频约 +19%。见 2.20 |
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |
 | `PANVK_G2_FS_REGS_MIN` | **只测量**：片元 SPD 声明的寄存器数至少为该值（只往上取整），同一个二进制按更低占用率跑。见 2.16 |
 | `PAN_G2_RA_TIGHT` | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。见 2.16 |
