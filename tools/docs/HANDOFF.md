@@ -193,7 +193,18 @@ Policy marker: biblioklept
 - **合成测试**：`bdabench` 每像素 16 个 vec4 从 2.80 ms 降到 1.4–1.9 ms，和原厂持平，输出不变。原厂在 N=0/32 时 LS 读次数不变（计数器，减去 Wallpaper Engine 动态壁纸的后台负载），确认原厂也把这类读取放进了 FAU。
 - **LOR 结果：不提升**。计数器 f0 对 f3（`bda.push=3`）按每帧：LS_MEM_READ_SHORT 减少 38%，但三角形和 tile 多 15% 的同时 FRAG_ACTIVE 也只多 14%，即每 tile 片元耗时不变；MCU_ACTIVE、TILER_ACTIVE 多约 60%（每个 draw 前的拷贝和两次 LS 等待拖慢顶点/tiler 队列）。帧率 A/B（60 s、两轮）：默认 26.57 / 29.96，`=3` 28.22 / 27.40，`=7` 24.88 / 27.81，差别在噪声内。没有 device lost 或 page fault。
 - **结论**：常量读取不是 LOR 片元的瓶颈，开关保持默认关闭。这是第三个“计数器对齐原厂、帧率不动”的改动（另两个是 `PAN_G2_UNIFORM_IF` 和 `PANVK_G2_ZS_PRELOAD`）。
-- **测量注意**：平板空闲时 Wallpaper Engine（`io.wallpaperengine.weclient`）一直在用 GPU，`counter_percore` 空闲也抓到 GPU_ACTIVE 约 1.9 亿、FRAG_PTILES 280 万。之前合成测试的计数器（`cntiles.sh`、`tiles-vendor/exp24`、RGBA16F 的 `t97-*`）都是在程序跑完后才抓，抓到的是这份后台负载，**作废**。合成测试抓计数器要让负载覆盖整个 6 秒窗口（`tilescnt.sh` 加足帧数），再减空闲基线。壁纸被遮住时停止（Settings 在前台空抓 GPU_ACTIVE 约 200 万），所以 LOR 全屏时的计数器不受影响。LOR 的 bench 有一个约 2 fps 的未控变量：`busy979=0.0%` 的轮次（q0a、q3b、s0b）都是 29.7–30.0，其余平均 27.6。GPU 有两个频率域 `gpufreq_core`（锁 979.2 MHz）和 `gpufreq_top`（不锁，governor 自己调），lorbench 现在多打一个 `top_mhz`（采样平均）。A/B 前还要确认缓存热了：日志里 `building=` 必须是 0（f0 那轮还在编译，f0 对 f3 的计数器不干净）。
+- **测量注意**：平板空闲时 Wallpaper Engine（`io.wallpaperengine.weclient`）一直在用 GPU，`counter_percore` 空闲也抓到 GPU_ACTIVE 约 1.9 亿、FRAG_PTILES 280 万。之前合成测试的计数器（`cntiles.sh`、`tiles-vendor/exp24`、RGBA16F 的 `t97-*`）都是在程序跑完后才抓，抓到的是这份后台负载，**作废**。合成测试抓计数器要让负载覆盖整个 6 秒窗口（`tilescnt.sh` 加足帧数），再减空闲基线。壁纸被遮住时停止（Settings 在前台空抓 GPU_ACTIVE 约 200 万），所以 LOR 全屏时的计数器不受影响。LOR 的 bench 有一个约 2 fps 的未控变量：`busy979=0.0%` 的轮次（q0a、q3b、s0b）都是 29.7–30.0，其余平均 27.6。GPU 有两个频率域 `gpufreq_core`（锁 979.2 MHz）和 `gpufreq_top`（不锁，userspace governor，见 2.14），lorbench 现在多打一个 `top_mhz`（采样平均）。A/B 前还要确认缓存热了：日志里 `building=` 必须是 0（f0 那轮还在编译，f0 对 f3 的计数器不干净）。
+
+## 2.14 2026-12-09 LOR 原厂基线、tile 数、AFBC CRC、BDA 复测
+
+- **原厂基线**（vc，锁 979.2 MHz，同一场景，每帧三角形 31.6 万和我们一样）：59.7 fps，每帧 GPU_ACTIVE 16.4 M 周期（16.8 ms，core 负载 99%）。我们 26.2 M（26.7 ms），帧间隔 32–38 ms，GPU 空闲 20–30%，core 负载 71–94%。原厂/我们每帧：FRAG_ACTIVE 1.66 倍、ITER_FRAG_ACTIVE 1.6 倍、EXEC_ISSUE_SLOT_ANY 2.06 倍、EXEC_STARVE_ICACHE 3.98 倍、EXEC_MSG_STALLED_LSC 7.3 倍、COMPUTE_ACTIVE（顶点）3.5 倍、TILER_ACTIVE 2.4 倍、MCU_ACTIVE 6.25 倍、L2 外部读写 1.36 倍。原厂有 FRAG_QUADS_HSR_BUF_EZS_UPDATE 和 FRAG_MAIN_PASS_STALLED_BY_PRE_PASS，我们是 0。
+- **FRAG_ACTIVE 不是工作量**：FRAG_ACTIVE ÷ ITER_FRAG_ACTIVE 我们 14.9、原厂 14.6（16 个核），它基本是片元迭代器墙钟时间乘以核数。之前“每 tile 片元周期两边相同”只是巧合。
+- **每帧 pass**（`lor-pass34.log`，诊断打开，4.8 s 内 107 帧）：每帧约 113 个渲染通道，按 16×16 算渲染区域合计 77 万个 tile。主要是 1920×1308 / 1920×1280 的颜色和深度 pass，另有 3408×2272、1760×1792 的深度 pass 和若干 640–720 的小图。工具 `tools/work/passstat.sh`。
+- **tile 数来源是 tile buffer 预算**：G2 登记的 tile buffer 是 32 KiB，RGBA16F 目标得到 2048 px 的 tile；原厂用 4096 px。`PANVK_G2_TIB_SIZE=65536` 后，`vulkan_tiles` RGBA16F（`tib64cnt.sh`，Settings 在前台，负载覆盖抓取窗口）每 quad 的 PTILES 从原厂的 1.79 倍降到 0.97 倍，输出和原厂一致；LOR（tc0 对 tc1）每帧 PTILES 29.4 万 → 19.7 万（原厂 19.6 万），但 FRAG_ACTIVE 0.98、GPU_ACTIVE 0.99，时间不变。第四个“计数器对齐、时间不动”的改动，保持默认 32 KiB。
+- **AFBC CRC 在 LOR 无效**：`PANVK_G2_AFBC_CRC=1`（k0 对 k1）每帧 PTILES、TIB 写入、L2 外部写都是 0.98–1.00。
+- **BDA 复测**（exp34b，三个配置各自预热到 `building=0`）：g0 对 g1（`bda.push=1`）同一场景，LS 读 0.55，FRAG_ACTIVE 0.99，GPU_ACTIVE 0.98。帧率三轮 h1 29.34 / 29.10 / 28.03、h0 27.79 / 26.56 / 26.68，但每轮都是 h1 先跑；CRC 那组同样是先跑的偏快（27.85 / 29.86 对 27.85 / 27.92），所以这点差距当作顺序偏差，不当作收益。
+- **`gpufreq_top`**：governor 是 `userspace`，由 `vendor.xring.hardware.perfflinger.service` 管（`schedgenius` 写 core 的 `linked_freq_disable`、`user_valid`）。原厂跑 LOR 时 top 跟到 979 MHz（core 负载 99%），我们一直停在 238 MHz。锁 top 到 979 MHz 只跑了一对帧率（o0a 31.60 / o1a 27.77），计数器没跑成，还不能说 top 频率不影响 MCU、tiler。
+- **测量注意**：帧率的轮次先后偏差约 1–2 fps，A/B 要轮换顺序；判断收益看每帧 GPU_ACTIVE、ITER_FRAG_ACTIVE（重复性 2% 以内），不只看帧率。诊断时 core 负载用 `gpufreq_core/dynamic/util`，`tools/work/topsample.sh` 每 2 s 采一次。
 
 ## 3. 3 倍差距目前的结论
 
@@ -214,7 +225,7 @@ Policy marker: biblioklept
 
 （2026-12-09 更新。HSR A/B 已做，结果为负，见 2.2。）
 1. LOR 多出来的 quad、片元线程和 late-ZS 已查明是深度预载（2.12），常量读取用 FAU 预载对齐（2.13），两者帧率都不变。片元侧剩下的是每线程指令 2 倍（CVT、SFU）。先确认 LOR 全屏时 Wallpaper Engine 的后台负载是否还在：在的话，2.12 里原厂对我们的每帧比值要先减基线再看。
-2. 片元端 tile 数在 INTERSECT 下仍是原厂的约 1.5 倍（每帧 49 k 对 33 k）。RGBA16F 的 tile 大小还没测成：`t97-*` 那次计数器抓的是后台负载（见 2.13），作废。copy_image 已排除（2.12）。来源还没找到。
+2. tile 数多 1.5 倍的来源是 tile buffer 预算（RGBA16F 2048 px 对原厂 4096 px），64 KiB 可以对齐，但时间不变（2.14）。下一步按敏感度找瓶颈：只改我们自己的配置（频率、开关），看每帧 ITER_FRAG_ACTIVE、GPU_ACTIVE 怎么变，不再按原厂比值挑目标。
 3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
 4. 折中方案：用 `create_group` 的 `shader_core_count` 限制我们的核数，给系统界面留余量，以此缓解在途数 2 的界面卡。这和第 1 节说的“不再调参”有冲突，做之前先问用户。
 
