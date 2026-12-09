@@ -385,6 +385,11 @@ Policy marker: biblioklept
     | exp55 + PRELOAD_DIRECT | 26.89 / 28.18 / 26.78 / 26.85 | 29.98 / 29.97 |
     | exp55 + FUSE_CSEL | 27.21 / 28.24 / 27.07 / 26.95 / 27.42 | 30.27 |
 
+  - **两种状态的来源是 CPU 频率，不是 GPU 下电**（都只测量，跑完恢复）：
+    - GPU 电源（`work/chain-pm55.sh`、`chain-pm55b.sh`，exp55）：`power_policy=always_on` 30.18 / 27.73 / 28.32，`idle_hysteresis_time` 5 ms 28.45 / 27.33 / 29.88，`mcu_shader_pwroff_timeout` 5 ms 29.94 / 29.93，两者都 5 ms 28.01 / 28.00；同期默认 26.63 / 26.80 / 29.94 / 27.82 / 29.92。都不能稳定进入快状态。`gpufreq_usage` 不跳只说明 GPU 没下电，是结果不是原因。
+    - 采样（`work/chain-st55.sh`，每秒读各簇 `scaling_cur_freq`）：LOR 的线程都在 4–7 号核（policy4，硬件上限 3.69 GHz）。26.7 fps 的轮次 policy4 平均 556 MHz（最低档），28 fps 的轮次 810–1120 MHz。在途数为 1 时 CPU 线程多半在等 GPU，负载看起来低，调频器（`xres`）就把这簇压在最低，CPU 段变长，GPU 再跟着空等。
+    - 锁 policy4 下限（`work/chain-cpu55.sh`）：默认 27.74 / 27.96 / 29.82，1.4688 GHz 32.42 / 30.67 / 30.67，2.1312 GHz 31.64 / 31.73 / 31.62。只要不停在最低档就有约 +10%，再往上没有差别。perf HAL 会动态改 `scaling_min/max_freq`（链结束时读到过 3686400），写这两个值只适合测量。
+    - 驱动侧可行的做法是 ADPF（`APerformanceHint`，平板是 Android 17 / SDK 37，`dumpsys performance_hint` 显示支持会话、首选上报间隔 1 ms）：把调用 Vulkan 的线程登记进 hint session，present 时报告帧时间。这是调频策略，按第 4 节要先问用户；更适合在应用侧做，因为应用知道自己的线程和目标帧时间。
   - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
 
 ## 3. 3 倍差距目前的结论
