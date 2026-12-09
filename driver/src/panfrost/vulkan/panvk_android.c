@@ -8,6 +8,7 @@
 #include "panvk_device.h"
 #include "panvk_image.h"
 #include "panvk_entrypoints.h"
+#include "panvk_g2_trace.h"
 #include "panvk_physical_device.h"
 
 #include "kmod/kbase_kmod.h"
@@ -514,10 +515,49 @@ panvk_GetSwapchainGrallocUsage2ANDROID(VkDevice device, VkFormat format,
 }
 #endif
 
+/* Diagnostics only. When the loader hands over a dequeued buffer: was its fence still pending,
+ * and how long after our last release did it arrive (the loader's queueBuffer plus dequeueBuffer,
+ * which blocks while the compositor holds every other buffer). */
+static int64_t g2_release_ns;
+
+static void
+g2_acquire_stats(int fence_fd)
+{
+   static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+   static uint64_t n, pending, gap_ns, max_gap_ns, gaps;
+   static int64_t last_report;
+   const int64_t now = os_time_get_nano();
+   struct pollfd pfd = {.fd = fence_fd, .events = POLLIN};
+   const bool is_pending = fence_fd >= 0 && poll(&pfd, 1, 0) == 0;
+
+   pthread_mutex_lock(&lock);
+   n++;
+   pending += is_pending;
+   if (g2_release_ns && now > g2_release_ns) {
+      const uint64_t gap = now - g2_release_ns;
+      gap_ns += gap;
+      max_gap_ns = MAX2(max_gap_ns, gap);
+      gaps++;
+   }
+   if (!last_report)
+      last_report = now;
+   if (now - last_report >= 5000000000ll) {
+      const double secs = (now - last_report) / 1e9;
+      panvk_g2_trace("acqstat per_s=%.1f pending_per_s=%.1f release_to_acquire_ms=%.2f max_ms=%.1f",
+                     n / secs, pending / secs, gaps ? gap_ns / 1e6 / gaps : 0.0, max_gap_ns / 1e6);
+      n = pending = gap_ns = max_gap_ns = gaps = 0;
+      last_report = now;
+   }
+   pthread_mutex_unlock(&lock);
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 panvk_AcquireImageANDROID(VkDevice device, VkImage image, int nativeFenceFd,
                           VkSemaphore semaphore, VkFence fence)
 {
+   if (panvk_g2_diagnostics)
+      g2_acquire_stats(nativeFenceFd);
+
    if (nativeFenceFd >= 0 && panvk_android_is_kbase(device) &&
        semaphore == VK_NULL_HANDLE && fence == VK_NULL_HANDLE) {
       struct pollfd pfd = {.fd = nativeFenceFd, .events = POLLIN};
@@ -755,6 +795,9 @@ panvk_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
                                      int *pNativeFenceFd)
 {
    panvk_g2_adpf_frame();
-   return vk_common_QueueSignalReleaseImageANDROID(queue, waitSemaphoreCount, pWaitSemaphores,
-                                                   image, pNativeFenceFd);
+   const VkResult result = vk_common_QueueSignalReleaseImageANDROID(
+      queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
+   if (panvk_g2_diagnostics)
+      g2_release_ns = os_time_get_nano();
+   return result;
 }

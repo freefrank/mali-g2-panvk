@@ -1552,6 +1552,9 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_max_inflight, "PANVK_KBASE_MAX_INFLIGHT", 1)
  * submission under the in-flight limit, inside = the whole submit call, between = time the
  * application spent between two submit calls. */
 static __thread uint64_t g2_blocked_ns;
+/* Time a submission spent on the CPU waiting for sync objects somebody else signals (the acquire
+ * fence of a swapchain image, mostly). */
+static __thread uint64_t g2_extwait_ns;
 
 static uint64_t
 g2_now_ns(void)
@@ -1562,9 +1565,11 @@ g2_now_ns(void)
 }
 
 static void
-g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool signals)
+g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64_t extwait_ns,
+                bool signals)
 {
    static uint64_t last_exit, last_report, n, sig, inside, blocked, between, max_between, max_inside;
+   static uint64_t extwait, extwaits, max_extwait;
    static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
    simple_mtx_lock(&lock);
    if (last_exit) {
@@ -1577,6 +1582,9 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
    inside += exit_ns - enter_ns;
    max_inside = MAX2(max_inside, exit_ns - enter_ns);
    blocked += blocked_ns;
+   extwait += extwait_ns;
+   extwaits += extwait_ns != 0;
+   max_extwait = MAX2(max_extwait, extwait_ns);
    last_exit = exit_ns;
    if (!last_report)
       last_report = exit_ns;
@@ -1584,10 +1592,12 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
       const double secs = (double)(exit_ns - last_report) / 1e9;
       panvk_g2_trace("submitstat per_s=%.1f signalling_per_s=%.1f inside_ms=%.2f blocked_ms=%.2f "
                      "between_ms=%.2f max_inside_ms=%.1f max_between_ms=%.1f "
-                     "blocked_share=%.0f%% inside_share=%.0f%% between_share=%.0f%%",
+                     "blocked_share=%.0f%% inside_share=%.0f%% between_share=%.0f%% "
+                     "extwait_ms=%.2f extwaits_per_s=%.1f max_extwait_ms=%.1f",
                      n / secs, sig / secs, inside / 1e6 / n, blocked / 1e6 / n, between / 1e6 / n,
                      max_inside / 1e6, max_between / 1e6, 100.0 * blocked / 1e9 / secs,
-                     100.0 * (inside - blocked) / 1e9 / secs, 100.0 * between / 1e9 / secs);
+                     100.0 * (inside - blocked) / 1e9 / secs, 100.0 * between / 1e9 / secs,
+                     extwait / 1e6 / n, extwaits / secs, max_extwait / 1e6);
       panvk_g2_draw_key_dump();
       unsigned long rec[PANVK_G2_REC_COUNT];
       for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++)
@@ -1617,6 +1627,7 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
                      rec[PANVK_G2_REC_IRD_WB] / secs);
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
+      extwait = extwaits = max_extwait = 0;
    }
    simple_mtx_unlock(&lock);
 }
@@ -1655,9 +1666,13 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
 
       /* Signaled by our own earlier submissions: the rings wait for them on the GPU. */
       if (!pan_kmod_kbase_sync_csf_wait_seq(waits, vk_submit->wait_count, queue->kbase_group,
-                                            &wait_seq))
+                                            &wait_seq)) {
+         const uint64_t t0 = panvk_g2_diagnostics ? g2_now_ns() : 0;
          dev->vk.sync->wait(dev->vk.sync, waits, vk_submit->wait_count, INT64_MAX,
                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL, NULL);
+         if (panvk_g2_diagnostics)
+            g2_extwait_ns += MAX2(g2_now_ns() - t0, 1);
+      }
    }
 
    unsigned max_calls = PANVK_SUBQUEUE_COUNT;
@@ -1806,9 +1821,11 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       const bool stats = PAN_ARCH == 15 && panvk_g2_diagnostics;
       const uint64_t enter_ns = stats ? g2_now_ns() : 0;
       g2_blocked_ns = 0;
+      g2_extwait_ns = 0;
       result = panvk_queue_submit_kbase(gpu_queue, vk_submit);
       if (stats)
-         g2_submit_stats(enter_ns, g2_now_ns(), g2_blocked_ns, vk_submit->signal_count != 0);
+         g2_submit_stats(enter_ns, g2_now_ns(), g2_blocked_ns, g2_extwait_ns,
+                         vk_submit->signal_count != 0);
       if (PAN_ARCH == 15 && result != VK_SUCCESS)
          panvk_g2_trace("submit failed result=%d", result);
       return result;

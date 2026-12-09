@@ -71,7 +71,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | ZS 深度预载模式 | `PANVK_G2_ZS_PRELOAD`（0） | 计数器的 quad 和线程减少，帧率不变（LOR 28.10 / 29.80 对 28.22 / 28.52） | 2.12 |
 | 写深度 shader 保留 early kill | `PANVK_G2_ZS_EXP`（0，不安全） | 没有有效结论 | 2.12 |
 | push constant 指针常量预载进 FAU | `PAN_G2_BDA_PUSH`（0） | LS 读 −38%，帧率在噪声内 | 2.13 |
-| 条件 uniform 的 if 不拍平 | `PAN_G2_UNIFORM_IF`（0） | 每三角形指令发射 −10%，GPU_ACTIVE 不变（1.01） | 2.11 |
+| 条件 uniform 的 if 不拍平 | `PAN_G2_UNIFORM_IF`（0） | LOR（DDR 锁频）设 8：每帧 GPU_ACTIVE −4.4%，指令发射 −11.6%（2.26）。2.11 的“不变（1.01）”是被 DDR 波动盖住了 | 2.11、2.26 |
 | uniform 重复计算提到入口块 | `PAN_G2_HOIST`（0） | 计数器不变，帧率在噪声内 | 2.15 |
 | 寄存器需求刚过档位时降档 | `PAN_G2_RA_TIGHT`（0） | ITER_FRAG_ACTIVE 1.01，帧率在噪声内 | 2.16 |
 | 片元寄存器档位（只测量） | `PANVK_G2_FS_REGS_MIN`（0） | 全部声明 64 时 GPU_ACTIVE 0.98，不慢 | 2.16 |
@@ -81,7 +81,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | VS 只写 FS 用到的 varying | `PAN_G2_LINK_VARY`（0） | DVS 图元增加，外部写 −9%，帧时间不变 | 2.22 |
 | 没有 FS 的 draw 把 VARY_SIZE 设为 0 | `PANVK_G2_VARY_NOFS`（0） | GPU_ACTIVE、片元时间都是 1.00 | 2.22 |
 | 晚期 GCM 打开值编号 | `PAN_G2_GCM_VN`（0，位 0 片元、位 1 其它、位 2 片元两种都编择优） | 位 0：LOR 每帧 GPU_ACTIVE −8.3%（27.19 → 24.93 M，三轮交替）。位 2（=4）：LOR −8.4%（同状态 27.07 → 24.80 M），指令发射 −12.3%；TOTK 的 7 个片元 shader 离线全部不采用，二进制和关时一样。合成回归 36/36。TOTK 游戏内未测 | 2.25、2.26 |
-| 片元 shader 的 if 拍平上限 | `PAN_G2_SELECT_LIMIT`（0 = 沿用 64） | 结果见 2.26 | 2.26 |
+| 片元 shader 的 if 拍平上限 | `PAN_G2_SELECT_LIMIT`（0 = 沿用 64） | LOR（DDR 锁频）设 8：每帧 GPU_ACTIVE −3.8%，指令发射 −10.4% | 2.26 |
 | ADPF 性能提示会话 | `PANVK_G2_ADPF`（0）、`PANVK_G2_ADPF_THREADS`（0） | 979 MHz 锁频 +19%（exp57，32.96 对 27.68）。不锁频 19.7 → 36.5 fps。TOTK 无收益。**默认待用户决定** | 2.20 |
 | 在途数 2 | `PANVK_KBASE_MAX_INFLIGHT`（1） | 约 +40%，但安卓界面会卡 | 3 |
 | 降低组优先级、缩短调度周期 | `PANVK_KBASE_GROUP_PRIORITY`（−1） | 没有收益 | 3 |
@@ -95,7 +95,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 下面这些已经有结论，重做前先看对应的节。
 
 - 深度预载 `PANVK_G2_ZS_PRELOAD` 的 1/2 模式（2.12）。“只预载有图元的 tile”是从计数器推出来的，不要再推一遍。
-- LOR 上的编译器开关：`PAN_G2_UNIFORM_IF`、`PAN_G2_HOIST`、`PAN_G2_PRELOAD_DIRECT`、`PAN_G2_FUSE_CSEL`（2.11、2.15、2.20、2.22）。计数器会变，帧率不变。
+- LOR 上的编译器开关：`PAN_G2_HOIST`、`PAN_G2_PRELOAD_DIRECT`、`PAN_G2_FUSE_CSEL`（2.15、2.20、2.22）。计数器会变，帧率不变。这些都是 DDR 不锁时测的，小于 3% 的差别当时看不出来；`PAN_G2_UNIFORM_IF` 锁 DDR 重测后有 −4.4%（2.26）。
 - 片元寄存器档位：全部 r64、`PAN_G2_RA_TIGHT`（2.16，平板 exp42）。
 - push constant 常量预载 FAU（2.13）。
 - 交换链的 CRC、交换链 AFBC、tile buffer 64 KiB、dma-buf group（2.8、2.14、2.20、2.21）。
@@ -108,7 +108,8 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - kbase 的电源参数 `idle_hysteresis_time`、`mcu_shader_pwroff_timeout`（2.26）：调大没有任何变化，“空闲掉电”不是原因，不用做 keep-alive。
 - `PANVK_KBASE_FLUSH_MODE=1` 进游戏（2.26）：会卡死并触发 GPU 软复位。
 - “同一构建的三种状态”（2.25、2.26）：就是 DDR 频率，不用再找驱动里的原因。
-- `PANVK_G2_MEM_GROUP=0` 的游戏内对照（2.26）。
+- `PANVK_G2_MEM_GROUP=0` 的游戏内对照，以及把 group 10 扩到 CPU-cached 池和增长堆（2.26）。
+- “8 ms 空档”的来源（2.26）：LOR 每帧两次提交加在途数 1，不是驱动里哪一步慢。
 - “静态指令数 3.6 / 3.7 倍”这种比值。它是静态指令的比值，不等于执行时间（见 0.5）。
 
 ### 0.5 还没解决、还没试过
@@ -149,6 +150,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 ### 0.6 等用户决定
 
 - `PANVK_G2_ADPF` 和 `PANVK_G2_ADPF_THREADS` 要不要默认开（2.20）。依据：LOR 不锁频 19.7 → 36.5 fps，9 分钟持续测试 20.31 → 35.76 fps，TOTK 无收益也无变差。这是调频策略，按文档约定要先问用户。
+- 在途数：LOR 每帧提交两次（场景、呈现），在途数 1 时第二次提交要等第一次跑完，录制和 GPU 完全串行，GPU 只忙约 70%（2.26）。按 DDR 锁频后的 GPU 成本，重叠起来是 32 → 约 45 fps，但之前在途数 2 时安卓界面会卡。要不要再试（例如只按“帧”计数），由用户决定。
 - 是否限制核数（`create_group` 的 `shader_core_count`），留给系统界面余量。这和“不再调参”的约定冲突，做之前先问用户（第 4 节）。
 - 日常包：当前 HEAD 之后要用哪个构建作为日常包（0.1）。
 
@@ -593,6 +595,35 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **memory group 的游戏内对照**（`work/chain-grp70.sh`，DDR 锁频，exp70，`GCM_VN=4`，两轮）：`PANVK_G2_MEM_GROUP=0` 时每帧 GPU_ACTIVE 24.12 / 24.09 M，默认（10）20.86 / 20.81 M（+16%）；ITER_FRAG_ACTIVE 18.8 → 22.2 M，L2_ANY_LOOKUP 32.3 → 54.2 M，L2_WRITE_LOOKUP 7.9 → 14.75 M，L2_EXT_AR_STALL 2.5 → 10.9 M；帧率 31.5 / 32.6 → 28.7 / 28.7。group 0 的访存计数器和“DDR 低频状态”很像。2.1 留下的“游戏内没有同场对照”到此补上。
 - **DDR 锁频下我们对原厂的每帧比值**（qg1 对 qv1）：GPU_ACTIVE 1.46，ITER_FRAG_ACTIVE 1.45，ITER_TILER_ACTIVE 1.90，COMPUTE_ACTIVE 2.43，指令发射 1.81，CVT 2.28，FMA 1.41，SFU 1.90，片元线程 1.34，纹理过滤 1.24，LS short 读 2.87，L2_ANY_LOOKUP 1.26，L2 外部读写拍数 1.34 / 1.36，L2_EXT_W_STALL 2.19，EXEC_MSG_STALLED_LSC 4.4，MCU_ACTIVE 2.87，`EXEC_CORE_OCCUPANCY_75` 9.9；IDVS 任务数 1.23 倍而 warp 数 0.77 倍。`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS` 我们每帧 343 万、原厂 90，含义没查。
 - **GPU 只忙 70%**。用 GPU_ACTIVE × fps ÷ 979.2 M 算占用率：原厂 88%（锁 DDR，被 60 fps 封顶）到 100%；我们 DDR 锁频的轮次 68%，不锁的 70%，个别轮次 91%（41.7 fps 那轮）。多数轮次帧间隔 ≈ GPU 时间 + 约 10 ms：按 DDR 锁频后的 GPU 成本，跑满是 47 fps，实际 32。这段空档和 2.14、2.20 说的是同一件事；采样时三个 CPU 簇平均 1.1–1.4 GHz，原厂跑的时候中簇 2.1–2.3 GHz。
+- **帧时间线：LOR 每帧提交两次，在途数 1 让 CPU 段和 GPU 段完全串行**（`work/framecap.sh`：采样窗口里 4 s 的 `atrace gfx sched`，exp70，DDR 锁频，这一轮 34 fps）。
+  - LOR 的 `GPU CmdProc` 线程每帧：`vkQueueSubmit`（场景，0.1 ms 返回）→ `vkAcquireNextImageKHR`（0.1 ms）→ `vkQueueSubmit`（呈现那一步，**阻塞 19.8 ms**，135 次平均）→ `vkQueuePresentKHR`（0.6 ms）→ 约 8 ms 录下一帧 → 下一次场景提交。第二次提交在等第一次提交跑完（在途数 1 等的是 seq−1，而 seq−1 就是同一帧的场景）。
+  - 所以帧间隔 29.35 ms ≈ GPU 约 20–21 ms + CmdProc 录制约 8 ms，GPU 忙 68–70%。present 间隔是 3 或 4 个 8.33 ms（屏幕 120 Hz），各占一半。
+  - `dequeueBuffer` 平均 0.01 ms，不缺缓冲；`GPU CmdProc` 在窗口里占 CPU 32%（每帧约 9.5 ms），`Guest Main` 32%、最忙的 `Guest` 线程 33%，都在 4–7 号核。
+  - 诊断构建（exp71，`submitstat` 多了 `extwait_ms`，新增 `acqstat`；`work/chain-dg71.sh`，这一轮 37.7 fps）把同一轮拆成了两种相位，每 5 s 一行，交替出现：
+
+    | | 快相位 | 慢相位 |
+    |---|---|---|
+    | 帧率（`acqstat per_s`） | 44 | 32.5 |
+    | 每帧提交数 | 2 | 2 |
+    | 每帧在途等待（`blocked_ms` × 2） | 19.7 ms | 20.3 ms |
+    | 每帧两次提交之外的时间（`between_ms` × 2） | 3.0 ms | 10.5 ms |
+    | release 到下一次 acquire | 3.0 ms | 10.0 ms |
+
+    两种相位的 GPU 段一样长，差的是 present 之后到下一帧开始提交的那一段：3 ms 对 10 ms。这段是游戏自己的线程在跑（驱动只占进程 CPU 的 7%，2.14），和 2.20 查到的 CPU 簇调频是同一件事。所以“2.20 的快慢两种状态”其实是一轮之内来回切换的相位，单轮帧率 32–39.5 取决于两种相位各占多少。
+  - acquire 拿到的 fence 从来不是未触发的（`pending_per_s=0`，`extwait_ms=0`），提交没有在等合成器。
+  - 推算（DDR 锁频、979 MHz）：一直停在快相位是约 44 fps（ADPF 的作用就是这个，2.20）；CPU 和 GPU 再重叠起来是约 50 fps。
+  - 这就是“在途数 2 约 +40%”的来源：对 LOR 来说在途数 2 才等于“领先一帧”。按 1 节的约定没有去动它，是否改由用户决定（0.6）。
+- **memory group 扩到所有 BO 没有用**（`PANVK_KBASE_MEM_SET=0x2800000`，CPU-cached 的池和按缺页增长的堆也进 group 10；回归 36/36）：每帧 GPU_ACTIVE 20.81 / 20.75 M，对照 20.79 / 20.68 M。
+- **`PAN_G2_UNIFORM_IF=8` 和 `PAN_G2_SELECT_LIMIT=8` 在 DDR 锁频下各有约 4%**（`work/chain-mg70.sh`，exp70，都带 `GCM_VN=4`，交替两轮，先各自预热，`skipped=0`）：
+
+  | 每帧 | `GCM_VN=4` | 加 `UNIFORM_IF=8` | 加 `SELECT_LIMIT=8` |
+  |---|---|---|---|
+  | GPU_ACTIVE | 20.79 / 20.68 M | 19.93 / 19.71 M（−4.4%） | 19.92 / 19.99 M（−3.8%） |
+  | ITER_FRAG_ACTIVE | 18.8 M | 17.8 M | 17.9 M |
+  | 指令发射 | 686 / 682 M | 606 / 604 M（−11.6%） | 613 / 613 M（−10.4%） |
+
+  2.11 当时写“GPU_ACTIVE 不变（1.01）”，是被 DDR 状态的波动盖住了。基线四轮（qg1/qg2/qh1/qh2）在 20.68–20.86 M 之间，重复性约 ±0.5%。带 `SELECT_LIMIT=8` 的合成回归结果见链日志。阈值 4 / 2 和两者叠加在测（`work/chain-u70.sh`）。
+- **帧率仍然不能当证据**：同样的每帧 GPU 成本下，日志帧率有 32–34 和 37–39.5 两档（2.20 的 CPU 调频状态）。另外 `states.py` 按每帧 31.6 万三角形折算的 fps 在场景里物体数变化时会偏（qs1 那轮 draw 数多 30%），只用 `lorbench` 打出来的 `fps=`。
 - **原厂 LOR 的 shader 二进制拿不到**：`/proc/<pid>/mem` 读不了（应用不可调试、user 版系统、SELinux enforcing）。要拿就得出一个带 `wrap.sh` 的可调试 LOR 诊断包，由用户决定。
 - **这次的事故**：`FLUSH_MODE=1` 那一轮卡死后清理时，链的下一轮已经起来，被留下成了孤儿进程；之后改成先 `kill -9` 链、等当前这一轮自己跑完再接新链。受影响的轮次（fk2）已丢弃。
 
@@ -633,7 +664,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 
 | 开关 | 默认 | 含义 |
 | --- | --- | --- |
-| `PANVK_G2_DIAGNOSTICS` | 0 | 1 时记录事件日志到 `Download/panvk-g2-driver-events.log`（文件要预先建好，8 MiB 上限），每 5 s 输出一行 `submitstat`，每 2 万次绘制输出一次 early-ZS 直方图，并转储大 shader 的 NIR。这时 `PANVK_DEBUG` 才会被解析 |
+| `PANVK_G2_DIAGNOSTICS` | 0 | 1 时记录事件日志到 `Download/panvk-g2-driver-events.log`（文件要预先建好，8 MiB 上限），每 5 s 输出一行 `submitstat`（含 `extwait_ms`：提交在 CPU 上等外来 fence 的时间）和 `acqstat`（每秒 acquire 数、fence 未触发的次数、release 到下一次 acquire 的时间，2.26），每 2 万次绘制输出一次 early-ZS 直方图，并转储大 shader 的 NIR。这时 `PANVK_DEBUG` 才会被解析 |
 | `PANVK_G2_HSR` | 0 | 0/1/2，见 2.2 和 2.23。LOR 无收益，TOTK 变慢 |
 | `PANVK_G2_HSR_DISCARD` | 0 | 有 discard 但不写内存的片元 shader 也允许被 HSR 剔除。LOR 上剔除图元但主通道变慢，见 2.23 |
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
