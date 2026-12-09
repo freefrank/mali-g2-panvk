@@ -394,7 +394,8 @@ Policy marker: biblioklept
     - **`PANVK_G2_ADPF=<fps>`（默认 0，`6a07418`）**：开关打开时才 `dlopen` libandroid.so，给调用提交和 present 的线程建 hint session，每次 present 按 1/fps 的目标上报两次 present 的间隔。`PANVK_G2_ADPF_THREADS=<k>`（默认 0，最多 6）再每约 4 s 扫一次 `/proc/self/task`，把本进程最忙的 k 个线程放进会话（`APerformanceHint_setThreads`）。
       - 979 MHz 锁频，各 3 轮：exp56 只登记 Vulkan 线程 27.81 / 29.78 / 27.95，对关 26.67 / 27.74 / 26.72；exp57 同样设置 27.46 / 26.29 / 26.46，对关 27.68 / 26.54 / 32.00（32.00 那轮没有会话、policy4 1130 MHz，是离群值）。只登记 Vulkan 线程的收益不可靠。
       - exp57 `ADPF=60` + `ADPF_THREADS=6`：33.40 / 34.48 / 31.00，均值 32.96，比关的中位数 27.68 高约 19%；会话里 6 个线程，policy4 平均 2254 MHz，GPU util 87%（关 76%），dmesg 无错误。和锁 policy4 下限的结果（31–32）一致。
-      - **GPU 不锁频**（`LOR_HZ=0`，用户实际玩的状态，`work/chain-adpf57u.sh`）：关 19.73 / 19.68 / 19.74，GPU 调频器停在约 576 MHz、policy4 556 MHz；`ADPF=60` + `ADPF_THREADS=6` 37.68 / 35.85 / 36.09（均值 36.5，约 +85%），GPU 约 930 MHz、policy4 2.55–2.69 GHz。CPU 段变短后 GPU 空闲变少，GPU 调频器也跟着升频，两者叠加。原厂同场景 59 fps。dmesg 无错误。
+      - **GPU 不锁频**（`LOR_HZ=0`，用户实际玩的状态，`work/chain-adpf57u.sh`）：关 19.73 / 19.68 / 19.74，GPU 调频器停在约 576 MHz、policy4 556 MHz；`ADPF=60` + `ADPF_THREADS=6` 37.68 / 35.85 / 36.09（均值 36.5，约 +85%），GPU 约 930 MHz、policy4 2.55–2.69 GHz。CPU 段变短后 GPU 空闲变少，GPU 调频器也跟着升频，两者叠加。原厂同场景不锁频 59.39 / 59.42（GPU 约 930 MHz，基本顶在 60）。dmesg 无错误。
+      - 持续 9 分钟（`work/chain-long57.sh`，开始前冷却 3 分钟）：关 20.31（首分钟 19.88、末分钟 19.90），开 35.76（首分钟 36.97、末分钟 35.32，降约 4.5%）。开的时候 `cpu-ss-max` 53 → 58 °C、`gpu-ss-max` 60 → 67 °C，关的时候约 38 / 42 °C；perf HAL 中途把 policy4 上限从 3686 降到过 2668 MHz。
       - 这是调频策略，按第 4 节要先问用户才能默认开。代价是 CPU 功耗；更合适的位置是 LOR 自己（应用知道自己的线程和目标帧时间）。
   - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
 
