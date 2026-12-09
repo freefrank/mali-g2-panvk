@@ -49,6 +49,10 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 3)
  * stencil test and depth bias off. Bit 1: keep it for every such shader (wrong results possible,
  * for measuring only). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_zs_exp, "PANVK_G2_ZS_EXP", 0)
+/* PANVK_G2_FRAG_SKIP (debug.mesa.panvk.g2.frag.skip), measuring only, default off: W * 10000 + H.
+ * Render passes whose render area is W x H get a one-tile fragment bounding box, so their
+ * fragment cost drops out of the frame (tiling is unchanged). Output is wrong. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_frag_skip, "PANVK_G2_FRAG_SKIP", 0)
 #endif
 
 #if PAN_ARCH >= 13
@@ -4818,10 +4822,19 @@ cs_emit_static_fragment_state(struct cs_builder *b,
 
    const struct pan_fb_bbox fb_area_px =
       pan_fb_bbox_from_xywh(0, 0, fb->width_px, fb->height_px);
-   const struct pan_fb_bbox bbox_px =
+   struct pan_fb_bbox bbox_px =
       pan_fb_bbox_clamp(fb->tiling_area_px, fb_area_px);
 
    assert(pan_fb_bbox_is_valid(fb->tiling_area_px));
+#if PAN_ARCH == 15
+   const int64_t skip = debug_get_option_g2_frag_skip();
+   if (skip > 0 &&
+       fb->render_area_px.max_x - fb->render_area_px.min_x + 1 == skip / 10000 &&
+       fb->render_area_px.max_y - fb->render_area_px.min_y + 1 == skip % 10000) {
+      bbox_px.max_x = MIN2(bbox_px.max_x, bbox_px.min_x + 15);
+      bbox_px.max_y = MIN2(bbox_px.max_y, bbox_px.min_y + 15);
+   }
+#endif
 
    struct mali_fragment_bounding_box_packed bbox;
    pan_pack(&bbox, FRAGMENT_BOUNDING_BOX, cfg) {
