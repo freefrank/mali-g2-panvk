@@ -35,7 +35,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 
 原厂对我们的每帧比值（2.14）：FRAG_ACTIVE 1.66 倍，ITER_FRAG_ACTIVE 1.6 倍，EXEC_ISSUE_SLOT_ANY（指令发射）2.06 倍，EXEC_STARVE_ICACHE 3.98 倍，EXEC_MSG_STALLED_LSC 7.3 倍，MCU_ACTIVE 6.25 倍，TILER_ACTIVE 2.4 倍，L2 外部读写 1.36 倍。
 
-**2.27**：`GCM_VN=4` 加 `UNIFORM_IF=8` 时每帧 GPU_ACTIVE 19.83 M，原厂 14.36 M（1.38 倍）。再叠 `ZS_PRELOAD=1`（−4.8%）、`FUSE_CSEL=1`（−1.5%）、`TIB_SIZE=65536`（−1.2%）各有收益，这五个都还是默认关。LOR 自带的 AO 和呈现 shader 单独拿出来计时，开了前两个开关以后和原厂持平；剩下的差距在场景 pass（片元 17.8 对 12.9 M，tiler 3.0 对 1.57 M）。原厂每个管线带一段每个 draw 跑一次的 pilot 程序，把只依赖 uniform 的计算搬出主 shader；我们的场景 shader 里这类指令约占三成，每个像素都在算。
+**2.27**：`GCM_VN=4` 加 `UNIFORM_IF=8` 时每帧 GPU_ACTIVE 19.83 M，原厂 14.36 M（1.38 倍）。再叠 `ZS_PRELOAD=1`（−4.8%）、`FUSE_CSEL=1`（−1.5%）、`TIB_SIZE=65536`（−1.2%）各有收益，这五个都还是默认关。LOR 自带的 AO 和呈现 shader 单独拿出来计时，开了前两个开关以后和原厂持平；剩下的差距在场景 pass（片元 17.8 对 12.9 M，tiler 3.0 对 1.57 M）。原厂每个管线带一段每个 draw 跑一次的 pilot 程序，把只依赖 uniform 的计算搬出主 shader，但它平均只有 44 条指令（主 shader 的约 7%），不是差距的主要来源。
 
 其他条件：
 
@@ -671,7 +671,10 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **原厂的 pilot 程序确认了**（2.2、2.12 的推测）。每个管线除了主 shader，在 `0x80000000c000` 还有一小段代码，里面有 `LOAD`（读 UBO）→ `FRCP` / `FMUL` / `FADD` / `F32_TO_S32` → `STORE.i128` 的程序，以及 `LEA_BUF_IMM` + `LOAD.i128` + `STORE.i128` 的整段拷贝。`composite` 和 `compositePair` 的这一段完全相同（两者的 uniform 表达式相同）。它每个 draw 跑一次，把只依赖 uniform 的值算好写进 FAU，主 shader 直接当操作数用。原厂的计数器里有 `ITER_COMP_ACTIVE`（每帧 0.36 M），我们没有。还差一步没做：对上主 shader 读的 FAU 槽就是这段代码写的那几个。
   - 静态指令数：`composite` 原厂主 shader 566 条，我们默认 2208、`GCM_VN=4` 1216；`visibility` 原厂 1382，我们 4384（我们按 `[unroll]` 全展开，原厂没有）；呈现 `pixel` 原厂 1671，我们 2288。
   - **场景 shader 里约三成指令只依赖 uniform**（`work/pilotest.py`，对 `work/lorbin25u` 的 2341 个片元二进制做线性的寄存器追踪，是默认开关编的）：193 万条里 29.8% 的源全部来自 FAU、常量和 uniform 地址的读取，主要是 `ICMP` 15.8 万、`MOV` 13.6 万、`AND` 6.4 万、`IADD_IMM` 5.3 万、`RSHIFT` 4.5 万、`CSEL` 3.1 万。另有 uniform 地址的 `LOAD` 2.5%、`MOV_IMM` 3.1%、条件是 uniform 的 `BRANCH` 7.7%。这是 Xenos 翻译出来的 shader 里“读标志字、移位、与、比较”的模式。
-  - 动态数字对得上：带 `ZS_PRELOAD=1` 时我们每帧 CVT 146.5 M，原厂 77 M，多出的 69 M 约占我们全部指令（225 M）的 31%。
+  - **但原厂没有把这三成搬走。** `fixtures/lor-pipeline-stats-compare.txt`（3029 对片元变体，管线统计）里原厂主 shader 合计 182.8 万条、pilot 13.4 万条，我们 202.1 万条。pilot 平均每个变体 44 条，只占主 shader 的约 7%；原厂主 shader 比我们少约 10%。所以静态上 pilot 只对应约 7% 的指令，上面的 29.8% 是我们自己代码里“可以搬”的上限，不是原厂实际搬走的量。
+  - 动态上我们每帧 CVT 146.5 M、原厂 77 M（带 `ZS_PRELOAD=1`），差 69 M。这个数和 29.8% 只是量级相近，没有按执行次数加权，不能当证据。静态指令数接近而执行数差这么多，更像是执行路径不同（哪些块被跳过），不是 pilot。
+  - 按已有的弹性估收益：`UNIFORM_IF=8` 是发射 −11.6% 换 GPU_ACTIVE −4.4%。发射数完全追平原厂（580 → 379 M）按这个比例也只有约 −13%，pilot 是其中一部分，大概是个位数百分比。实现它要动编译器和 draw 路径（每个 draw 一个 compute 任务），先不做。
+  - pilot 写的 FAU 槽和主 shader 读的槽没有逐个对上：`composite` 的 `STORE` 覆盖 0–103 字节，主 shader 读的 FAU 半字是 0–25 连续再加 27 / 29 / 31–36；`visibility` 写 0–109 字节，主 shader 读 0–27 连续、跳过 28。边界对得上，但 pilot 里有一段三个 shader 完全相同的代码，没有拆开看。保持“静态证据，槽位未逐个核对”。
   - 2.13 的 `BDA_PUSH` 是这个思路的一小部分（只搬读取，用命令流指令在 tiler 队列上拷），当时没有锁 DDR，“无收益”的结论不能当成对 pilot 的否定。
 - **AO 和呈现 shader 单独计时：开 `GCM_VN=4` + `UNIFORM_IF=8` 以后和原厂持平**（`work/fsrun-check.sh`，每个 pass 的时间取两个 pass 数之间的斜率，两轮；每次提交的固定开销 0.1–1 ms，已经不在里面）：
 
@@ -686,7 +689,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 
   - 画面对过：FXAA 逐位相同；放大的 RGBA8 结果有 0.02% 的像素差 1；`visibility` 的深度分量相同，遮蔽分量 38400 个像素里 5 个差超过 0.01（SSAO 一个采样点落在阈值两边）。原厂 compute 的目标确实被写了。我们的默认 / `GCM_VN=4` / 加 `UNIFORM_IF=8` 三种设置在所有用例上哈希相同，这几个 shader 上两个开关的输出没有变。
   - **限制**：输入是合成的（深度是带台阶的斜坡，没有天空，UBO 是手填的）。游戏里按 AO 开关算，原厂的 AO 每帧只花 1.74 M 周期（2.25），harness 里是 3.1 ms，说明游戏里的内容让带分支的代码提前退出得更多。所以这张表只说明“同样的输入下两边一样快”，游戏里各占多少由 `work/chain-ao70.sh`（AO 开 / 关，我们对原厂，锁 DDR）来回答。
-- **结论**：后处理这几个 shader 已经不是差距所在。剩下的在场景 pass：片元 17.8 对 12.9 M、tiler 3.0 对 1.57 M。片元这块最大的一项是原厂每个 draw 用 pilot 算掉、我们每个像素都在算的那三成指令。
+- **结论**：后处理这几个 shader 在合成输入下已经持平。剩下的差距在哪些 pass 上，要看 `work/chain-ao70.sh` 的游戏内对账。pilot 不是主要来源（静态约 7%）。
 
 ## 3. 3 倍差距目前的结论
 
