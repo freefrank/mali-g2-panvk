@@ -1518,7 +1518,8 @@ panvk_queue_kbase_decode(struct panvk_gpu_queue *queue, const struct vk_queue_su
 struct panvk_kbase_csf_done {
    struct panvk_gpu_queue *queue;
    uint32_t nr_signals;
-   uint32_t signals[];
+   uint32_t *signals; /* after gens, in the same allocation */
+   uint64_t gens[];
 };
 
 /* On the kmod's CSF event thread, once every subqueue is past the submission. */
@@ -1526,12 +1527,13 @@ static void
 panvk_kbase_csf_done(void *data, bool ok)
 {
    struct panvk_kbase_csf_done *d = data;
-   struct panvk_device *dev = to_panvk_device(d->queue->vk.base.device);
 
    if (!ok)
       d->queue->kbase_lost = true;
+   /* Only what this submission still owns: the application may have reset a semaphore and
+    * handed it to a later submission before we got here. */
    if (d->nr_signals)
-      dev->vk.sync->signal(dev->vk.sync, d->signals, d->nr_signals);
+      pan_kmod_kbase_sync_signal_submitted(d->signals, d->gens, d->nr_signals);
    free(d);
 }
 
@@ -1661,7 +1663,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       max_calls += PANVK_SUBQUEUE_COUNT;
    struct pan_kmod_kbase_cs_call *calls = malloc(max_calls * sizeof(*calls));
    struct panvk_kbase_csf_done *d =
-      malloc(sizeof(*d) + vk_submit->signal_count * sizeof(uint32_t));
+      malloc(sizeof(*d) +
+             vk_submit->signal_count * (sizeof(uint64_t) + sizeof(uint32_t)));
    if (!calls || !d) {
       free(calls);
       free(d);
@@ -1706,11 +1709,12 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
    d->queue = queue;
 
    d->nr_signals = vk_submit->signal_count;
+   d->signals = (uint32_t *)&d->gens[vk_submit->signal_count];
    for (uint32_t i = 0; i < vk_submit->signal_count; i++)
       d->signals[i] = vk_sync_as_drm_syncobj(vk_submit->signals[i].sync)->syncobj;
 
    /* Before submitting: the completion may run before the submit even returns. */
-   pan_kmod_kbase_sync_submitted(d->signals, d->nr_signals);
+   pan_kmod_kbase_sync_submitted(d->signals, d->nr_signals, d->gens);
    pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
    const uint64_t seq =

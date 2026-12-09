@@ -1005,6 +1005,9 @@ struct ks_obj {
     * group can wait for it on the GPU (pan_kmod_kbase_sync_csf_wait_seq). */
    const void *csf_group;
    uint64_t csf_seq;
+   /* Changes with every state change, so a completion can tell that the object it was to
+    * signal has since been reset, re-submitted or recycled (ks_gen_next). */
+   uint64_t gen;
 };
 
 static pthread_mutex_t ks_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1012,6 +1015,7 @@ static pthread_cond_t ks_cond;
 static pthread_once_t ks_once = PTHREAD_ONCE_INIT;
 static struct ks_obj *ks_objs;
 static uint32_t ks_cap, ks_hint;
+static uint64_t ks_gen_next;
 
 /* The runtime (vk_drm_syncobj.c) tells a timeout from an error by errno == ETIME, the way
  * libdrm's wrappers leave it: every failure here sets errno too. Without it, a fence that was
@@ -1050,6 +1054,7 @@ ks_set_state(struct ks_obj *o, uint8_t state, int fd)
    o->external = false;
    o->fd = fd;
    o->csf_group = NULL;
+   o->gen = ++ks_gen_next;
 }
 
 static int
@@ -1077,7 +1082,9 @@ ks_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handle)
       ks_cap = cap;
    }
    ks_objs[i] = (struct ks_obj){
-      .state = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? KS_SIGNALED : KS_UNSIGNALED, .fd = -1};
+      .state = (flags & DRM_SYNCOBJ_CREATE_SIGNALED) ? KS_SIGNALED : KS_UNSIGNALED,
+      .fd = -1,
+      .gen = ++ks_gen_next};
    ks_hint = i + 1;
    *handle = i + 1;
    pthread_mutex_unlock(&ks_lock);
@@ -1127,10 +1134,35 @@ ks_reset(struct util_sync_provider *p, const uint32_t *handles, uint32_t count)
 }
 
 void
-pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count)
+pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count, uint64_t *gens)
 {
    pthread_once(&ks_once, ks_init);
-   ks_set(handles, count, KS_SUBMITTED);
+   pthread_mutex_lock(&ks_lock);
+   for (uint32_t i = 0; i < count; i++) {
+      struct ks_obj *o = ks_get(handles[i]);
+      if (o)
+         ks_set_state(o, KS_SUBMITTED, -1);
+      if (gens)
+         gens[i] = o ? o->gen : 0;
+   }
+   pthread_cond_broadcast(&ks_cond);
+   pthread_mutex_unlock(&ks_lock);
+}
+
+void
+pan_kmod_kbase_sync_signal_submitted(const uint32_t *handles, const uint64_t *gens,
+                                     unsigned count)
+{
+   pthread_mutex_lock(&ks_lock);
+   for (uint32_t i = 0; i < count; i++) {
+      struct ks_obj *o = ks_get(handles[i]);
+      /* Not ours any more: the application reset it, a later submission signals it, or the
+       * handle now names another object. A syncobj would have dropped our fence the same way. */
+      if (o && o->gen == gens[i])
+         ks_set_state(o, KS_SIGNALED, -1);
+   }
+   pthread_cond_broadcast(&ks_cond);
+   pthread_mutex_unlock(&ks_lock);
 }
 
 void

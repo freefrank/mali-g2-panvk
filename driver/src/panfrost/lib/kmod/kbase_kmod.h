@@ -87,7 +87,13 @@ bool pan_kmod_kbase_submit(struct pan_kmod_dev *dev,
 /* Sync objects (see pan_kmod_kbase_sync_provider) whose signal operation has been submitted: they
  * satisfy WAIT_AVAILABLE until the completion signals them. attach_fd gives the ones still
  * submitted a sync file that signals with the GPU work, for sync file exports. */
-void pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count);
+/* gens (optional) receives what identifies this submission's claim on each handle;
+ * signal_submitted signals only the handles whose claim is still the current one, so the
+ * completion of an older submission cannot signal a handle that has been reset or handed to a
+ * newer submission in the meantime. */
+void pan_kmod_kbase_sync_submitted(const uint32_t *handles, unsigned count, uint64_t *gens);
+void pan_kmod_kbase_sync_signal_submitted(const uint32_t *handles, const uint64_t *gens,
+                                          unsigned count);
 void pan_kmod_kbase_sync_attach_fd(const uint32_t *handles, unsigned count, int fd);
 /* One sync file for all of handles: -1 when all are signaled, -2 when one of them has no sync
  * file to stand for it (not submitted yet, or submitted without one). */
