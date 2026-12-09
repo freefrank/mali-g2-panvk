@@ -1105,6 +1105,9 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    uint32_t g2_signaled = 0;
 
    g2_quiet_prepare(cmdbuf, &deps, &g2_plan);
+   bool g2_conditional_barrier = false;
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+      g2_conditional_barrier |= deps.dst[i].conditional;
    if (g2_plan.on) {
       wait_subqueue_mask = 0;
       utrace_subqueue_mask = 0;
@@ -1189,8 +1192,12 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
 
          /* The signal covers the waits it deferred, whichever switch deferred them: with
           * PANVK_G2_LAZY_WAITS the plan does not defer, but waits from earlier barriers may
-          * still be pending, and whoever waits on this signal relies on them. */
-         if (cmdbuf->state.g2_lazy.mask[i])
+          * still be pending, and whoever waits on this signal relies on them. Not in a
+          * conditional barrier: the flush would only run on the taken path, and its caller
+          * keeps values in scratch registers across it. */
+         if ((g2_plan.defer ||
+              (debug_get_option_g2_lazy_waits() && !g2_conditional_barrier)) &&
+             cmdbuf->state.g2_lazy.mask[i])
             panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, i);
 #else
          assert(deps.src[i].wait_sb_mask);

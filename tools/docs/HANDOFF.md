@@ -328,8 +328,8 @@ Policy marker: biblioklept
   - 上游 Kraid 说 v14 起一条指令可以读两个 uniform 槽。给校验器加开关后，50 个 shader 只少 4 处修补，其余完全一样，开关已删。原因是 `2d693c0` 已经把同一条指令的常量放进同一个槽。
   - 真正在起作用的是“零也占一个 FAU 字”：3245 处修补（合并后约 1663 条 `MOV`）都是零加另外两个字。Kraid 说 v12 起零不占，但原厂样本里没有这种指令，v15 上没有证据。
 - **没覆盖到的**：gallium 一侧；compute dispatch 和预编译 shader 路径里有没有在 `cs_if`/`cs_while` 里取 builder（延迟等待会变成有条件的）。队列、kbase kmod、timeline 模拟、间接 draw、`PAN_G2_BDA_PUSH`、延迟等待见 2.19。本节所有结论都没有运行时验证。
-- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp53（只是编译检查）：
-  1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复、3 个移植、2.19 的三处修复默认生效）。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
+- **平板回来后的检查单**（按顺序）。平板用的驱动要从当时的 HEAD 重新构建，不要用 exp43–exp54（只是编译检查）：
+  1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复、3 个移植、2.19 的修复默认生效）。出问题时注意 `01f7f9b` 里有两处互不相关的改动（间接 draw 标脏、屏障冲等待），要按改动块分开排查，不能只按提交二分；`d0635cf` 是同步对象的代号。先跑 36 项回归，再进 LOR、TOTK 看画面。编译器 key 多了几项，旧的着色器缓存全部失效，测帧率前先预热（看 skipped=0）。
   2. `PAN_G2_PRELOAD_DIRECT=1`：回归、`MALI_G2_TEST_LOGIC_OP=1 vulkan_draw`（blend shader）、MSAA、多 RT、alpha test（discard），再测 LOR 帧率和每帧 `EXEC_INSTR_CVT`。
   3. `PAN_G2_FUSE_CSEL=1`：回归加 LOR 画面，先确认 `CSEL.f32` 结果对，再看计数器。
   4. `PANVK_G2_WSI_AFBC=1`：先看 logcat 里每个交换链 buffer 的 modifier 和有没有拒绝、警告，再看画面，最后测 present pass。交换链创建失败就关掉，改做 RT_NOWRITE 测量把着色和写回分开。
@@ -338,18 +338,18 @@ Policy marker: biblioklept
 
 ## 2.19 2026-12-09 补充审计：队列、kbase kmod、间接 draw、延迟等待（离线，未上平板）
 
-两个只读审查分别读了 2.18 没覆盖的部分，下面是逐条对过代码后的结果。修掉的三处默认生效，只确认能编译（exp51–exp53）。
+两个只读审查分别读了 2.18 没覆盖的部分。修掉的三处我对着代码核实过，只确认能编译（exp51–exp54）；没修的各条是审查的阅读结论，我没有逐条复核。前两处修复默认生效，是我们自己写的改动，不是上游移植，也不带开关，平板回归时要单独留意。
 
 - **修了**：
   - `d0635cf` kbase 同步对象没有归属：完成回调无条件 signal 提交时记下的 handle。应用每帧复用同一个 semaphore、每帧一次带 signal 的提交时，第 N 帧的回调会把已经 reset、交给第 N+1 帧的对象标成已完成，并关掉它的 fence fd；present 导出得到 -1，合成器不等 GPU。现在对象每次状态变化换一个代号（`ks_obj.gen`），回调只标记代号没变的（`pan_kmod_kbase_sync_signal_submitted`）。LOR、TOTK 踩没踩到不知道。
   - 间接 draw 之后 `VERTEX_FAU`、`VERTEX_SRT` 停在每个 draw 副本的后面，而且副本里是间接参数。后面紧跟一个状态相同、firstVertex 和 firstInstance 都是 0 的直接 draw 时什么都不脏，会读到副本后面的内容。上游同样。现在间接 draw 后把 `VS_PUSH_UNIFORMS`（顶点 shader 用 first_vertex / base_instance 时）和 `VB`（按 draw 复制了描述符时）标脏。
-  - 屏障里 signal 之前冲掉本子队列挂着的延迟等待，原来只在 `g2_plan.defer` 时做。`PANVK_G2_LAZY_WAITS=1`（默认 0）下会出现先 signal、后补等待，B1（片元→顶点）加 B2（顶点→计算）这样的链会断。默认路径按审查的结论不受影响，这个改动只会多等、不会少等。
+  - 屏障里 signal 之前冲掉本子队列挂着的延迟等待，原来只在 `g2_plan.defer` 时做。`PANVK_G2_LAZY_WAITS=1`（默认 0）下会出现先 signal、后补等待，B1（片元→顶点）加 B2（顶点→计算）这样的链会断。现在 LAZY_WAITS 打开且屏障不是有条件的时候也冲。默认路径（LAZY_WAITS=0）的条件和原来完全一样；有条件的屏障不冲，因为冲出来的等待只在走到的分支上执行，而且调用方在 scratch 寄存器里留着值。
 - **没修，默认路径**：
   - 每个带 signal 的提交都先建一个内核 fence：两次 `KCPU_QUEUE_ENQUEUE`、一个 sync_file fd、每个 handle 一次 dup。fd 只有导出（present、`vkGetFenceFdKHR`）和合并时才用。可以改成导出时才建。估计每次提交几十微秒。
   - 等导入的 sync file（acquire 的 fence 还没到）时在提交线程里每 1 ms 轮询一次，同时让本来能在 GPU 上等的同组等待也改成 CPU 等。可以把两类等待拆开，对外部 fd 用 `poll()`。触发频率不知道。
   - `vkWaitSemaphores` 用 `WAIT_ANY` 等两个以上 timeline semaphore 时空转（模拟的 timeline 没有 `wait_many`）。上游行为，目标应用用不用不知道。
   - 只有 signal 的提交（`vkQueueWaitIdle`、只带 fence 的提交）也走完整的三个 ring 加 KCPU fence。
-  - `PANVK_G2_INV_BY_STAGE` 下只有读的一方做只读缓存失效，而且在它等生产方之前做；quiet-defer 把等待推后，却不像 LAZY_WAITS 那样在等待之后重做失效。计算或顶点 shader 采样上一个 pass 刚画的图时可能读到旧的缓存行。是否真有问题取决于 `RUN_FRAGMENT` 自带的失效发生在什么时候，代码里看不出来。
+  - `PANVK_G2_INV_BY_STAGE`（代码里默认是开，2.9 写的“默认关”是当时的状态）下只有读的一方做只读缓存失效，而且在它等生产方之前做；quiet-defer 把等待推后，却不像 LAZY_WAITS 那样在等待之后重做失效。计算或顶点 shader 采样上一个 pass 刚画的图时可能读到旧的缓存行。是否真有问题取决于 `RUN_FRAGMENT` 自带的失效发生在什么时候，代码里看不出来。
   - 同一进程两个 VkDevice 共用一个 kbase fd 时各有一个事件线程，一个可能读走另一个的出错通知。
   - `patch_vs_attribs` 每个按实例步进的属性用约 31 步加法和分支做乘法，间接 draw 且 firstInstance 非 0 才走。
 - **没修，开关默认关**：
