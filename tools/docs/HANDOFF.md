@@ -232,7 +232,8 @@ Policy marker: biblioklept
 - **需求**（`PAN_G2_RA_STATS` 现在打印 `demand=`，即 SSA 阶段测出的寄存器需求）：fs-1 33（分到 48 档）、fs-2 42（48）、fs-3 49 和 fs-4 49（64）、fs-30 57（64）。几个重的后处理 shader 都是比档位多 1 个。
 - **`PAN_G2_RA_TIGHT=N`**（dbd8244，默认 0，进编译器 key）：v15 片元 shader 需求在 (32, 32+N] 或 (48, 48+N] 时封顶再编一次，SSA 溢出多留 4 个寄存器余量（用默认余量时 LCRA 自己再溢出，fs-1 要 35 条溢出/回填，多留后 14 条），溢出加回填不超过 4N 条才换用。
 - **离线结果**（WSL x86 `replay_nir`，50 个 LOR 片元 shader，N=4）：fs-1、fs-39 从 48 降到 32；fs-6、fs-15、fs-18、fs-20 从 64 降到 48，各多 32 字节 TLS；fs-3、fs-4 硬压要 180 条以上回填，自动放弃。
-- **另一种 RA 前排序**（d1479fd，同一个开关）：超过 32 个寄存器的片元 shader 再用 `g2_sched_mode=1` 编一次，取档位低的。单独用这种排序时 fs-30、fs-41、fs-45、fs-48 从 64 降到 48，但 fs-24、fs-32 从 48 升到 64，所以两种都编。合起来 N=4 时 10/50 个降一档、没有升档；fs-3、fs-4 两种排序都是 49。安卓构建 exp41，LOR A/B 脚本是 `work/chain-tight.sh`（属性 `debug.mesa.pan.g2.ra.tight=4`）。
+- **另一种 RA 前排序**（d1479fd，同一个开关）：超过 32 个寄存器的片元 shader 再用 `g2_sched_mode=1` 编一次，取档位低的。单独用这种排序时 fs-30、fs-41、fs-45、fs-48 从 64 降到 48，但 fs-24、fs-32 从 48 升到 64，所以两种都编。合起来 N=4 时 10/50 个降一档、没有升档；fs-3、fs-4 两种排序都是 49。安卓构建 exp42，LOR A/B 脚本是 `work/chain-tight.sh`（属性 `debug.mesa.pan.g2.ra.tight=4`）。
+- **要先确认的前提**：第 3 节已记录"片元 shader 用 48 寄存器档位，游戏里没有收益"，那次已经把 fs-1、fs-2 从 64 降到 48；这次 10 个降档里 8 个也是 64→48，新的只有 fs-1、fs-39 的 48→32。v15 上档位和占用率、耗时的关系没有测过。所以加了只测量用的 `PANVK_G2_FS_REGS_MIN`（只往上取整，同一个二进制按更高档位跑）：`chain-tex.sh` 里 fetch32 按 0/48/64 各跑一次，`chain-tight.sh` 里 LOR 全部片元 shader 声明 64 跑一次（r64）。r64 不比 t0 慢，就说明降档帮不了 LOR，不必再看 RA_TIGHT 的 fps。chain-tight 第一步是开关下的诊断运行，用 endpass 的 `fs=bytes:regs` 确认平板上真的降到 32（主机 replay 和平板的字节数本来就不完全一样）。判断用每帧 ITER_FRAG_ACTIVE、GPU_ACTIVE，不用 fps（同设置两次 30.69 / 27.93）。
 - **texelFetch 对照**：`fixtures/tiles_fetch32.frag`、`tiles_samp32.frag`（32 次 texelFetch 对同位置 nearest textureLod），SPIR-V 已放进同步目录，脚本 `work/chain-tex.sh`，1920×1280 和 3408×2272，exp41（开关默认关）对原厂。
 
 ## 3. 3 倍差距目前的结论
@@ -292,6 +293,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |
+| `PANVK_G2_FS_REGS_MIN` | **只测量**：片元 SPD 声明的寄存器数至少为该值（只往上取整），同一个二进制按更低占用率跑。见 2.16 |
 | `PAN_G2_RA_TIGHT` | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。见 2.16 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |

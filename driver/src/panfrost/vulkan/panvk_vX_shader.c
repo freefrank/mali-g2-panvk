@@ -1968,8 +1968,12 @@ panvk_shader_upload(struct panvk_device *dev,
             cfg.vertex_warp_limit = MALI_WARP_LIMIT_HALF;
 #endif
 
-         cfg.register_allocation =
-            pan_register_allocation(shader->info.work_reg_count);
+         unsigned g2_regs = shader->info.work_reg_count;
+         /* Measurement only: declare at least this many registers per thread for fragment
+          * shaders, to time the same binary at a lower occupancy. Rounding up is safe. */
+         if (cfg.stage == MALI_SHADER_STAGE_FRAGMENT)
+            g2_regs = MAX2(g2_regs, debug_get_num_option("PANVK_G2_FS_REGS_MIN", 0));
+         cfg.register_allocation = pan_register_allocation(g2_regs);
          cfg.binary = panvk_shader_variant_get_dev_addr(shader);
          cfg.preload.r48_r63 = (shader->info.preload >> (PAN_ARCH >= 15 ? 0 : 48));
          cfg.flush_to_zero_mode = shader_ftz_mode(shader);
