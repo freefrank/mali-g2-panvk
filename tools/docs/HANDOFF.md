@@ -210,6 +210,9 @@ Policy marker: biblioklept
 - **CPU 采样**（`simpleperf record -p <LOR> -e cpu-clock`，15 s）：驱动只占 LOR 进程 CPU 的 7%，`GPU CmdProc` 约 0.3 个核、`Guest Main` 约 0.35 个核，没有线程跑满；`Guest 82beca90` 主要在自旋、nanosleep 和取时钟。测量时整机可用内存只有约 470 MB，swap 用了 5.3 GB。
 - **帧率波动在空档里**：GPU 时间各轮都是 26–28 ms，空档（1/fps − GPU 时间）在 `busy979=0.0%` 的轮次是 5.6–5.8 ms，约 10% 的轮次是 7.9–10.9 ms，`dynamic/util` 同一轮里也在 71 和 94 之间翻。`gpufreq_usage` 不是连续计时（原厂运行时 5 s 内一行不变），lorbench 现在打印 `usage=` 各频点的增量。在途数为 1 时帧时间约等于 CPU 段 + GPU 段；原厂 GPU 时间约等于帧间隔，CPU 和 GPU 完全重叠。
 - **按 pass 归因**（exp35，`PANVK_G2_FRAG_SKIP=W*10000+H`，只测量，默认关）：渲染区域等于 W×H 的 pass 片元范围缩成一个 tile，tiler 不变，看每帧 ITER_FRAG_ACTIVE 少多少；每帧 TRIANGLES 必须不变。
+  - 结果（x0 对各项，每帧，x0 片元迭代器 23.6 M 周期）：**1920×1280**（每帧约 13 个：8 个颜色 LOAD 的游戏 pass、5 个 copy_image 目标）片元 −6.8 M（−29%，约 6.9 ms），PTILES 只少 15%，帧率 39；**3408×2272**（每帧 2 个颜色 LOAD）−3.7 M（−15.5%），quad 只少 3%，每 quad 成本约平均的 5 倍，帧率 40；1760×1792 深度 −4%；720×853 −3%。三角形数都不变。**1920×1308** 跳过后三角形只剩 23%（游戏逻辑变了，像遮挡查询或读回），不能用。x0b（第二次默认）+4%，在噪声内。
+  - copy_image 1920×1280 每帧 5 次、单次约 0.29 ms（`vulkan_copybench` 和原厂持平），所以 1920×1280 那类里约 5.5 ms 在 8 个游戏 pass 里。
+  - 帧间空档的两种状态（`obs.sh` 每秒采样）：x0（26.5 fps）core 负载约 70%，`gpufreq_usage` 979 行每秒加约 110；x0b（29.8 fps）负载约 82%，这一行整段不变。每秒约 110 次和每帧 3–4 次提交对得上，推测前一种状态 GPU 在提交之间空闲或下电（`idle_hysteresis_time` 300 µs、`mcu_shader_pwroff_timeout` 50），唤醒有延迟。哪次启动落在哪种状态，原因还没找到。
 - **测量注意**：帧率的轮次先后偏差约 1–2 fps，A/B 要轮换顺序；判断收益看每帧 GPU_ACTIVE、ITER_FRAG_ACTIVE（重复性 2% 以内），不只看帧率。诊断时 core 负载用 `gpufreq_core/dynamic/util`，`tools/work/topsample.sh` 每 2 s 采一次。
 
 ## 3. 3 倍差距目前的结论

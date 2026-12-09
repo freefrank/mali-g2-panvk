@@ -602,6 +602,15 @@ struct panvk_cmd_buffer {
       bool deferred_timestamps;
       bool uses_poly_heap;
 
+      /* Diagnostics: draws and distinct fragment shaders (binary size, work
+       * registers) in the current render pass, printed at its end. */
+      struct {
+         uint32_t draws, nfs;
+         uint64_t verts;
+         uint32_t fs_bytes[4];
+         uint16_t fs_regs[4];
+      } g2_passlog;
+
       /* The last barrier, so a barrier right after it (nothing emitted on any
        * subqueue in between) can skip cache flushes it already did. */
       struct {

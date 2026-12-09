@@ -3090,6 +3090,24 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
    assert(vs);
 
+   if (panvk_g2_diagnostics) {
+      __typeof__(cmdbuf->state.g2_passlog) *pl = &cmdbuf->state.g2_passlog;
+      pl->draws++;
+      pl->verts += (uint64_t)draw->vertex.count * MAX2(draw->instance.count, 1);
+      const uint32_t fsb = fs ? fs->bin_size : 0;
+      const uint16_t fsr = fs ? fs->info.work_reg_count : 0;
+      bool seen = false;
+      for (unsigned i = 0; i < MIN2(pl->nfs, 4); i++)
+         seen |= pl->fs_bytes[i] == fsb && pl->fs_regs[i] == fsr;
+      if (!seen) {
+         if (pl->nfs < 4) {
+            pl->fs_bytes[pl->nfs] = fsb;
+            pl->fs_regs[pl->nfs] = fsr;
+         }
+         pl->nfs++;
+      }
+   }
+
    /* FIXME: support non-IDVS. */
    assert(idvs);
 
@@ -4132,8 +4150,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       const VkRenderingAttachmentInfo *c0 =
          pRenderingInfo->colorAttachmentCount ? &pRenderingInfo->pColorAttachments[0] : NULL;
       const VkRenderingAttachmentInfo *z = pRenderingInfo->pDepthAttachment;
+      memset(&cmdbuf->state.g2_passlog, 0, sizeof(cmdbuf->state.g2_passlog));
+      VK_FROM_HANDLE(vk_image_view, c0v, c0 ? c0->imageView : VK_NULL_HANDLE);
+      VK_FROM_HANDLE(vk_image_view, zv, z ? z->imageView : VK_NULL_HANDLE);
       panvk_g2_trace("pass %ux%u+%d+%d layers=%u colors=%u c0load=%d c0store=%d c0res=%d "
-                     "z=%u zload=%d zstore=%d flags=%#x",
+                     "z=%u zload=%d zstore=%d flags=%#x c0fmt=%d c0s=%u zfmt=%d",
                      pRenderingInfo->renderArea.extent.width,
                      pRenderingInfo->renderArea.extent.height,
                      pRenderingInfo->renderArea.offset.x, pRenderingInfo->renderArea.offset.y,
@@ -4141,7 +4162,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                      c0 ? (int)c0->loadOp : -1, c0 ? (int)c0->storeOp : -1,
                      c0 ? (int)c0->resolveMode : -1, z && z->imageView != VK_NULL_HANDLE,
                      z ? (int)z->loadOp : -1, z ? (int)z->storeOp : -1,
-                     pRenderingInfo->flags);
+                     pRenderingInfo->flags, c0v ? (int)c0v->format : -1,
+                     c0v ? (unsigned)c0v->image->samples : 0, zv ? (int)zv->format : -1);
    }
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
@@ -5297,7 +5319,14 @@ panvk_per_arch(CmdEndRendering2KHR)(
    VkResult result;
 
    if (panvk_g2_diagnostics)
-      panvk_g2_trace("endpass suspend=%d", suspending);
+      panvk_g2_trace("endpass suspend=%d draws=%u verts=%llu nfs=%u fs=%u:%u,%u:%u,%u:%u,%u:%u",
+                     suspending, cmdbuf->state.g2_passlog.draws,
+                     (unsigned long long)cmdbuf->state.g2_passlog.verts,
+                     cmdbuf->state.g2_passlog.nfs,
+                     cmdbuf->state.g2_passlog.fs_bytes[0], cmdbuf->state.g2_passlog.fs_regs[0],
+                     cmdbuf->state.g2_passlog.fs_bytes[1], cmdbuf->state.g2_passlog.fs_regs[1],
+                     cmdbuf->state.g2_passlog.fs_bytes[2], cmdbuf->state.g2_passlog.fs_regs[2],
+                     cmdbuf->state.g2_passlog.fs_bytes[3], cmdbuf->state.g2_passlog.fs_regs[3]);
 
    if (!suspending) {
       /* If no draw was performed, we should ensure sample count is valid and that we emit tile size */
