@@ -236,6 +236,18 @@ Policy marker: biblioklept
 - **要先确认的前提**：第 3 节已记录"片元 shader 用 48 寄存器档位，游戏里没有收益"，那次已经把 fs-1、fs-2 从 64 降到 48；这次 10 个降档里 8 个也是 64→48，新的只有 fs-1、fs-39 的 48→32。v15 上档位和占用率、耗时的关系没有测过。所以加了只测量用的 `PANVK_G2_FS_REGS_MIN`（只往上取整，同一个二进制按更高档位跑）：`chain-tex.sh` 里 fetch32 按 0/48/64 各跑一次，`chain-tight.sh` 里 LOR 全部片元 shader 声明 64 跑一次（r64）。r64 不比 t0 慢，就说明降档帮不了 LOR，不必再看 RA_TIGHT 的 fps。chain-tight 第一步是开关下的诊断运行，用 endpass 的 `fs=bytes:regs` 确认平板上真的降到 32（主机 replay 和平板的字节数本来就不完全一样）。判断用每帧 ITER_FRAG_ACTIVE、GPU_ACTIVE，不用 fps（同设置两次 30.69 / 27.93）。
 - **texelFetch 对照**：`fixtures/tiles_fetch32.frag`、`tiles_samp32.frag`（32 次 texelFetch 对同位置 nearest textureLod），SPIR-V 已放进同步目录，脚本 `work/chain-tex.sh`，1920×1280 和 3408×2272，exp41（开关默认关）对原厂。
 
+- **平板结果（exp42，同日，979.2 MHz）**：
+  - **LOR 寄存器档位无效**（计数器按 fps 归一到每帧）：
+    - 全部片元 shader 声明 64（r64/t0）：GPU_ACTIVE 0.98、ITER_FRAG_ACTIVE 0.99；EXEC_WARP_REG_BLOCKS_3_5 ×3.75，说明开关生效了。
+    - RA_TIGHT=4（t1/t0）：GPU_ACTIVE 1.00、ITER_FRAG_ACTIVE 1.01；3_5 块 warp ×0.25，出现溢出读写（LS_MEM_*_FULL ×6–11）。
+    - fps（t0 25.79、r64 26.44、t1 29.68、t0b 26.86、t1b 26.50）在噪声内。
+    - RA_TIGHT 保持关闭。这是第五个"计数器变了、时间不变"的改动。r64 下仍有 55% 的片元 warp 停在最低档，可能是开关没覆盖的 frame shader（`panvk_vX_cmd_frame_shaders.c:253`）。
+  - **vulkan_tiles fetch32/samp32**（render_median，9 pass）：
+    - 1920×1280：我们 3.0–3.2 ms，原厂 2.75–2.9 ms。
+    - 3408×2272：我们 8.9–9.1 ms，原厂 7.5–7.7 ms。
+    - fetch 和 samp 差不多。fetch32 按 0/48/64 档：3.01–3.15 / 3.10–3.18 / 3.17–3.19 ms。
+  - **这组合成测试不能用来判断 shader 质量**（`tilescnt.sh`，600 pass）：每秒 FRAG_SHADER_THREADS 只有满屏应有的约 3%，TEX_FILT/线程约 3.4（shader 有 32 次采样），GPU 占空比约 17%。原厂几乎不写显存（L2_EXT_WRITE 0.5M 对 44M），应是每帧输出相同、被 CRC 跳过了写回。所以 texelFetch direct path 这条仍算未测；要重测得先改 fixture：全覆盖、不 LOAD、每 pass 输出不同，按线程数归一。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
