@@ -529,6 +529,19 @@ get_pan_image_props(const struct vk_image *image, enum pipe_format pfmt,
    };
 }
 
+/* PANVK_G2_CRC_BPP (debug.mesa.panvk.g2.crc.bpp), experiment, default 4: largest pixel size
+ * in bytes that still gets a CRC table. Upstream stops at 4; LOR's scene targets are
+ * RGBA16F (8 bytes), so they never get transaction elimination. Needs PANVK_G2_AFBC_CRC=1
+ * as well when the target is AFBC. */
+static unsigned
+panvk_g2_crc_bpp(void)
+{
+   static int bpp = -1;
+   if (bpp < 0)
+      bpp = CLAMP(debug_get_num_option("PANVK_G2_CRC_BPP", 4), 0, 16);
+   return bpp;
+}
+
 static bool
 panvk_should_checksum(struct panvk_image *image,
                       const VkImageCreateInfo *pCreateInfo)
@@ -573,7 +586,7 @@ panvk_should_checksum(struct panvk_image *image,
       select_plane_pfmt(image, image->vk.drm_format_mod, 0);
    unsigned bytes_per_pixel =
       MAX2(image->vk.samples, 1) * util_format_get_blocksize(pfmt);
-   return bytes_per_pixel <= 4;
+   return bytes_per_pixel <= panvk_g2_crc_bpp();
 }
 
 static VkResult
