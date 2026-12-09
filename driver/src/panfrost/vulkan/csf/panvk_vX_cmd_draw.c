@@ -3792,10 +3792,21 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 
    update_prims_generated_query(cmdbuf, &draw);
 
-   if (draw.indirect.buffer_dev_addr)
+   if (draw.indirect.buffer_dev_addr) {
       launch_indirect_draw(cmdbuf, &draw);
-   else
+
+      /* The per-draw loop leaves VERTEX_FAU and VERTEX_SRT past the last per-draw copy, and
+       * those copies hold the indirect draws' parameters, not the zero bases recorded for
+       * this draw. Without this a direct draw with the same state and zero bases would run
+       * with whatever follows the copies. */
+      if (shader_uses_sysval(vs, graphics, vs.first_vertex) ||
+          shader_uses_sysval(vs, graphics, vs.base_instance))
+         gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
+      if (cmdbuf->state.gfx.vs.desc_repeat_count)
+         gfx_state_set_dirty(cmdbuf, VB);
+   } else {
       launch_draw(cmdbuf, &draw);
+   }
 }
 
 VkResult

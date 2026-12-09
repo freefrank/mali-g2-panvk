@@ -1187,8 +1187,10 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
             signal_async = cs_defer(deps.g2_signal_defer_sb[i], SB_ID(DEFERRED_SYNC));
          assert(deps.src[i].wait_sb_mask || deps.g2_signal_defer_sb[i]);
 
-         /* The signal covers the waits it deferred. */
-         if (g2_plan.defer && cmdbuf->state.g2_lazy.mask[i])
+         /* The signal covers the waits it deferred, whichever switch deferred them: with
+          * PANVK_G2_LAZY_WAITS the plan does not defer, but waits from earlier barriers may
+          * still be pending, and whoever waits on this signal relies on them. */
+         if (cmdbuf->state.g2_lazy.mask[i])
             panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, i);
 #else
          assert(deps.src[i].wait_sb_mask);
