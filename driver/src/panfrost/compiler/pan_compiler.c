@@ -125,7 +125,8 @@ uint32_t
 pan_g2_compiler_key(void)
 {
    return MIN2(pan_g2_uniform_if_min(), 0xffff) |
-          (MIN2(pan_g2_bda_push(), 0xff) << 16);
+          (MIN2(pan_g2_bda_push(), 0xff) << 16) |
+          (MIN2(pan_g2_hoist(), 0xf) << 24);
 }
 
 const nir_shader_compiler_options *

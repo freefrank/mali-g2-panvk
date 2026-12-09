@@ -11,6 +11,7 @@
 #include "panfrost/compiler/pan_nir.h"
 #include "util/perf/cpu_trace.h"
 #include "util/u_debug.h"
+#include "util/u_dynarray.h"
 
 #include "panfrost/model/pan_model.h"
 #include "valhall/valhall.h"
@@ -305,6 +306,200 @@ pan_nir_keep_uniform_ifs(nir_shader *nir)
    return false;
 }
 
+/* PAN_G2_HOIST (default 0): bit 0 fragment shaders, bit 1 other stages. Uniform values computed
+ * inside ifs and loops (UBO and push constant loads whose sources are already in the start
+ * block or constants, ALU on such values) move to the end of the start block, so CSE can merge the
+ * copies. Lost Odyssey's post-processing shaders reload and convert the same UBO constants
+ * before each of their 32 texel fetches, every copy under its own small if, and the loads also
+ * keep those ifs from being flattened. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_hoist, "PAN_G2_HOIST", 0)
+
+unsigned
+pan_g2_hoist(void)
+{
+   return debug_get_option_g2_hoist();
+}
+
+static bool
+g2_hoist_src_ok(nir_src *src, void *data)
+{
+   nir_block *start = data;
+   nir_instr *def = nir_def_instr(src->ssa);
+
+   return def->type == nir_instr_type_load_const ||
+          (def->block == start && !src->ssa->divergent);
+}
+
+/* Constants are not hoisted on their own: merged into one value in the start block they would
+ * stay live in a register for the whole shader instead of being folded into each use. A hoisted
+ * instruction gets its own copy of the constants it reads. */
+static bool
+g2_hoist_copy_const(nir_src *src, void *data)
+{
+   nir_block *start = data;
+   nir_instr *def = nir_def_instr(src->ssa);
+
+   if (def->type == nir_instr_type_load_const && def->block != start) {
+      nir_instr *copy = nir_instr_clone(nir_cf_node_get_function(&start->cf_node)->function->shader,
+                                        def);
+      nir_instr_insert(nir_after_block_before_jump(start), copy);
+      nir_src_rewrite(src, &nir_instr_as_load_const(copy)->def);
+   }
+   return true;
+}
+
+static bool
+g2_hoistable(nir_instr *instr)
+{
+   switch (instr->type) {
+   case nir_instr_type_alu:
+      return !nir_instr_as_alu(instr)->def.divergent;
+   case nir_instr_type_intrinsic: {
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+
+      if (intr->intrinsic != nir_intrinsic_load_ubo &&
+          intr->intrinsic != nir_intrinsic_load_push_constant)
+         return false;
+      if (nir_intrinsic_has_access(intr) &&
+          (nir_intrinsic_access(intr) & ACCESS_VOLATILE))
+         return false;
+      return !intr->def.divergent;
+   }
+   default:
+      return false;
+   }
+}
+
+/* Sources are equal if they are the same value or constants with the same value: copies in
+ * different blocks read their own load_const. */
+static bool
+g2_hoist_src_equal(nir_src *a, nir_src *b)
+{
+   if (a->ssa == b->ssa)
+      return true;
+
+   nir_instr *x = nir_def_instr(a->ssa), *y = nir_def_instr(b->ssa);
+   if (x->type != nir_instr_type_load_const || y->type != nir_instr_type_load_const)
+      return false;
+
+   nir_load_const_instr *cx = nir_instr_as_load_const(x), *cy = nir_instr_as_load_const(y);
+   if (cx->def.bit_size != cy->def.bit_size || cx->def.num_components != cy->def.num_components)
+      return false;
+
+   for (unsigned i = 0; i < cx->def.num_components; i++) {
+      if (nir_const_value_as_uint(cx->value[i], cx->def.bit_size) !=
+          nir_const_value_as_uint(cy->value[i], cy->def.bit_size))
+         return false;
+   }
+   return true;
+}
+
+static bool
+g2_hoist_equal(nir_instr *a, nir_instr *b)
+{
+   if (a->type != b->type)
+      return false;
+
+   if (a->type == nir_instr_type_alu) {
+      nir_alu_instr *x = nir_instr_as_alu(a), *y = nir_instr_as_alu(b);
+
+      if (x->op != y->op || x->no_signed_wrap != y->no_signed_wrap ||
+          x->no_unsigned_wrap != y->no_unsigned_wrap || x->fp_math_ctrl != y->fp_math_ctrl ||
+          x->def.num_components != y->def.num_components || x->def.bit_size != y->def.bit_size)
+         return false;
+
+      for (unsigned i = 0; i < nir_op_infos[x->op].num_inputs; i++) {
+         if (!g2_hoist_src_equal(&x->src[i].src, &y->src[i].src) ||
+             memcmp(x->src[i].swizzle, y->src[i].swizzle, sizeof(x->src[i].swizzle)))
+            return false;
+      }
+      return true;
+   }
+
+   nir_intrinsic_instr *x = nir_instr_as_intrinsic(a), *y = nir_instr_as_intrinsic(b);
+   const nir_intrinsic_info *info = &nir_intrinsic_infos[x->intrinsic];
+
+   if (x->intrinsic != y->intrinsic || x->def.num_components != y->def.num_components ||
+       x->def.bit_size != y->def.bit_size ||
+       memcmp(x->const_index, y->const_index, info->num_indices * sizeof(x->const_index[0])))
+      return false;
+
+   for (unsigned i = 0; i < info->num_srcs; i++) {
+      if (!g2_hoist_src_equal(&x->src[i], &y->src[i]))
+         return false;
+   }
+   return true;
+}
+
+/* Only values computed at least twice move, so a value used once stays next to its use instead
+ * of holding a register across the shader. Moved copies are merged by CSE, which can make the
+ * next level of copies equal; repeat until nothing moves. */
+static bool
+pan_nir_hoist_uniform(nir_shader *nir)
+{
+   unsigned mask = pan_g2_hoist();
+   bool progress = false;
+
+   if (!(mask & (nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 2)))
+      return false;
+
+   nir_divergence_analysis(nir);
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_block *start = nir_start_block(impl);
+      bool moved;
+
+      do {
+         struct util_dynarray cands = UTIL_DYNARRAY_INIT;
+
+         moved = false;
+         nir_foreach_block(block, impl) {
+            if (block == start)
+               continue;
+
+            nir_foreach_instr(instr, block) {
+               if (g2_hoistable(instr) && nir_foreach_src(instr, g2_hoist_src_ok, start))
+                  util_dynarray_append(&cands, instr);
+            }
+         }
+
+         unsigned n = util_dynarray_num_elements(&cands, nir_instr *);
+         nir_instr **c = util_dynarray_begin(&cands);
+         bool *dup = calloc(n, sizeof(bool));
+
+         for (unsigned i = 0; i < n; i++) {
+            if (dup[i])
+               continue;
+            for (unsigned j = i + 1; j < n; j++) {
+               if (!dup[j] && g2_hoist_equal(c[i], c[j]))
+                  dup[i] = dup[j] = true;
+            }
+         }
+
+         for (unsigned i = 0; i < n; i++) {
+            if (!dup[i])
+               continue;
+            nir_foreach_src(c[i], g2_hoist_copy_const, start);
+            nir_instr_move(nir_after_block_before_jump(start), c[i]);
+            moved = true;
+         }
+
+         free(dup);
+         util_dynarray_fini(&cands);
+
+         if (moved) {
+            progress = true;
+            nir_progress(true, impl, nir_metadata_control_flow);
+            nir_opt_cse(nir);
+         }
+      } while (moved);
+   }
+
+   if (!progress)
+      nir_shader_preserve_all_metadata(nir);
+   return progress;
+}
+
 static void
 bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
 {
@@ -388,6 +583,8 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
                 const struct pan_shader_info *info)
 {
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
+   if (arch >= 15)
+      NIR_PASS(_, nir, pan_nir_hoist_uniform);
    bi_optimize_loop(nir, arch, false /* allow_copies */);
 
    NIR_PASS(_, nir, nir_opt_shrink_vectors, false);

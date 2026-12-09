@@ -4154,7 +4154,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(vk_image_view, c0v, c0 ? c0->imageView : VK_NULL_HANDLE);
       VK_FROM_HANDLE(vk_image_view, zv, z ? z->imageView : VK_NULL_HANDLE);
       panvk_g2_trace("pass %ux%u+%d+%d layers=%u colors=%u c0load=%d c0store=%d c0res=%d "
-                     "z=%u zload=%d zstore=%d flags=%#x c0fmt=%d c0s=%u zfmt=%d",
+                     "z=%u zload=%d zstore=%d flags=%#x c0fmt=%d c0s=%u zfmt=%d c0afbc=%d c0usage=%#x",
                      pRenderingInfo->renderArea.extent.width,
                      pRenderingInfo->renderArea.extent.height,
                      pRenderingInfo->renderArea.offset.x, pRenderingInfo->renderArea.offset.y,
@@ -4163,7 +4163,9 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                      c0 ? (int)c0->resolveMode : -1, z && z->imageView != VK_NULL_HANDLE,
                      z ? (int)z->loadOp : -1, z ? (int)z->storeOp : -1,
                      pRenderingInfo->flags, c0v ? (int)c0v->format : -1,
-                     c0v ? (unsigned)c0v->image->samples : 0, zv ? (int)zv->format : -1);
+                     c0v ? (unsigned)c0v->image->samples : 0, zv ? (int)zv->format : -1,
+                     c0v ? (int)drm_is_afbc(c0v->image->drm_format_mod) : -1,
+                     c0v ? (unsigned)c0v->image->usage : 0);
    }
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
