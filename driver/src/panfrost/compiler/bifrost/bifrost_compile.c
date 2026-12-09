@@ -4638,11 +4638,16 @@ bi_compile_variant_nir(nir_shader *nir,
    return ctx;
 }
 
+/* gcm_nir (PAN_G2_GCM_VN bit 2): the same shader with value numbering turned on in global code
+ * motion, or NULL. Merging equal values from sibling blocks makes them live across more of the
+ * shader, which on some shaders costs a register step or new spills, so both are compiled and
+ * the value-numbered one is kept only when it is at least 5% smaller and costs nothing in
+ * registers. */
 void
-bi_compile_variant(nir_shader *nir,
-                   const struct pan_compile_inputs *inputs,
-                   struct util_dynarray *binary, struct pan_shader_info *info,
-                   enum bi_idvs_mode idvs)
+bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir,
+                       const struct pan_compile_inputs *inputs,
+                       struct util_dynarray *binary, struct pan_shader_info *info,
+                       enum bi_idvs_mode idvs)
 {
    unsigned offset = binary->size;
 
@@ -4671,6 +4676,42 @@ bi_compile_variant(nir_shader *nir,
       *info = info_before;
       binary->size = offset;
       ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, 0, 0, 0);
+   }
+
+   /* No higher register step, no more spill and fill instructions, no more TLS. */
+   if (gcm_nir && !ctx->g2_lcra_gave_up) {
+      const size_t end = binary->size;
+      void *first = malloc(end - offset);
+      bool keep = false;
+
+      if (first) {
+         memcpy(first, (const uint8_t *)binary->data + offset, end - offset);
+         struct pan_shader_info info_first = *info;
+         struct pan_stats stats_first = *stats;
+         *info = info_before;
+         binary->size = offset;
+         bi_context *other =
+            bi_compile_variant_nir(gcm_nir, inputs, binary, info, stats, idvs,
+                                   ctx->g2_sched_mode, ctx->g2_ssa_slack,
+                                   ctx->g2_ssa_slack ? 4 : 0, 0);
+         keep = !other->g2_lcra_gave_up &&
+                other->spills + other->fills <= ctx->spills + ctx->fills &&
+                other->info.work_reg_count <= ctx->info.work_reg_count &&
+                other->info.tls_size <= ctx->info.tls_size &&
+                (binary->size - offset) * 20 <= (end - offset) * 19;
+         if (keep) {
+            ralloc_free(ctx);
+            ctx = other;
+            nir = gcm_nir;
+         } else {
+            ralloc_free(other);
+            *info = info_first;
+            *stats = stats_first;
+            binary->size = offset;
+            memcpy(util_dynarray_grow_bytes(binary, 1, end - offset), first, end - offset);
+         }
+         free(first);
+      }
    }
 
    /* A shader that spills is compiled a second time with the other pre-RA schedules as
@@ -4842,6 +4883,15 @@ bi_compile_variant(nir_shader *nir,
    }
 
    ralloc_free(ctx);
+}
+
+void
+bi_compile_variant(nir_shader *nir,
+                   const struct pan_compile_inputs *inputs,
+                   struct util_dynarray *binary, struct pan_shader_info *info,
+                   enum bi_idvs_mode idvs)
+{
+   bi_compile_variant_gcm(nir, NULL, inputs, binary, info, idvs);
 }
 
 /* Find all predecessors of b that are dominated by b. */

@@ -133,7 +133,9 @@ pan_g2_link_vary(void)
 
 /* PAN_G2_GCM_VN (debug.mesa.pan.g2.gcm.vn), experiment, default 0: turn on value numbering in
  * the global code motion that bi_optimize_late runs on v15. Bit 0 fragment shaders, bit 1
- * other stages. Copies of the same value in sibling blocks are merged at
+ * other stages, always. Bit 2 (without bit 0): fragment shaders are compiled both ways and the
+ * value-numbered one is kept only when it is smaller and needs no more registers or spills
+ * (bi_compile_variant). Copies of the same value in sibling blocks are merged at
  * the nearest block that dominates all of them, so invocations that leave before that block do
  * not pay for it. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_gcm_vn, "PAN_G2_GCM_VN", 0)
@@ -142,6 +144,27 @@ unsigned
 pan_g2_gcm_vn(void)
 {
    return debug_get_option_g2_gcm_vn();
+}
+
+/* PAN_G2_SELECT_LIMIT=N (debug.mesa.pan.g2.select.limit), experiment, default 0: on v15, an if
+ * in a fragment shader is flattened into selects only when its branches hold at most N
+ * instructions, instead of 64. Flattening makes every invocation run both sides. 64 comes from
+ * Bifrost, where a branch ends a clause; a Valhall branch is one instruction. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_select_limit, "PAN_G2_SELECT_LIMIT", 0)
+
+unsigned
+pan_g2_select_limit(void)
+{
+   return debug_get_option_g2_select_limit();
+}
+
+/* The limit nir_opt_peephole_select gets for this shader. */
+unsigned
+pan_nir_select_limit(const nir_shader *nir, unsigned arch)
+{
+   const unsigned limit = pan_g2_select_limit();
+
+   return (limit && arch >= 15 && nir->info.stage == MESA_SHADER_FRAGMENT) ? limit : 64;
 }
 
 uint32_t
@@ -154,6 +177,7 @@ pan_g2_compiler_key(void)
       pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
       pan_g2_fuse_csel(),      pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
+      pan_g2_select_limit(),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }

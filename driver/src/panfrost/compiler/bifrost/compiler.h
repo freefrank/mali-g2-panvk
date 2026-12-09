@@ -1822,6 +1822,10 @@ void bi_compile_variant(nir_shader *nir,
                    const struct pan_compile_inputs *inputs,
                    struct util_dynarray *binary, struct pan_shader_info *info,
                    enum bi_idvs_mode idvs);
+void bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir,
+                            const struct pan_compile_inputs *inputs,
+                            struct util_dynarray *binary,
+                            struct pan_shader_info *info, enum bi_idvs_mode idvs);
 
 struct bi_packed_tuple {
    uint64_t lo;

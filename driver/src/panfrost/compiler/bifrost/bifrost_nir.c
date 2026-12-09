@@ -535,7 +535,7 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
 
       pan_nir_keep_uniform_ifs(nir);
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
+         .limit = pan_nir_select_limit(nir, arch),
          .expensive_alu_ok = true,
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select,
@@ -630,12 +630,19 @@ bi_optimize_late(nir_shader *nir, unsigned arch,
    /* This opt currently helps on Bifrost but not Valhall */
    if (arch < 9)
       NIR_PASS(_, nir, bifrost_nir_opt_boolean_bitwise);
+}
 
-   /* Hoist loop-invariant code out of loops. With PAN_G2_GCM_VN, also merge equal values
-    * computed in sibling blocks at the nearest block that dominates them. */
-   NIR_PASS(_, nir, nir_opt_gcm,
-            arch >= 15 &&
-               (pan_g2_gcm_vn() & (nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 2)));
+/* The rest of the late optimizations, from global code motion on. With value_number, equal
+ * values computed in sibling blocks are also merged at the nearest block that dominates them.
+ * This has to run before booleans are lowered to their bit size: the loop analysis global code
+ * motion asks for does not know the lowered comparisons. */
+static void
+bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
+{
+   bool late_algebraic = false;
+
+   /* Hoist loop-invariant code out of loops */
+   NIR_PASS(_, nir, nir_opt_gcm, value_number);
    NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, pan_nir_lower_bool_to_bitsize);
@@ -1750,6 +1757,31 @@ kraid_compile_variant(nir_shader *nir,
    ralloc_free(clone);
 }
 
+/* Lower constants to scalar but then immediately fold so we get minimum-
+ * width vectors instead of scalars
+ */
+static void
+bi_scalarize_consts_and_phis(nir_shader *nir, unsigned arch)
+{
+   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
+   NIR_PASS(_, nir, nir_opt_constant_folding);
+   NIR_PASS(_, nir, nir_lower_phis_to_scalar, bi_vectorize_filter, &arch);
+   NIR_PASS(_, nir, nir_opt_copy_prop);
+   NIR_PASS(_, nir, nir_opt_dce);
+}
+
+static unsigned
+bi_count_nir_instrs(nir_shader *nir)
+{
+   unsigned count = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      nir_foreach_block(block, impl)
+         count += exec_list_length(&block->instr_list);
+   }
+   return count;
+}
+
 void
 bifrost_compile_shader_nir(nir_shader *nir,
                            const struct pan_compile_inputs *inputs,
@@ -1771,14 +1803,30 @@ bifrost_compile_shader_nir(nir_shader *nir,
 
    bi_optimize_late(nir, arch, info);
 
-   /* Lower constants to scalar but then immediately fold so we get minimum-
-    * width vectors instead of scalars
-    */
-   NIR_PASS(_, nir, nir_lower_load_const_to_scalar);
-   NIR_PASS(_, nir, nir_opt_constant_folding);
-   NIR_PASS(_, nir, nir_lower_phis_to_scalar, bi_vectorize_filter, &arch);
-   NIR_PASS(_, nir, nir_opt_copy_prop);
-   NIR_PASS(_, nir, nir_opt_dce);
+   /* PAN_G2_GCM_VN: bit 0 (fragment) and bit 1 (other stages) turn value numbering on for every
+    * shader. Bit 2 without bit 0 prepares a value-numbered copy of a fragment shader next to the
+    * normal one and lets bi_compile_variant_gcm pick; the copy is dropped here already when
+    * value numbering removes less than 5% of the NIR instructions. */
+   const unsigned gcm_vn = arch >= 15 ? pan_g2_gcm_vn() : 0;
+   const bool is_fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+   const bool force_vn = gcm_vn & (is_fs ? 1 : 2);
+   nir_shader *gcm_nir = NULL;
+
+   if (!force_vn && (gcm_vn & 4) && is_fs && !inputs->is_blend && !bi_use_kraid(nir, arch))
+      gcm_nir = nir_shader_clone(NULL, nir);
+
+   bi_optimize_late_gcm(nir, arch, force_vn);
+   bi_scalarize_consts_and_phis(nir, arch);
+
+   if (gcm_nir) {
+      bi_optimize_late_gcm(gcm_nir, arch, true);
+      bi_scalarize_consts_and_phis(gcm_nir, arch);
+
+      if (bi_count_nir_instrs(gcm_nir) * 20 > bi_count_nir_instrs(nir) * 19) {
+         ralloc_free(gcm_nir);
+         gcm_nir = NULL;
+      }
+   }
 
    info->tls_size = nir->scratch_size;
    info->stage = nir->info.stage;
@@ -1814,7 +1862,7 @@ bifrost_compile_shader_nir(nir_shader *nir,
          bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING);
       }
    } else {
-      bi_compile_variant(nir, inputs, binary, info, BI_IDVS_NONE);
+      bi_compile_variant_gcm(nir, gcm_nir, inputs, binary, info, BI_IDVS_NONE);
    }
 
    /* Based on the provided info, dump the binary/-ies. */
@@ -1833,4 +1881,5 @@ bifrost_compile_shader_nir(nir_shader *nir,
    }
 
    info->ubo_mask &= (1 << nir->info.num_ubos) - 1;
+   ralloc_free(gcm_nir);
 }

@@ -243,6 +243,8 @@ bool pan_g2_fuse_csel(void);
 bool pan_g2_preload_direct(void);
 unsigned pan_g2_link_vary(void);
 unsigned pan_g2_gcm_vn(void);
+unsigned pan_g2_select_limit(void);
+unsigned pan_nir_select_limit(const nir_shader *nir, unsigned arch);
 bool pan_nir_keep_uniform_ifs(nir_shader *nir);
 
 bool pan_nir_lower_vertex_id(nir_shader *shader);
