@@ -275,6 +275,58 @@ Policy marker: biblioklept
 - **r64 下 55% 的低档 warp** 是 frame shader（预载），`panvk_vX_cmd_frame_shaders.c:250-254` 是唯一没被 `PANVK_G2_FS_REGS_MIN` 覆盖的片元 SPD。约等于每帧 1.2 亿预载像素，但 ZS_PRELOAD=1 去掉这部分 quad 后时间不变。
 - **`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS`**：fetch32 合成里两个驱动都是 0，所以不是 texelFetch 编码造成的；要看慢 pass 的输入纹理是线性还是 u-interleaved。
 
+## 2.18 2026-12-09 离线审计：对照上游 panvk、逻辑检查、理论优化（全部未上平板）
+
+**这一节的改动都只做过编译和主机 replay，没有在平板上跑过。** 平板回来先做本节末尾的检查单。
+
+- **上游对照**：导入点约为上游 `3e7b0b6313`（2026-10-16），对照到 `65315b5`（2026-12-09），其间 264 个提交改 `src/panfrost`。克隆在 WSL `/root/mesa-upstream`，`tools/work/upstream/show.sh <hash>` 导出单个提交。
+  - 上游的新默认编译器 Kraid（Rust）不支持 arch ≥ 15，Android 构建也没有 Rust。结论：按需把单个 pass 移到我们的 C 后端。
+  - 上游没有我们缺的热路径优化；屏障、同步方面我们的开关比上游多。
+  - 已移植（默认生效）：
+    - `37a0836` 编译器 5 个：`45ea3ed8c`、`763ae2afa`、`4be8828ef`（helper 分析）、`ea40598a6`、`13ebbc00a`。**更正**：提交说明写 replay 输出不变，实际 fs-8、fs-23、fs-28 里部分 `TEX_SINGLE` 多了 `.skip`，这是 helper 依赖修正的预期结果。
+    - `32100ca` panvk 12 个：`ec7b2f322`、`75217eabf`、`0a65740a9`、`e90d50892`、`c1584b1bb`、`0ac3efa9f`、`c309b6126`、`fc930002f`、`087e1fe4e`、`25e1e2397`、`a2de3317a`、`13835ddc2`。
+    - `151c40e`：`aa0c65155`（fpow 常数指数）、`1fe05a796`（向量化前 CSE）、`bf4721021`。
+  - 没移植：`141f953e8`（tiler OOM 时保留 FBD，依赖 `34ce9f05b`）、`63454ef4e`（inline uniform block 跨 binding）、`764198392`/`8222022a7`（maxUniformBufferRange 2 GiB，原厂也报 2 GiB）、`332f1a891`（blend shader 的 sample_id）、`a0d593804`（compute max_threads；`STATUS-2026-10.md:506` 记过相关闪退，不能默认开）。
+- **导入方改动**（第三方移植相对上游基线）：号称的“更快 draw”只编进 JM（v9）路径，v15 不走；BC 纹理模拟在 arch > 7 上不启用。v15 默认路径上没发现确定的 bug。
+- **逻辑检查，已修**：编译器缓存 key 漏了 `PAN_G2_RESCHED`、`PAN_G2_SSA_SLACK` 且截断（`151c40e`）；`maxGeometryShaderInvocations` 在不支持几何着色器时报 1，改成 0。
+- **逻辑检查，没修，记录在案**：
+  - `panvk_DestroyImage` → `pan_kmod_kbase_csf_wait_idle`（`panvk_image.c:980`、`kbase_kmod.c:2990`）没有超时。
+  - `kbase_kmod.c:2647` 和 `kbase_import_dmabuf`（`:840-856`）的错误路径有泄漏。
+  - `MAX_INFLIGHT` 的等待不看超时返回值（`gpu_queue.c:1753`）。
+  - SHARED_SB：计数器溢出（和 QUIET_SKIP 位 1 一起）、出错不上报（会卡住而不是 DEVICE_LOST）、tiler OOM 时卡在 `SHARED_SB_DEC`。
+  - IRD=11 是整个 job 放宽还是按区域放宽，没测过；导入的 dma-buf 没有 CPU cache 同步。
+  - kbase 每次提交开头的 flush 去掉后（`39fd585`）理论上有竞争：一个环跑完 N 立即开始 N+1，另一个环还在跑 N，只剩提交结束时的 clean+invalidate。要两帧共用同一个 64 字节行才会出错（UBO 最小对齐 16）。当时去掉是实测的收益，panthor 也不做，保持现状。
+  - `PAN_G2_HOIST`（默认关）把 `if` 里的 `load_ubo` 提到入口块时只查 `ACCESS_VOLATILE`，没查能否推测执行；v9+ 上描述符读取也是 `load_ubo`，`if (i < count) x = ubos[i]` 提出来后越界下标也会读。要用就先改成只提 push constant 和常量偏移的读取。
+  - `v15_encode` 生成器遇到 v14 有而 v15 没有的字段时直接丢掉，不报错。
+  - 小开销：`g2_emit_ird_state`（`cmd_draw.c:4761`）每个 pass 发 11 条 MOVE + FLAGS_3；kbase 事件线程每 2 ms 一次 dup/close（`kbase_kmod.c:2491`）；`bi_pressure_schedule.c:500`、`bi_ra.c:1538,1607` 每次编译都 `getenv`；只换 vertex buffer 也会连带重建片元的 driver set 和资源表（`csf/panvk_vX_cmd_draw.c:454`、`:608`，上游也这样，只费 CPU）。
+  - 潜在问题：blend shader 从 r29（v14 的 r61）读 sample ID，但片元 shader 的寄存器分配没有保留它，寄存器用满时会被覆盖。`PAN_G2_PRELOAD_DIRECT` 模式下改成保留。
+- **未测的性能线索**（都要平板）：
+  - 交换链和 AHB 图像被强制 linear（`panvk_android.c:430-448`、`panvk_physical_device.c:561-563` 加 `NO_AFBC`），3408×2272 的写侧停顿 pass 正是这个目标。导入方是为 Exynos、联发科的 gralloc 加的，没在 XRing 上验证过。做法：开关下去掉 `NO_AFBC`，用 IMapper4 元数据确认布局和我们的 16×16 YTR SPARSE 一致才导入，否则退回 linear。
+  - 深度/模板带 mip 或数组时不用 AFBC（`panvk_image.c:241`），来自早期调通阶段，没有记录原因。
+  - tiler hierarchy mask 写 0（上游注释说硬件会当成 0xAC，和原厂值相同，v15 未验证）。
+- **原厂 shader 当对照**：`tools/v15_trace_shaders.py` 在 `libtrace_ioctl` 抓包（`tools/work/tr-vendor`、`vendor-snap`）里找 v15 shader 代码并用 `isa-v15.xml` 解码，共 52 个 shader、2896 条指令（样本小，以内部和 compute shader 为主）。看到的：
+  - 片元 shader 开头没有搬寄存器的 MOV，第一条指令直接读 r2（位置）；`BLEND` 的覆盖率操作数是 r0，颜色放在 r2 或 r4 开始的寄存器。
+  - `CSEL.u32` 带 gt、lt 条件的有 245 条（共 346 条 CSEL），原厂把整数比较并进了 CSEL；样本里没有 `CSEL.f32`。
+  - 698 条读 FAU 的非消息指令里，没有一条读两个 uniform 槽，也没有零加两个 FAU 字。
+- **`PAN_G2_PRELOAD_DIRECT`（默认 0，进编译器 key）**：v15 把片元输入放在 r0–r4（覆盖率、sample、位置、图元标志、帧参数）。我们沿用 v14 的寄存器号（v15 上是 r26–r30），每个片元 shader 开头用 2–3 条 MOV 搬过去（LOR 50 个片元 shader：40 个 2 条，10 个 3 条）。
+  - 账：指令按 warp 发射，我们每帧 13.6 M 个片元 warp，开头的 MOV 就是 27–41 M 条 CVT，占我们 CVT 的 14–21%（191.6 M），占和原厂 CVT 差距（114.5 M）的 24–36%。frame shader（预载）很短，占比更高：原厂的预载 shader 是 4 条指令。
+  - 实现：`bi_preload_reg` 在 v15 上直接返回 r0–r4；blend shader 的颜色输入挪到 r8–r11 / r12–r15；blend shader 不写 r0、r1；片元 shader 全程保留 r1，`BLEND` 的覆盖率固定在 r0；打包时不再发开头的 MOV。SPD 的预载掩码不变。
+  - 主机 replay（50 个 LOR 片元 shader）：全部编过；解码后 `ATEST` 读写 r0，`BLEND` 覆盖率 r0、颜色 r8，形式和原厂一致。静态指令数 106768 → 106797：开头少 110 条，别处多出一些 MOV；fs-12 因为少一个寄存器多溢出了 252 条（去掉 r1 保留就没有）。32/48/64 档 0/9/41 → 1/6/43。每个 warp 必走的是开头那几条，多出来的 MOV 是否在常走路径上要平板测。
+  - blend shader 这一侧主机上测不到，只能上平板（logic op、MSAA 加 blend shader、多 RT）。
+- **`PAN_G2_FUSE_CSEL`（默认 0，进编译器 key）**：`m = FCMP/ICMP(a, b)`、`d = CSEL.eq(m, 0, x, y)` 且 m 只用一次时并成 `d = CSEL.cmp(a, b, y, x)`（`va_fuse_cmp_csel`）。
+  - 50 个片元 shader 静态指令 107216 → 87520（−18.4%），47 个有变化；但两类慢 pass 用的 fs-1、fs-2、fs-3、fs-4 几乎不变（fs-1 −0.7%，其余 0），fs-30 −18%、fs-12 −13%。48 档的 shader 9 → 5（升到 64 档，按 2.16 档位不影响时间）。融合后一条 CSEL 要读三个 FAU 字的情况多出 3179 处，各补一条 MOV（已算在上面的数里）。
+  - `CSEL.f32` 默认输出里从没出现过，v15 上没跑过。`test_v15_encode.py` 加了 f32/s32/u32 × 6 种条件的编码测试，和 `isa-v15.xml` 一致；能不能在硬件上跑要平板确认。
+- **FAU 规则（结论：不做）**：
+  - 上游 Kraid 说 v14 起一条指令可以读两个 uniform 槽。给校验器加开关后，50 个 shader 只少 4 处修补，其余完全一样，开关已删。原因是 `2d693c0` 已经把同一条指令的常量放进同一个槽。
+  - 真正在起作用的是“零也占一个 FAU 字”：3245 处修补（合并后约 1663 条 `MOV`）都是零加另外两个字。Kraid 说 v12 起零不占，但原厂样本里没有这种指令，v15 上没有证据。
+- **平板回来后的检查单**（按顺序）：
+  1. 正确性回归：`fb1741a` 对当前 HEAD（17 个上游修复加 3 个移植默认生效）。先跑 36 项回归，再进 LOR、TOTK 看画面。
+  2. `PAN_G2_PRELOAD_DIRECT=1`：回归、`MALI_G2_TEST_LOGIC_OP=1 vulkan_draw`（blend shader）、MSAA、多 RT、alpha test（discard），再测 LOR 帧率和每帧 `EXEC_INSTR_CVT`。
+  3. `PAN_G2_FUSE_CSEL=1`：回归加 LOR 画面，先确认 `CSEL.f32` 结果对，再看计数器。
+  4. 交换链去掉 `NO_AFBC`（先写开关）；或先做 RT_NOWRITE 测量把着色和写回分开。
+  5. IRD 乒乓测试（渐变加 `1-uv` 采样，3 个 pass 来回，对 IRD=3）；SHARED_SB（`PANVK_G2_TILER_MAX_CHUNKS=8`，300 个以上无屏障 pass）。
+  6. 2.17 的未测差异清单（Texel interleave、颜色预载 kill 模式、dithering）；fs-1、fs-3 的实际 UBO 值。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -293,6 +345,7 @@ Policy marker: biblioklept
 ## 4. 下一步
 
 （2026-12-09 更新。HSR A/B 已做，结果为负，见 2.2。）
+0. 平板测试暂停期间做了离线审计，平板回来先按 2.18 末尾的检查单走。
 1. LOR 多出来的 quad、片元线程和 late-ZS 已查明是深度预载（2.12），常量读取用 FAU 预载对齐（2.13），两者帧率都不变。片元侧剩下的是每线程指令 2 倍（CVT、SFU）。先确认 LOR 全屏时 Wallpaper Engine 的后台负载是否还在：在的话，2.12 里原厂对我们的每帧比值要先减基线再看。
 2. tile 数多 1.5 倍的来源是 tile buffer 预算（RGBA16F 2048 px 对原厂 4096 px），64 KiB 可以对齐，但时间不变（2.14）。下一步按敏感度找瓶颈：只改我们自己的配置（频率、开关），看每帧 ITER_FRAG_ACTIVE、GPU_ACTIVE 怎么变，不再按原厂比值挑目标。
 3. GPU 空闲约 30%（在途数 1，不调）；可以看能否缩短提交之间 CPU 的时间。
@@ -334,6 +387,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |
 | `PANVK_G2_FS_REGS_MIN` | **只测量**：片元 SPD 声明的寄存器数至少为该值（只往上取整），同一个二进制按更低占用率跑。见 2.16 |
 | `PAN_G2_RA_TIGHT` | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。见 2.16 |
+| `PAN_G2_PRELOAD_DIRECT` | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。未上平板。见 2.18 |
+| `PAN_G2_FUSE_CSEL` | 只用一次的比较并进 CSEL，进编译器 key。未上平板。见 2.18 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 

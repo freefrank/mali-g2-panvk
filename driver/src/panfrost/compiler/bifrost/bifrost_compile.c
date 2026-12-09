@@ -4247,6 +4247,28 @@ pan_g2_resched(void)
 
 DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
 
+/* PAN_G2_FUSE_CSEL=1 (default 0): fold a single-use compare into the CSEL that tests its
+ * result against zero (see va_fuse_cmp_csel). */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_fuse_csel, "PAN_G2_FUSE_CSEL", false)
+
+bool
+pan_g2_fuse_csel(void)
+{
+   return debug_get_option_g2_fuse_csel();
+}
+
+/* PAN_G2_PRELOAD_DIRECT=1 (default 0): v15 fragment shaders read their inputs from r0-r4,
+ * where the hardware puts them, instead of copying them to r26-r30 first (two or three
+ * moves at the top of every fragment shader). Fragment and blend shaders must agree, so
+ * this is one switch for the whole process. See bi_preload_reg. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_preload_direct, "PAN_G2_PRELOAD_DIRECT", false)
+
+bool
+pan_g2_preload_direct(void)
+{
+   return debug_get_option_g2_preload_direct();
+}
+
 /* PAN_G2_RA_TIGHT=N (default 0): a fragment shader above 32 registers is also compiled with the
  * other pre-RA schedule, keeping whichever needs fewer registers. Then a shader whose register
  * demand is at most N above

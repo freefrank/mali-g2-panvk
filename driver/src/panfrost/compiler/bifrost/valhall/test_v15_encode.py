@@ -60,6 +60,30 @@ class EncoderTest(unittest.TestCase):
                     fields['src1'] = 448
                     self.assertEqual(result.value, self.new.encode('FADD', variant, **fields))
 
+    def test_conditional_select_compares(self):
+        # CSEL doing the comparison itself (PAN_G2_FUSE_CSEL): every data type and condition
+        # keeps its condition code and its four sources.
+        def moved(source):
+            return (0, 128, 256, 448)[source >> 6] + (source & 63)
+
+        for variant, cmpf, sources in itertools.product(
+                ['f32', 's32', 'u32'], ['eq', 'gt', 'ge', 'ne', 'lt', 'le'],
+                [(1, 2, 3, 4), (101, 192, 37, 5), (9, 133, 132, 70), (192, 8, 192, 9)]):
+            fields = {'cmpf': cmpf, 'dest_register_index': 37, 'dest_width': 'none',
+                      'flow': 'none', 'fau_page_index': 0}
+            fields.update({f'src{i}': source for i, source in enumerate(sources)})
+            old = self.old.encode('CSEL', variant, **fields)
+            result = ctypes.c_uint64()
+            with self.subTest(variant=variant, cmpf=cmpf, sources=sources):
+                self.assertTrue(self.encode(old, ctypes.byref(result)))
+                fields.update({f'src{i}': moved(source) for i, source in enumerate(sources)})
+                self.assertEqual(result.value, self.new.encode('CSEL', variant, **fields))
+                entry, decoded = self.new.decode(result.value)
+                self.assertEqual((entry.get('name'), entry.get('variant')), ('CSEL', variant))
+                self.assertEqual(decoded['cmpf'], self.new.enums['cmpf_m'][cmpf])
+                self.assertEqual([decoded[f'src{i}'] for i in range(4)],
+                                 [moved(source) for source in sources])
+
     def test_uniform_sources_past_first_page(self):
         for index in [0, 1, 31, 32, 63, 64, 65, 84, 91, 127]:
             for name, variant in [('MOV', 'i32'), ('FADD', 'f32')]:

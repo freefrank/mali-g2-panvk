@@ -1261,9 +1261,43 @@ bi_preload_reg_legacy(enum bi_preload val, unsigned arch)
    UNREACHABLE("Non-handled BI_PRELOAD");
 }
 
+/* PAN_G2_PRELOAD_DIRECT (bifrost_compile.c) */
+bool pan_g2_preload_direct(void);
+
 static inline unsigned
 bi_preload_reg(enum bi_preload val, unsigned arch)
 {
+   /* v15 hands fragment shaders their inputs in r0-r4. With PAN_G2_PRELOAD_DIRECT they
+    * are used where they arrive, and the blend shader ABI moves out of their way. */
+   if (arch >= 15 && pan_g2_preload_direct()) {
+      switch (val) {
+      case BI_PRELOAD_CUMULATIVE_COVERAGE:
+         return 0;
+      case BI_PRELOAD_RASTERIZER_COVERAGE:
+      case BI_PRELOAD_SAMPLE_ID:
+      case BI_PRELOAD_CENTROID_ID:
+         return 1;
+      case BI_PRELOAD_POSITION_XY:
+         return 2;
+      case BI_PRELOAD_PRIMITIVE_FLAGS:
+         return 3;
+      case BI_PRELOAD_FRAME_ARG_LO:
+         return 4;
+      case BI_PRELOAD_BLEND_SRC0_C0:
+      case BI_PRELOAD_BLEND_SRC0_C1:
+      case BI_PRELOAD_BLEND_SRC0_C2:
+      case BI_PRELOAD_BLEND_SRC0_C3:
+         return 8 + (val - BI_PRELOAD_BLEND_SRC0_C0);
+      case BI_PRELOAD_BLEND_SRC1_C0:
+      case BI_PRELOAD_BLEND_SRC1_C1:
+      case BI_PRELOAD_BLEND_SRC1_C2:
+      case BI_PRELOAD_BLEND_SRC1_C3:
+         return 12 + (val - BI_PRELOAD_BLEND_SRC1_C0);
+      default:
+         break;
+      }
+   }
+
    unsigned reg = bi_preload_reg_legacy(val, arch);
    return (arch >= 15 && reg >= 48) ? reg - 32 : reg;
 }

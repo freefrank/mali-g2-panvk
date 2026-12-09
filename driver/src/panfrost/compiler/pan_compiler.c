@@ -131,6 +131,7 @@ pan_g2_compiler_key(void)
    const uint32_t vals[] = {
       pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
+      pan_g2_fuse_csel(),      pan_g2_preload_direct(),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }

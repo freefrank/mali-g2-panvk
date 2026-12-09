@@ -484,6 +484,11 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
             BITFIELD64_MASK(16) |
             BITFIELD64_BIT(bi_preload_reg(BI_PRELOAD_BLEND_LINK, arch));
 
+         /* With PAN_G2_PRELOAD_DIRECT the coverage and sample registers are r0 and r1,
+          * and blend shaders leave them alone (see bi_allocate_registers). */
+         if (arch >= 15 && pan_g2_preload_direct())
+            clobber &= ~BITFIELD64_MASK(2);
+
          for (unsigned i = 0; i < node_count; ++i) {
             if (live[i])
                l->affinity[i] &= ~clobber;
@@ -531,6 +536,16 @@ bi_allocate_registers(bi_context *ctx, bool *success, unsigned reg_limit)
       : ctx->arch >= 15     ? BITFIELD64_MASK(32)
                   : (BITFIELD64_MASK(16) | (BITFIELD64_MASK(16) << 48));
 
+   /* PAN_G2_PRELOAD_DIRECT: a blend shader may run after any BLEND and reads the coverage
+    * from r0 and the sample ID from r1. Blend shaders never write either, and fragment
+    * shaders keep r1 for the whole shader. r0 is held by the coverage value, which is
+    * pinned there below. */
+   const bool g2_direct = ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+                          pan_g2_preload_direct();
+   if (g2_direct)
+      default_affinity &= ctx->inputs->is_blend ? ~BITFIELD64_MASK(2)
+                                                : ~BITFIELD64_BIT(1);
+
    /* To test spilling, mimic a small register file */
    if (bifrost_debug & BIFROST_DBG_SPILL && !ctx->inputs->is_blend && (bifrost_debug & BIFROST_DBG_NOSSARA))
       default_affinity &= BITFIELD64_MASK(48) << 8;
@@ -545,6 +560,11 @@ bi_allocate_registers(bi_context *ctx, bool *success, unsigned reg_limit)
          assert(bi_is_ssa(ins->src[0]));
          l->solutions[ins->src[0].value] =
             bi_preload_reg(BI_PRELOAD_BLEND_SRC0_C0, ctx->arch);
+
+         /* The blend shader finds the coverage in r0 */
+         if (g2_direct && bi_is_ssa(ins->src[1]))
+            l->solutions[ins->src[1].value] =
+               bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch);
 
          /* Dual source blend input in blend_src1_c0 through c3 */
          if (bi_is_ssa(ins->src[4]))

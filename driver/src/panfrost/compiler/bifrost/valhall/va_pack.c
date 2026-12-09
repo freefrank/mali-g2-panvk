@@ -1262,6 +1262,10 @@ va_v15_preload_reg(mesa_shader_stage stage, unsigned reg)
       default: UNREACHABLE("Unvalidated v15 vertex preload");
       }
    }
+   if (stage == MESA_SHADER_FRAGMENT && pan_g2_preload_direct()) {
+      assert(reg - 32 < 5);
+      return reg - 32;
+   }
    if (stage == MESA_SHADER_FRAGMENT) {
       switch (reg) {
       case 58: return 3;
@@ -1283,7 +1287,8 @@ va_v15_preload_regs(mesa_shader_stage stage)
    if (stage == MESA_SHADER_VERTEX)
       return BITFIELD64_RANGE(59 - 32, 4);
    if (stage == MESA_SHADER_FRAGMENT)
-      return BITFIELD64_RANGE(58 - 32, 5);
+      return pan_g2_preload_direct() ? BITFIELD64_MASK(5)
+                                     : BITFIELD64_RANGE(58 - 32, 5);
    return 0;
 }
 
@@ -1303,7 +1308,9 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
    unsigned orig_size = emission->size;
    unsigned preload_instrs = 0;
 
-   if (ctx->arch == 15 && !ctx->inputs->is_blend) {
+   /* With PAN_G2_PRELOAD_DIRECT fragment shaders read r0-r4 in place: no moves. */
+   if (ctx->arch == 15 && !ctx->inputs->is_blend &&
+       !(ctx->stage == MESA_SHADER_FRAGMENT && pan_g2_preload_direct())) {
       const bi_block *first = list_first_entry(&ctx->blocks, bi_block, link);
       uint64_t preload = first->reg_live_in;
       if (ctx->stage == MESA_SHADER_FRAGMENT)

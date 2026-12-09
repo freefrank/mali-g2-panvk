@@ -5,6 +5,7 @@
 
 #include "bi_builder.h"
 #include "va_compiler.h"
+#include "pan_nir.h"
 
 /* Valhall specific instruction selection optimizations */
 
@@ -290,6 +291,71 @@ va_fuse_cmp(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
    return true;
 }
 
+/* m = FCMP_OR/ICMP_OR(a, b, 0)        d = CSEL.cmp(a, b, y, x)
+ * d = CSEL.eq(m, 0, x, y)        ->
+ *
+ * The compare result is nonzero when the comparison holds, whatever its result type, so the
+ * select can do the comparison itself. Only when nothing else reads m. */
+static bool
+va_fuse_cmp_csel(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
+                 bi_instr *I)
+{
+   if (!pan_g2_fuse_csel())
+      return false;
+
+   if (I->op != BI_OPCODE_CSEL_U32 && I->op != BI_OPCODE_CSEL_I32)
+      return false;
+   if (I->cmpf != BI_CMPF_EQ && I->cmpf != BI_CMPF_NE)
+      return false;
+   if (!bi_is_ssa(I->src[0]) || I->src[0].swizzle != BI_SWIZZLE_H01 ||
+       !bi_is_zero(I->src[1]))
+      return false;
+
+   bi_instr *cmp = lut[I->src[0].value];
+   if (!cmp || cmp == I || BITSET_TEST(multiple, I->src[0].value))
+      return false;
+   if (bi_is_equiv(I->src[2], I->src[0]) || bi_is_equiv(I->src[3], I->src[0]))
+      return false;
+
+   enum bi_opcode op;
+   switch (cmp->op) {
+   case BI_OPCODE_FCMP_OR_F32: op = BI_OPCODE_CSEL_F32; break;
+   case BI_OPCODE_ICMP_OR_U32: op = BI_OPCODE_CSEL_U32; break;
+   case BI_OPCODE_ICMP_OR_S32: op = BI_OPCODE_CSEL_S32; break;
+   default: return false;
+   }
+
+   if (cmp->nr_srcs != 3 || !bi_is_zero(cmp->src[2]))
+      return false;
+
+   /* The compare may widen, negate or take the absolute value of a source; the select
+    * may not. */
+   for (unsigned s = 0; s < 2; s++) {
+      if ((cmp->src[s].abs || cmp->src[s].neg) &&
+          !valhall_opcodes[op].srcs[s].absneg)
+         return false;
+      if (cmp->src[s].swizzle != BI_SWIZZLE_H01 &&
+          !(valhall_opcodes[cmp->op].srcs[s].widen &&
+            valhall_opcodes[op].srcs[s].widen))
+         return false;
+   }
+
+   const bool eq = I->cmpf == BI_CMPF_EQ;
+   bi_index if_true = eq ? I->src[3] : I->src[2];
+   bi_index if_false = eq ? I->src[2] : I->src[3];
+
+   bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+   bi_instr *csel = bi_csel_u32_to(&b, I->dest[0], cmp->src[0], cmp->src[1],
+                                   if_true, if_false, cmp->cmpf);
+   bi_set_opcode(csel, op);
+
+   lut[cmp->dest[0].value] = NULL;
+   lut[csel->dest[0].value] = csel;
+   bi_remove_instruction(cmp);
+   bi_remove_instruction(I);
+   return true;
+}
+
 static bool
 va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
 {
@@ -381,6 +447,10 @@ va_optimize_forward(bi_context *ctx)
 
       bi_foreach_instr_global_safe(ctx, I) {
          progress |= va_propagate_replicate_wide(ctx, lut, I);
+         if (va_fuse_cmp_csel(ctx, lut, multiple, I)) {
+            progress = true;
+            continue;
+         }
          progress |= va_fuse_cmp(ctx, lut, multiple, I);
       }
 

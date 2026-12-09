@@ -978,7 +978,7 @@ panvk_per_arch(get_physical_device_properties)(
       /* Matching what the vendor driver reports on the same chip, except invocations: the
        * emulation runs a geometry shader once per input primitive, not N times. */
       /* One emulation invocation per (primitive, gl_InvocationID); 32 is the spec minimum. */
-      .maxGeometryShaderInvocations = PAN_ARCH < 10 ? 32 : 1,
+      .maxGeometryShaderInvocations = PAN_ARCH < 10 ? 32 : 0,
       .maxGeometryInputComponents = PAN_ARCH < 10 ? 64 : 0,
       .maxGeometryOutputComponents = PAN_ARCH < 10 ? 128 : 0,
       .maxGeometryOutputVertices = PAN_ARCH < 10 ? 256 : 0,
