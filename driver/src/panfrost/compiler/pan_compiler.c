@@ -5,6 +5,7 @@
 
 #include "pan_compiler.h"
 #include "util/u_debug.h"
+#include "util/hash_table.h"
 #include "nir_xfb_info.h"
 #include "pan_nir.h"
 
@@ -124,10 +125,14 @@ pan_g2_bda_push(void)
 uint32_t
 pan_g2_compiler_key(void)
 {
-   return MIN2(pan_g2_uniform_if_min(), 0xffff) |
-          (MIN2(pan_g2_bda_push(), 0xff) << 16) |
-          (MIN2(pan_g2_hoist(), 0xf) << 24) |
-          (MIN2(pan_g2_ra_tight(), 0xf) << 28);
+   /* Every switch that changes generated code goes in here unclamped: the key feeds
+    * pipelineCacheUUID and the disk cache, and a switch missing from it makes an A/B run
+    * silently reuse binaries built with the other setting. */
+   const uint32_t vals[] = {
+      pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
+      pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
+   };
+   return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }
 
 const nir_shader_compiler_options *
@@ -279,8 +284,7 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
                        unsigned arch)
 {
    info->stage = s->info.stage;
-   info->contains_barrier =
-      s->info.uses_memory_barrier || s->info.uses_control_barrier;
+   info->contains_barrier = s->info.uses_control_barrier;
    info->separable = s->info.separate_shader;
 
    switch (info->stage) {

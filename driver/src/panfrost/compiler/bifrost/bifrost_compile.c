@@ -4239,6 +4239,12 @@ g2_resched_enabled(void)
    return debug_get_option_g2_resched();
 }
 
+bool
+pan_g2_resched(void)
+{
+   return g2_resched_enabled();
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
 
 /* PAN_G2_RA_TIGHT=N (default 0): a fragment shader above 32 registers is also compiled with the
@@ -4262,6 +4268,12 @@ static unsigned
 g2_ssa_slack(void)
 {
    return debug_get_option_g2_ssa_slack();
+}
+
+unsigned
+pan_g2_ssa_slack(void)
+{
+   return g2_ssa_slack();
 }
 
 static bi_context *

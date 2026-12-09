@@ -322,9 +322,9 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_QUIET_SKIP` | 默认 3。位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal，等它的队列改等上次的点（已经等过就不再等）；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前；VT 只等 FRAG 时按 LAZY_WAITS 的规则，等别的队列时在进入渲染通道前发出 |
 | `PANVK_G2_DISPATCH_NOSIG` | 默认 1：应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_AFBC_CRC` | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 里略慢，默认关 |
-| `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空，各项测试正确、TOTK 约 +2%，待 LOR 验证。见 2.7，默认关 |
+| `PANVK_G2_IRD` | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1（含位 0）：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2 不检查目标（**不安全**，vendor 行为）；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空，各项测试正确、TOTK 约 +2%，LOR +13%（2.10）。见 2.7。**默认 11**（2.11），设 0 关闭 |
 | `PANVK_G2_IMPORT_GROUP` | dma-buf 导入（交换链、可导出内存）用的 memory group，默认 0；TOTK 里没测出收益 |
-| `PANVK_G2_INV_BY_STAGE` | 1 时屏障的只读缓存失效只放在跑目标阶段的子队列上（TOTK 屏障每 pass 少约 3 µs），见 2.9，默认关 |
+| `PANVK_G2_INV_BY_STAGE` | 1 时屏障的只读缓存失效只放在跑目标阶段的子队列上（TOTK 屏障每 pass 少约 3 µs），见 2.9。**默认开**（2.11），设 0 关闭 |
 | `PANVK_G2_HOST_BY_STAGE` | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理 |
 | `PANVK_G2_ZS_EXP` | 写深度的 shader 保留 early kill：位 0 按声明的保守深度方向，位 1 无条件（**不安全**，只测量）。见 2.12 |
 | `PANVK_G2_SKIP_OPS` | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2` |

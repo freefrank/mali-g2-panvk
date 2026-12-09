@@ -237,6 +237,8 @@ bool pan_nir_lower_bool_to_bitsize(nir_shader *shader);
 unsigned pan_g2_uniform_if_min(void);
 unsigned pan_g2_hoist(void);
 unsigned pan_g2_ra_tight(void);
+bool pan_g2_resched(void);
+unsigned pan_g2_ssa_slack(void);
 bool pan_nir_keep_uniform_ifs(nir_shader *nir);
 
 bool pan_nir_lower_vertex_id(nir_shader *shader);
