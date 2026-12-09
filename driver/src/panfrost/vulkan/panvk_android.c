@@ -566,7 +566,7 @@ static struct {
    struct {
       int32_t tid;
       uint64_t ticks;
-   } prev[256];
+   } prev[1024];
    unsigned prev_count;
 } g2_adpf = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
@@ -676,8 +676,8 @@ g2_adpf_rescan_locked(int64_t now)
       return;
    g2_adpf.last_scan_ns = now;
 
-   int32_t tids[256];
-   uint64_t ticks[256], delta[256];
+   static int32_t tids[ARRAY_SIZE(g2_adpf.prev)];
+   static uint64_t ticks[ARRAY_SIZE(g2_adpf.prev)], delta[ARRAY_SIZE(g2_adpf.prev)];
    const unsigned n = g2_adpf_read_threads(tids, ticks, ARRAY_SIZE(tids));
    for (unsigned i = 0; i < n; i++) {
       delta[i] = 0;
@@ -697,10 +697,17 @@ g2_adpf_rescan_locked(int64_t now)
    if (!have_prev)
       return;
 
+   /* Noted threads that have exited are left out: setThreads fails as a whole otherwise. */
    pid_t set[ARRAY_SIZE(g2_adpf.tids) + 6];
    unsigned count = 0;
-   for (unsigned i = 0; i < g2_adpf.tid_count; i++)
-      set[count++] = g2_adpf.tids[i];
+   for (unsigned i = 0; i < g2_adpf.tid_count; i++) {
+      for (unsigned j = 0; j < n; j++) {
+         if (tids[j] == g2_adpf.tids[i]) {
+            set[count++] = g2_adpf.tids[i];
+            break;
+         }
+      }
+   }
    for (int pick = 0; pick < k; pick++) {
       int best = -1;
       for (unsigned i = 0; i < n; i++) {
@@ -716,6 +723,8 @@ g2_adpf_rescan_locked(int64_t now)
          set[count++] = tids[best];
       delta[best] = 0;
    }
+   if (!count)
+      return;
    const int ret = g2_adpf.set_threads(g2_adpf.session, set, count);
    static unsigned logged;
    if (logged++ < 4)
