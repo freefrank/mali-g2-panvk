@@ -29,6 +29,7 @@ static _Atomic unsigned event_counter;
 static _Atomic unsigned kick_counter;
 static unsigned max_kicks = 4;
 static _Thread_local int inside;
+static int last_gpu_fd = -1;
 static char directory[2048];
 
 static void initialize(void)
@@ -244,6 +245,7 @@ int ioctl(int fd, int operation, ...)
     ssize_t before_count = 0, after_count = 0;
     unsigned event = 0;
     if (trace) {
+        last_gpu_fd = fd;
         event = atomic_fetch_add(&event_counter, 1);
         if (argument && size)
             before_count = read_self(before, argument, size);
@@ -282,4 +284,15 @@ int ioctl(int fd, int operation, ...)
     errno = result_errno;
     inside = 0;
     return result;
+}
+
+/* The vendor driver submits through the user-mode doorbell, so no ioctl marks a draw, and code
+ * of a pipeline created after the last QUEUE_KICK never reaches a snapshot. A test program can
+ * call this (dlsym(RTLD_DEFAULT, "mali_g2_trace_snapshot")) once its work is done; the files
+ * are named kick-<100 + n>-*. */
+void mali_g2_trace_snapshot(void);
+void mali_g2_trace_snapshot(void)
+{
+    if (directory[0] && last_gpu_fd >= 0)
+        snapshot(100 + atomic_fetch_add(&kick_counter, 1), last_gpu_fd);
 }

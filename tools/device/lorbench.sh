@@ -74,9 +74,13 @@ fi
 DD=/sys/class/devfreq/ddr_devfreq; dmin=
 if [ "${LOR_DDR:-0}" = 1 ]; then dmin=$(cat $DD/min_freq); cat $DD/max_freq > $DD/min_freq; fi
 rm -f $R/lorbench-gu0 $R/lorbench-gu1
-t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=
+t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=; dead=0
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
+  # The game died (it has crashed at startup in hwui before): stop, or the keys below go to
+  # whatever app is in front.
+  if [ -z "$pid" ]; then dead=$((dead + 1)); else dead=0; fi
+  if [ $dead -ge 8 ]; then killed="died t=$t"; break; fi
   g=0; [ -n "$pid" ] && g=$(awk -v p=$pid '$1 == p { print $2 }' /proc/xgpu/gpu_memory)
   avail=$(awk '/^MemAvailable/ { print $2 }' /proc/meminfo)
   if [ ${g:-0} -gt $lim ] || [ $avail -lt $minavail ]; then killed="gpu=$g avail=$avail t=$t"; break; fi
