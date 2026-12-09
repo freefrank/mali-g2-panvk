@@ -415,6 +415,16 @@ Policy marker: biblioklept
 - 同一配置下每帧 GPU_ACTIVE 也分两档（e01 26.0 M，e02/e03 27.1 M，c 组同样），差 4%，比较时要注意。
 - 回归（exp59，开关关）36/36。
 
+## 2.22 2026-12-09 LOR 没有 DVS：varying 大小，不是瓶颈
+
+- **现象**：原厂每帧 11.7 万个可见图元里 9.87 万走 DVS（延迟顶点着色，`PRIM_VISIBLE_DVS`），我们是 0；`VAR_SHADER_WARPS` 7817 对 1503，顶点相关的 `COMPUTE_ACTIVE` 47 M 对 14 M。v15 的 `RUN_IDVS2` 早就设了 `Vertex Shading Mode = Deferred`（959bd56），`vulkan_tiles` 里我们和原厂的 DVS 图元数一样，所以是 LOR 的 draw 让硬件退回了 early。
+- **draw 统计**（exp62，`debug.mesa.panvk.g2.diagnostics=1` 时日志里的 `dvsstat` 行，每 5 秒一次，按拓扑、索引、varying 大小、VS TLS、provoking vertex、tiler 层级等组合计数）：LOR 每个 VS 都写满 256 字节 generic varying（16 个 vec4），连没有 FS 的纯深度 draw（占 58%）也是。我们没做 VS/FS 之间的 varying 链接，`VARY_SIZE` 和 vertex packet 都按 256 字节。tiler 层级掩码在 v12+ 是 0（硬件决定），provoking vertex 是 first，这些和合成测试一样。
+- **`PAN_G2_LINK_VARY=1`**（exp63，默认 0，进编译器缓存 key）：VS 和 FS 一起编译时用 `nir_remove_unused_varyings` 删掉 FS 不读的输出。有 FS 的 draw 降到 32–176 字节；DVS 图元 0 → 3.36 万，外部写 −9%，`L2_EXT_W_STALL` −42%，`COMPUTE_ACTIVE` −25%，tiler −16%。同状态的 GPU_ACTIVE +0.5%，片元 +1%，帧率在噪声内。
+- **`PANVK_G2_VARY_NOFS=1`**（exp64，默认 0，运行时）：没有 FS 的 draw 把 `VARY_SIZE` 设成 0（这类 draw 本来就不跑 varying shader）。DVS 图元再翻倍到 6.9 万（59%），GPU_ACTIVE、片元时间、外部读写全都 1.00。
+- **结论**：DVS 比例和 varying 大小都不影响 LOR 的帧时间，两个开关保持关。剩下的差距仍是片元：每帧 `ITER_FRAG_ACTIVE` 25 M 对原厂 15 M，指令发射 2.07 倍。
+- **另外**：979 MHz 锁频、不开 ADPF 时每帧 GPU_ACTIVE 约 27 M（27.6 ms），帧率 26–28，GPU 只忙约 75%；原厂 16.6 M × 59 fps 约等于 979 M，基本满载。所以不开 ADPF 时 GPU 端的改进只有一部分会变成帧率，A/B 最好在开 ADPF 的条件下做。
+- **PD / FC 计数器对**（exp61，979 MHz，各两轮）：`PRELOAD_DIRECT` 指令发射 0.999 / 1.008；`FUSE_CSEL` 0.980 / 0.974（CVT −5%），同状态 GPU_ACTIVE 0.98。编译器开关这条线空间很小。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -473,6 +483,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
 | `PANVK_G2_ANB_CRC` | 默认 0。1：Android 交换链图像用单独的 BO 放 CRC 表，开 transaction elimination（带 STORAGE usage 的不开）；2：带 STORAGE 也开，只用于测量。LOR 上无收益。见 2.21 |
+| `PAN_G2_LINK_VARY` | 默认 0。1：VS 和 FS 一起编译时删掉 FS 不读的 VS 输出（进编译器缓存 key）。LOR 上 DVS 图元增加、外部写 −9%，帧时间不变。见 2.22 |
+| `PANVK_G2_VARY_NOFS` | 默认 0。1：没有 FS 的 draw 报 `VARY_SIZE` 0。LOR 上 DVS 再翻倍，帧时间不变。见 2.22 |
 | `PANVK_G2_ADPF` | 目标帧率，默认 0 关。给提交和 present 的线程建 Android performance hint 会话，每次 present 上报帧间隔。见 2.20 |
 | `PANVK_G2_ADPF_THREADS` | 默认 0。和 `PANVK_G2_ADPF` 一起用：每约 4 s 把本进程最忙的 k 个线程（最多 6）放进会话。LOR 979 MHz 锁频约 +19%。见 2.20 |
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |

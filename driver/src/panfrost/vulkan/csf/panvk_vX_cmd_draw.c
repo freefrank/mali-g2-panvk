@@ -54,6 +54,9 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_exp, "PANVK_G2_ZS_EXP", 0)
  * fragment cost drops out of the frame (tiling is unchanged). Output is wrong. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_frag_skip, "PANVK_G2_FRAG_SKIP", 0)
 #endif
+/* PANVK_G2_VARY_NOFS (debug.mesa.panvk.g2.vary.nofs), experiment, default off: draws without a
+ * fragment shader report VARY_SIZE 0. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_vary_nofs, "PANVK_G2_VARY_NOFS", 0)
 
 #if PAN_ARCH >= 13
 
@@ -3221,8 +3224,12 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
       set_tiler_idvs_flags(b, cmdbuf, draw);
 
+      /* PANVK_G2_VARY_NOFS=1: a draw without a fragment shader runs no
+       * varying shader (secondary_shader is off), so report no varyings. */
       cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE),
-                   vs->info.varyings.formats.generic_size_B);
+                   fs || !debug_get_option_g2_vary_nofs()
+                      ? vs->info.varyings.formats.generic_size_B
+                      : 0);
 
       struct pan_earlyzs_state earlyzs = {0};
 
