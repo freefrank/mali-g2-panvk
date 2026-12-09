@@ -215,6 +215,18 @@ Policy marker: biblioklept
   - 帧间空档的两种状态（`obs.sh` 每秒采样）：x0（26.5 fps）core 负载约 70%，`gpufreq_usage` 979 行每秒加约 110；x0b（29.8 fps）负载约 82%，这一行整段不变。每秒约 110 次和每帧 3–4 次提交对得上，推测前一种状态 GPU 在提交之间空闲或下电（`idle_hysteresis_time` 300 µs、`mcu_shader_pwroff_timeout` 50），唤醒有延迟。哪次启动落在哪种状态，原因还没找到。
 - **测量注意**：帧率的轮次先后偏差约 1–2 fps，A/B 要轮换顺序；判断收益看每帧 GPU_ACTIVE、ITER_FRAG_ACTIVE（重复性 2% 以内），不只看帧率。诊断时 core 负载用 `gpufreq_core/dynamic/util`，`tools/work/topsample.sh` 每 2 s 采一次。
 
+## 2.15 2026-12-09 差距集中在 LOR 自己的全屏后处理 shader
+
+- **按 pass 类对账**（exp35 跳过结果对原厂 vc，每帧）：我们比原厂多 8.58 M 片元迭代周期。跳过 3408×2272 少 3.66 M，跳过 1920×1280 少 6.78 M，两类合计是多出部分的 122%。也就是说，这两类之外的工作我们和原厂整帧差不多。这两类也占了多发指令的 87%、SFU 的 113%、LS 读的 88%、CVT 的 60%、`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS`（原厂 93、我们 339 万）的 70%。
+- **每类用哪个 shader**（exp37 诊断，`device/passstat2.py`，endpass 行带 draw 数和片元 shader 的 bytes:regs）：1920×1280 RGBA8 每帧 7 个 pass，5 个是 128 字节的小 shader，另外两个是 17664:64 和 18176:48；3408×2272（交换链尺寸，非 AFBC）每帧 2 个，18176:48 和 1408:32；960×640 RG32F 用 37376:48。字节数 ÷8 对得上 `work/fsdump` 里的 fs-3、fs-1、fs-2（还有同类的 fs-4）。这几个就是 `fixtures/lor-pipeline-stats-compare.txt` 的 worst 列表，我们的静态指令数是原厂（main+pilot）的约 3.6 倍；全帧 1.03 倍是被 Xenos 翻译的 shader 平均掉的。
+- **shader 内容**：fs-3/fs-4 的参数块是 projection、extent、raster、radius、strength、mode、debugView，每像素 32 次 texelFetch。每次采样前都在自己的小 if 里重新读 UBO 里的 extent（LD_PKA）、F32_TO_S32、算 1/extent（FRCP）；HLSL 的 `&&` 编成了分支加 phi，分支里有 UBO 读，所以 peephole select 拍不平。fs-4 的 106 次 UBO 读里 95 次和别处重复。原厂把这类只依赖 uniform 的计算放进 pilot shader，每个 draw 算一次。
+- **`PAN_G2_HOIST`**（703980a，默认 0；位 0 片元，位 1 其它阶段；开关值并入编译器 key）：在 `bi_optimize_late` 开头，把不在入口块、来源都已在入口块（或是常量）且不发散的 UBO/push constant 读取和 ALU，**至少出现两份相同**的才提到入口块，再 CSE 合并，重复到没有可提的。常量不单独提升，只给被提升的指令复制一份（常量合并后会一直占寄存器：第一版 fs-1 从 48 涨到 64 个寄存器）。replay（字节，前/后）：fs-4 18176→15616，fs-3 17664→15488，fs-2 37376→34048，fs-1 18176→17920（寄存器 48 不变），Xenos 的 fs-30、fs-12 不变。
+- **LOR 结果：不提升**（exp39，各自预热到 `building=0`，计数器按每三角形归一，h1/h0）：GPU_ACTIVE 1.016、ITER_FRAG_ACTIVE 1.015、指令发射 1.017，LS 读 0.79，但 DIVERGED 1.63、SFU 1.15。fps：默认 h0b 27.88；开关 h1 30.69、h1b 27.93，在已知的 2 fps 波动内（h0 的 fps 行丢了）。开关保持关闭。这是第四个"计数器向原厂靠拢、时间不变"的改动：这几个 shader 慢，不在重复算 uniform。
+- **静态对比要打折**：`work/pstats/pipeline-stats.txt` 里 fs=3ac7c51f7e4e6dd4 原厂 main 是 Arithmetic 592（FMA 188、CVT 379、SFU 25）、Texture 14、寄存器 48 分配 / 38 使用、Load Store 0（pilot 里 18）；我们 ALU 2248、Texture 32、寄存器 52。纹理数都对不上，而 compare 是按出现顺序配对的（584 个 key 变体数不一致），可能比的是不同特化版本，3.6 倍不可靠。
+- **下一个线索**：`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS` 原厂每帧 93、我们 339 万，70% 在这两类 pass 里，即我们的 texelFetch（TEX_FETCH）走 direct path，原厂基本不走。可以在 `vulkan_tiles`（tiles.frag 本身就是 texelFetch）里对比 TEX_FETCH 和 nearest 采样的 TEX_SINGLE，看原厂和我们各自的耗时和这个计数器；其次是寄存器 64（fs-3、fs-4）对占用率的影响。
+- **合成测试注意**：`vulkan_tiles` tiles.frag、LOAD、9 pass，1920×1308 我们 1.6–2.0 ms、原厂 1.4–1.8 ms；3408×2272 我们 8.1–8.4 ms、原厂 4.6–4.8 ms，线性和 AFBC 目标一样。每 pass 要读一张同尺寸纹理再写回，3408×2272 下完全受带宽限制，而测试纹理内容规律、容易压缩，所以这个差距不能直接当成 LOR 3408×2272 pass 的原因。
+- **工具**：`tools/build_helpers.py` 的 `build_android_replay` 可以在 WSL 里对着 `driver/build-android` 链出 `replay_nir_android`，推到平板上用 `BIFROST_MESA_DEBUG=shaders` 看最终 MIR。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -271,6 +283,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
+| `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |
 | `PANVK_G2_TRACE_AFTER_S` | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响），用来跳过加载阶段 |
 | `PANVK_G2_TRACE_FILE` | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 
