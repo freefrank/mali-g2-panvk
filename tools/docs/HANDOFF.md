@@ -401,6 +401,8 @@ Policy marker: biblioklept
       - 这是调频策略，按第 4 节要先问用户才能默认开。
   - GameNative 调研（utkarshdalal/GameNative、GameNative/mesa 的 `wrapper-25`）：它的 Mali 支持是套在 ARM 原厂驱动上的 Vulkan 包装层，补原厂缺的功能；没有调频、ADPF 或帧节奏方面的工作。它补的 `KHR_maintenance5`、`KHR_pipeline_library`、`shaderInt64`、`dualSrcBlend`、BC 格式我们都已有，HOST_CACHED 非一致内存也已排在一致内存后面。留给兼容性的两条：`MAX_SETS` 是 7，vkd3d 要 8（它把 bindless 的几个集折叠成一个，`wrapper_set_fold.c`）；v15 上 `shaderClipDistance` 是 false（`PAN_ARCH < 9`），DXVK 的 D3D9 路径会用到。代价是 CPU 功耗；更合适的位置是 LOR 自己（应用知道自己的线程和目标帧时间）。
   - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
+  - **不锁频重测**（`LOR_HZ=0`，`work/chain-chk55u.sh`，分块预热）：exp55 18.36 / 19.59 / 19.90（GPU 调频器约 560 MHz）；exp42 22.02 / 22.03 / 23.38（约 650 MHz），高约 14%——不锁频时差距被调频器放大。PRELOAD_DIRECT 19.20 / 19.31 / 19.50，FUSE_CSEL 19.43 / 19.97 / 23.64（最后一轮调频器跳到 652 MHz），和基线持平，两个开关结论不变。计数器那一对没采到：`LOR_HZ=0` 时 lorbench 的采样起点每秒被重置，已修。二分见下一条。
+  - **二分（`work/chain-bis55u.sh`，不锁频，每个构建预热 2 轮后测 2 轮）**：bis3 25.06 / 19.88，bis1 22.14 / 22.18，exp55 23.40 / 20.05，bis2 22.05 / 29.70，exp42 22.01 / 19.79。每个构建都在同样几档之间跳：约 20 fps（GPU 调频器 ~570 MHz）、约 22 fps（~650 MHz），偶尔 25–30；exp55 那轮 20.05 时 GPU 平均 979 MHz，瓶颈在 CPU 那边。**结论：exp42 和 exp55 之间没有代码造成的差距，"exp55 慢 3.5%" 和上面 exp42 高 14% 都是调频器落档的随机性，此项关闭。** 不锁频的单轮帧率主要取决于 CPU、GPU 两个调频器的状态，比较驱动改动时仍要锁 GPU 频率并多轮轮换。
 
 ## 3. 3 倍差距目前的结论
 
