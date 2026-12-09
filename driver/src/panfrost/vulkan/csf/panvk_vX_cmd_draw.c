@@ -61,6 +61,11 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_vary_nofs, "PANVK_G2_VARY_NOFS", 0)
  * shader that discards but writes no memory may still be culled by the HSR prepass (a hidden
  * fragment has no visible effect whether or not it would discard). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_hsr_discard, "PANVK_G2_HSR_DISCARD", 0)
+/* PANVK_G2_SKIP_FS / PANVK_G2_SKIP_FS2 (debug.mesa.panvk.g2.skip.fs, .fs2), measurement only,
+ * default 0: draws whose fragment shader binary has this size in bytes are dropped. The picture
+ * is wrong; the point is to see how much of a frame's GPU time one shader accounts for. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs, "PANVK_G2_SKIP_FS", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs2, "PANVK_G2_SKIP_FS2", 0)
 
 #if PAN_ARCH >= 13
 
@@ -3778,6 +3783,19 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
     * fs.required being initialized. */
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+
+   {
+      const uint32_t skip_a = debug_get_option_g2_skip_fs();
+      const uint32_t skip_b = debug_get_option_g2_skip_fs2();
+
+      if (PAN_ARCH == 15 && (skip_a || skip_b)) {
+         const struct panvk_shader_variant *skip_fs =
+            panvk_shader_only_variant(get_fs(cmdbuf));
+
+         if (skip_fs && (skip_fs->bin_size == skip_a || skip_fs->bin_size == skip_b))
+            return;
+      }
+   }
 
 #if PAN_ARCH == 15
    {
