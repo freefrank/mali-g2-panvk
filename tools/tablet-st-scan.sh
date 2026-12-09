@@ -3,7 +3,7 @@
 # folder; on Android it often misses changes until a manual rescan. The API key is read from the
 # app's config on the device and never printed. usage: sh tools/tablet-st-scan.sh [adb serial]
 export MSYS_NO_PATHCONV=1
-S=${1:-100.126.137.8:46705}
+S=${1:-100.126.137.8:34275}
 C=/data/data/com.github.catfriend1.syncthingfork/files/config.xml
 key=$(timeout 20 adb -s $S shell "su -c 'sed -n \"s:.*<apikey>\(.*\)</apikey>.*:\1:p\" $C'" | tr -d '\r')
 [ -n "$key" ] || { echo "no api key"; exit 1; }

@@ -360,6 +360,19 @@ Policy marker: biblioklept
   - `ks_transfer` 把提交中的对象拷给另一个对象时不带 `external`，没有 fd 就没人 signal 它。kbase 上走不到。
 - **测不出来的**：事件线程从 seqno 到位到 `csf_wait` 返回的延迟。in-flight 是 1，这段延迟直接变成两次提交之间的 GPU 空闲，可能比上面几项都大。平板回来值得量一次。
 
+## 2.20 2026-12-09 平板回来：2.18 检查单第 1 步
+
+- 驱动：exp55 = HEAD `9a62abf`；基线用平板上已有的 exp42（`fafc349`，驱动代码和 `fb1741a` 只差默认关的 `PANVK_G2_FS_REGS_MIN`）。平板无线调试端口换成了 34275，`st-send.sh`、`tablet-st-scan.sh` 已改。
+- 回归（`work/chain-exp55.sh`）：exp42、exp55 都是 36/36，dmesg 无 page fault / reset。
+- 两个 2.19 用例都能抓到原问题，修复后通过：
+
+  | | exp42 | exp55 |
+  |---|---|---|
+  | `vulkan_draw … instbase` | FAIL，128/256 像素对，中心蓝 | PASS 256/256 |
+  | `MALI_G2_COMPLETION_REUSE=1 vulkan_completion … 16 64 1048576`（两次） | FAIL，early=64/64 | PASS，early=0，overlapped=64 |
+
+  也就是 exp42 上每帧复用 semaphore 时，第二次导出的 sync file 每帧都拿到 -1（合成器不等 GPU）。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
