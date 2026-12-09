@@ -1483,6 +1483,7 @@ bi_register_allocate(bi_context *ctx)
    unsigned spill_count = ctx->info.tls_size;
    unsigned g2_ssa_spill_bytes = 0;
    unsigned g2_pre_spills = 0, g2_pre_fills = 0;
+   unsigned g2_demand = 0;
 
    if (ctx->arch >= 9)
       va_lower_split_64bit(ctx);
@@ -1494,7 +1495,8 @@ bi_register_allocate(bi_context *ctx)
     */
    if (!(bifrost_debug & BIFROST_DBG_NOSSARA)) {
       unsigned regs_to_use =
-         ((bifrost_debug & BIFROST_DBG_SPILL) && !ctx->inputs->is_blend) ? 16 : BI_MAX_REGS;
+         ((bifrost_debug & BIFROST_DBG_SPILL) && !ctx->inputs->is_blend) ? 16 :
+         ctx->g2_reg_cap ? ctx->g2_reg_cap : BI_MAX_REGS;
       bool verbose = bifrost_debug & BIFROST_DBG_VERBOSE;
 
       bi_compute_liveness_ssa(ctx);
@@ -1502,6 +1504,8 @@ bi_register_allocate(bi_context *ctx)
          bi_print_shader(ctx, stderr);
       }
       unsigned register_demand = bi_calc_register_demand(ctx);
+      g2_demand = register_demand;
+      ctx->g2_demand = register_demand;
       if (register_demand > regs_to_use) {
          /* spill registers if we can */
          if (ctx->inputs->is_blend)
@@ -1551,7 +1555,8 @@ bi_register_allocate(bi_context *ctx)
 
    /* v15 can allocate registers in steps of 16 per thread; try an
     * intermediate size before using the whole register file. */
-   if (!success && ctx->arch >= 15 && !ctx->inputs->is_blend) {
+   if (!success && ctx->arch >= 15 && !ctx->inputs->is_blend &&
+       ctx->g2_reg_cap != 32) {
       l = bi_allocate_registers(ctx, &success, 48);
 
       if (success) {
@@ -1563,11 +1568,12 @@ bi_register_allocate(bi_context *ctx)
    }
 
    /* Otherwise, use the register file and spill until we succeed */
+   const unsigned reg_limit = ctx->g2_reg_cap ? ctx->g2_reg_cap : BI_MAX_REGS;
    while (!success && ((iter_count++) < max_iters)) {
-      l = bi_allocate_registers(ctx, &success, BI_MAX_REGS);
+      l = bi_allocate_registers(ctx, &success, reg_limit);
 
       if (success) {
-         ctx->info.work_reg_count = BI_MAX_REGS;
+         ctx->info.work_reg_count = reg_limit;
       } else if (ctx->g2_lcra_cap && iter_count >= ctx->g2_lcra_cap) {
          /* The caller compiles the shader again the default way. */
          ctx->g2_lcra_gave_up = true;
@@ -1599,8 +1605,8 @@ bi_register_allocate(bi_context *ctx)
    ctx->g2_lcra_iters = iter_count;
 
    if (getenv("PAN_G2_RA_STATS"))
-      fprintf(stderr, "RA_STATS ssa_spill_bytes=%u lcra_iters=%u final_bytes=%u spills=%u fills=%u ssa_spills=%u ssa_fills=%u\n",
-              g2_ssa_spill_bytes, iter_count, spill_count, ctx->spills,
+      fprintf(stderr, "RA_STATS demand=%u ssa_spill_bytes=%u lcra_iters=%u final_bytes=%u spills=%u fills=%u ssa_spills=%u ssa_fills=%u\n",
+              g2_demand, g2_ssa_spill_bytes, iter_count, spill_count, ctx->spills,
               ctx->fills, g2_pre_spills, g2_pre_fills);
 
    assert(success);

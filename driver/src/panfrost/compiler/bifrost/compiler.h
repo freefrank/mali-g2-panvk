@@ -1352,6 +1352,10 @@ typedef struct {
    unsigned g2_ssa_slack;
    unsigned g2_lcra_cap;
    bool g2_lcra_gave_up;
+   /* PAN_G2_RA_TIGHT: when nonzero, the most registers per thread this variant may use (32 or
+    * 48); values beyond it are spilled. g2_demand is the SSA register demand RA measured. */
+   unsigned g2_reg_cap;
+   unsigned g2_demand;
 
    /* alignment needed for registers during register allocation */
    uint8_t *reg_alignment;

@@ -4241,6 +4241,21 @@ g2_resched_enabled(void)
 
 DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
 
+/* PAN_G2_RA_TIGHT=N (default 0): a fragment shader whose register demand is at most N above
+ * 32 or 48 is compiled again capped at that size, spilling the excess, and the capped variant
+ * is kept if it has at most 4*N spill and fill instructions. The capped variant spills down to
+ * 4 more registers below the cap than usual before LCRA: with the usual slack, LCRA could not
+ * colour the rest and spilled again on its own (fs-1: 35 instead of 14 spill and fill
+ * instructions). One register over a step drops a
+ * whole occupancy step: Lost Odyssey's post-processing shaders need 33 and 49. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_ra_tight, "PAN_G2_RA_TIGHT", 0)
+
+unsigned
+pan_g2_ra_tight(void)
+{
+   return debug_get_option_g2_ra_tight();
+}
+
 static unsigned
 g2_ssa_slack(void)
 {
@@ -4252,9 +4267,11 @@ bi_compile_variant_nir(nir_shader *nir,
                        const struct pan_compile_inputs *inputs,
                        struct util_dynarray *binary, struct pan_shader_info *pinfo,
                        struct pan_stats *stats, enum bi_idvs_mode idvs,
-                       unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap)
+                       unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap,
+                       unsigned reg_cap)
 {
    bi_context *ctx = rzalloc(NULL, bi_context);
+   ctx->g2_reg_cap = reg_cap;
    ctx->g2_sched_mode = sched_mode;
    ctx->g2_ssa_slack = ssa_slack;
    ctx->g2_lcra_cap = lcra_cap;
@@ -4612,12 +4629,12 @@ bi_compile_variant(nir_shader *nir,
    const unsigned slack = g2_ssa_slack();
    bi_context *ctx =
       bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, slack,
-                             slack ? 4 : 0);
+                             slack ? 4 : 0, 0);
    if (ctx->g2_lcra_gave_up) {
       ralloc_free(ctx);
       *info = info_before;
       binary->size = offset;
-      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, 0, 0);
+      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, 0, 0, 0);
    }
 
    /* A shader that spills is compiled a second time with the other pre-RA schedules as
@@ -4638,7 +4655,7 @@ bi_compile_variant(nir_shader *nir,
          binary->size = offset;
          bi_context *other =
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 1,
-                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0);
+                                   ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0);
          if (!other->g2_lcra_gave_up &&
              other->spills + other->fills < ctx->spills + ctx->fills) {
             ralloc_free(ctx);
@@ -4650,6 +4667,36 @@ bi_compile_variant(nir_shader *nir,
             memcpy(util_dynarray_grow_bytes(binary, 1, end - offset), first, end - offset);
          }
          free(first);
+      }
+   }
+
+   const unsigned tight = pan_g2_ra_tight();
+   if (tight && ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !inputs->is_blend && ctx->info.work_reg_count > 32) {
+      const unsigned cap = ctx->info.work_reg_count > 48 ? 48 : 32;
+      if (ctx->g2_demand > cap && ctx->g2_demand <= cap + tight) {
+         const size_t end = binary->size;
+         void *first = malloc(end - offset);
+         if (first) {
+            memcpy(first, (const uint8_t *)binary->data + offset, end - offset);
+            struct pan_shader_info info_first = *info;
+            *info = info_before;
+            binary->size = offset;
+            bi_context *capped =
+               bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0,
+                                      ctx->g2_ssa_slack + 4, 4, cap);
+            if (!capped->g2_lcra_gave_up && capped->info.work_reg_count <= cap &&
+                capped->spills + capped->fills <= 4 * tight) {
+               ralloc_free(ctx);
+               ctx = capped;
+            } else {
+               ralloc_free(capped);
+               *info = info_first;
+               binary->size = offset;
+               memcpy(util_dynarray_grow_bytes(binary, 1, end - offset), first, end - offset);
+            }
+            free(first);
+         }
       }
    }
 
