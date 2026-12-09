@@ -91,7 +91,7 @@ pan_image_layout_init(
    if (use_explicit_layout &&
        (props->extent_px.depth > 1 || props->nr_samples > 1 ||
         props->dim != MALI_TEXTURE_DIMENSION_2D ||
-        props->nr_slices > 1 || props->crc))
+        props->nr_slices > 1 || (props->crc && !props->crc_external)))
       return false;
 
    if (plane_idx >= util_format_get_num_planes(props->format))
@@ -129,7 +129,10 @@ pan_image_layout_init(
       layout_constraints.offset_B += slayout->size_B;
 
       /* Add a CRC buffer at level 0 if necessary */
-      if (l == 0 && props->crc) {
+      if (l == 0 && props->crc && props->crc_external) {
+         init_slice_crc_info(arch, slayout, mip_extent_px.width,
+                             mip_extent_px.height, 0);
+      } else if (l == 0 && props->crc) {
          uint64_t crc_start_B = ALIGN_POT(layout_constraints.offset_B, 64);
          uint64_t crc_padding_B = crc_start_B - layout_constraints.offset_B;
          layout_constraints.offset_B = crc_start_B;

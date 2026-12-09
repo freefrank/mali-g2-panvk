@@ -24,6 +24,7 @@
 #include "panvk_image.h"
 #include "panvk_instance.h"
 #include "panvk_physical_device.h"
+#include "panvk_priv_bo.h"
 
 #include "drm-uapi/drm_fourcc.h"
 #include "util/u_atomic.h"
@@ -339,6 +340,40 @@ panvk_image_can_use_mod(struct panvk_image *image,
    return true;
 }
 
+/* PANVK_G2_ANB_CRC=1 (default 0): Android swapchain images get transaction elimination.
+ * They are imported linear gralloc buffers (the vendor driver gets the same layout) with no
+ * room for a CRC table, so the table and its header go into a buffer of their own, bound
+ * next to the image memory. Only the GPU writes these buffers and the compositor only reads
+ * them, so a tile whose CRC matches the one recorded for this buffer still holds the same
+ * pixels and its write-back can be skipped. */
+static unsigned
+panvk_g2_anb_crc_level(void)
+{
+   static int level = -1;
+   if (level < 0)
+      level = MAX2(debug_get_num_option("PANVK_G2_ANB_CRC", 0), 0);
+   return level;
+}
+
+/* PANVK_G2_ANB_CRC=2 also takes swapchain images with STORAGE usage. Storage writes do not
+ * update the CRC table, so this is only for measuring: a shader that writes the swapchain
+ * image through a storage descriptor would leave tiles stale. */
+bool
+panvk_g2_anb_crc(void)
+{
+   return panvk_g2_anb_crc_level() >= 1;
+}
+
+static bool
+panvk_image_anb_crc(struct panvk_image *image)
+{
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+   return vk_image_is_android_native_buffer(&image->vk) && panvk_g2_anb_crc();
+#else
+   return false;
+#endif
+}
+
 /* PANVK_G2_WSI_AFBC=1 (default 0): see panvk_android.c. */
 bool
 panvk_g2_wsi_afbc(void)
@@ -501,10 +536,11 @@ panvk_should_checksum(struct panvk_image *image,
    if (PANVK_DEBUG(NO_CRC))
       return false;
 
+   const bool anb_crc = panvk_image_anb_crc(image);
    const VkImageDrmFormatModifierExplicitCreateInfoEXT *explicit_info =
       vk_find_struct_const(pCreateInfo->pNext,
                            IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT);
-   if (explicit_info)
+   if (explicit_info && !anb_crc)
       return false;
 
    /* Linear images are only allowed if they are WSI images created
@@ -514,7 +550,7 @@ panvk_should_checksum(struct panvk_image *image,
       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
    if ((image->vk.tiling == VK_IMAGE_TILING_LINEAR ||
         image->vk.drm_format_mod == DRM_FORMAT_MOD_LINEAR) &&
-       !wsi_info)
+       !wsi_info && !anb_crc)
       return false;
 
    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D ||
@@ -524,7 +560,8 @@ panvk_should_checksum(struct panvk_image *image,
                              VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) ||
        pCreateInfo->usage &
           (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT |
-           VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
+           (anb_crc && panvk_g2_anb_crc_level() >= 2 ? 0 : VK_IMAGE_USAGE_STORAGE_BIT) |
+           VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
       return false;
 
    /* WSI images created internally are safe even when aliasing since they use
@@ -567,7 +604,15 @@ panvk_image_init_layouts(struct panvk_image *image,
       pan_mod_get_handler(arch, image->vk.drm_format_mod);
    const bool should_checksum =
       arch >= 10 && panvk_should_checksum(image, pCreateInfo);
-   image->crc_safe_external = should_checksum && wsi_info != NULL;
+   const bool crc_external = should_checksum && panvk_image_anb_crc(image);
+   if (panvk_image_anb_crc(image))
+      mesa_logi("panvk: ANB CRC %s: %ux%u format %d usage 0x%x flags 0x%x tiling %d "
+                "modifier 0x%" PRIx64 " samples %u layers %u",
+                should_checksum ? "on" : "off", image->vk.extent.width,
+                image->vk.extent.height, image->vk.format, (unsigned)image->vk.usage,
+                (unsigned)image->vk.create_flags, image->vk.tiling, image->vk.drm_format_mod,
+                image->vk.samples, image->vk.array_layers);
+   image->crc_safe_external = should_checksum && (wsi_info != NULL || crc_external);
    if (!mod_handler)
       return panvk_errorf(image->vk.base.device, VK_ERROR_INITIALIZATION_FAILED,
                           "no layout handler for modifier 0x%" PRIx64,
@@ -580,6 +625,8 @@ panvk_image_init_layouts(struct panvk_image *image,
          .props = get_pan_image_props(&image->vk, pfmt, 0, should_checksum),
          .mod_handler = mod_handler,
       };
+      image->planes[0].image.props.crc_external =
+         image->planes[0].image.props.crc && crc_external;
    } else {
       for (uint8_t plane = 0; plane < image->plane_count; plane++) {
          const enum pipe_format pfmt =
@@ -589,6 +636,8 @@ panvk_image_init_layouts(struct panvk_image *image,
                get_pan_image_props(&image->vk, pfmt, plane, should_checksum),
             .mod_handler = mod_handler,
          };
+         image->planes[plane].image.props.crc_external =
+            image->planes[plane].image.props.crc && crc_external;
       }
    }
 
@@ -788,6 +837,31 @@ panvk_image_plane_bind_mem(struct panvk_device *dev,
    plane->plane.base = mem->addr.dev + offset;
    plane->mem = mem;
    plane->mem_offset = offset;
+
+   if (plane->image.props.crc && plane->image.props.crc_external) {
+      struct pan_image_slice_layout *slice = &plane->plane.layout.slices[0];
+      const uint64_t size = PAN_CRC_HEADER_SIZE_B + slice->crc.size_B;
+
+      if (!plane->crc_bo &&
+          panvk_priv_bo_create(dev, size, 0, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT,
+                               &plane->crc_bo) != VK_SUCCESS) {
+         plane->image.props.crc = false;
+         return;
+      }
+
+      memset(plane->crc_bo->addr.host, 0, size);
+      pan_kmod_queue_bo_map_sync(plane->crc_bo->bo, 0, plane->crc_bo->addr.host, size,
+                                 PAN_KMOD_BO_SYNC_CPU_CACHE_FLUSH);
+
+      /* Every user adds the CRC offsets to plane.base, so offsets that wrap around (u64)
+       * land in the CRC buffer. */
+      slice->crc.header_offset_B = plane->crc_bo->addr.dev - plane->plane.base;
+      slice->crc.offset_B = slice->crc.header_offset_B + PAN_CRC_HEADER_SIZE_B;
+      mesa_logi("panvk: ANB CRC buffer %" PRIu64 " bytes at 0x%" PRIx64 " for image at 0x%" PRIx64
+                ", row stride %u", size, plane->crc_bo->addr.dev, plane->plane.base,
+                (unsigned)slice->crc.stride_B);
+      return;
+   }
    /* Zero-initialize CRC state. If CRC state is not mapped on the host, do a
     * temporary mapping just for this operation. */
    if (plane->image.props.crc) {
@@ -1041,6 +1115,11 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
                                  VK_DEVICE_ADDRESS_BINDING_TYPE_UNBIND_EXT);
    }
 
+   for (unsigned plane = 0; plane < image->plane_count; plane++) {
+      if (image->planes[plane].crc_bo)
+         panvk_priv_bo_unref(image->planes[plane].crc_bo);
+   }
+
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
 
@@ -1060,7 +1139,9 @@ get_image_subresource_layout(const struct panvk_image *image,
    layout->offset =
       slice_layout->offset_B +
       (subres->arrayLayer * image->planes[plane].plane.layout.array_stride_B);
-   layout->size = slice_layout->crc.size_B ? slice_layout->crc.header_offset_B -
+   layout->size = slice_layout->crc.size_B &&
+                        !image->planes[plane].image.props.crc_external
+                     ? slice_layout->crc.header_offset_B -
                                                 slice_layout->offset_B
                                            : slice_layout->size_B;
    layout->arrayPitch = image->planes[plane].plane.layout.array_stride_B;

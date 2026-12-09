@@ -404,6 +404,17 @@ Policy marker: biblioklept
   - **不锁频重测**（`LOR_HZ=0`，`work/chain-chk55u.sh`，分块预热）：exp55 18.36 / 19.59 / 19.90（GPU 调频器约 560 MHz）；exp42 22.02 / 22.03 / 23.38（约 650 MHz），高约 14%——不锁频时差距被调频器放大。PRELOAD_DIRECT 19.20 / 19.31 / 19.50，FUSE_CSEL 19.43 / 19.97 / 23.64（最后一轮调频器跳到 652 MHz），和基线持平，两个开关结论不变。计数器那一对没采到：`LOR_HZ=0` 时 lorbench 的采样起点每秒被重置，已修。二分见下一条。
   - **二分（`work/chain-bis55u.sh`，不锁频，每个构建预热 2 轮后测 2 轮）**：bis3 25.06 / 19.88，bis1 22.14 / 22.18，exp55 23.40 / 20.05，bis2 22.05 / 29.70，exp42 22.01 / 19.79。每个构建都在同样几档之间跳：约 20 fps（GPU 调频器 ~570 MHz）、约 22 fps（~650 MHz），偶尔 25–30；exp55 那轮 20.05 时 GPU 平均 979 MHz，瓶颈在 CPU 那边。**结论：exp42 和 exp55 之间没有代码造成的差距，"exp55 慢 3.5%" 和上面 exp42 高 14% 都是调频器落档的随机性，此项关闭。** 不锁频的单轮帧率主要取决于 CPU、GPU 两个调频器的状态，比较驱动改动时仍要锁 GPU 频率并多轮轮换。
 
+## 2.21 2026-12-09 交换链的 transaction elimination（`PANVK_G2_ANB_CRC`，默认关）
+
+- **原厂的交换链也是 linear**：`dmabuf_dump` 看 LOR 进程，原厂和我们的 5 个 SurfaceView buffer 都是 30248 kB（3408×2272×4 按页对齐；AFBC 会更大），heap 都是 `system-uncached`，合成方式都是 DEVICE。所以 3408×2272 pass 的差距不在布局。
+- **我们的交换链没有 CRC**：Android 交换链图像是带 `VkNativeBufferANDROID` 导入的 linear 图像，`panvk_should_checksum` 只给 Mesa 自己的 WSI 图像开 CRC；而且 gralloc 的 buffer 只比像素多 2 KB，放不下 CRC 表（3408×2272 约 243 KB）。
+- **实现**（exp59–exp61）：`pan_image_props.crc_external`：布局只算 CRC 的行跨度和大小，不占图像内存，也不挡显式布局。绑定内存时另建一个 BO 放 CRC 头和表、清零，把 `slices[0].crc` 的偏移设成"BO 地址 − plane.base"（所有使用处都是 `base + 偏移`，u64 回绕）。销毁图像时释放（ANB 图像销毁前已经等 GPU 空闲）。这类图像算作 `crc_safe_external`：只有 GPU 写，合成器只读。
+  - `PANVK_G2_ANB_CRC=1`：和 Mesa WSI 图像同样的条件，带 STORAGE usage 的不开。LOR 的交换链 usage 是 `0x1f`（含 STORAGE），所以对 LOR 不生效（c 组：`FRAG_TRANS_ELIM` 不变）。
+  - `PANVK_G2_ANB_CRC=2`：带 STORAGE 也开，**只用于测量**：通过 storage 描述符写交换链的 shader 不会更新 CRC 表，会留下旧 tile。正式用要在 GENERAL / TRANSFER_DST 布局的屏障上让 CRC 失效，附件布局是 GENERAL 的 pass 不选它做 CRC 目标。
+- **LOR 结果（exp61，979 MHz，各 3 轮，计数器按每帧）**：开 2 后 10 个交换链图像都建了 CRC（日志 `ANB CRC on`、`ANB CRC buffer 248896 bytes`），画面正常。`FRAG_TRANS_ELIM` 20.7k → 31.8k，外部写 −4%（和多跳过的约 1.1 万个 tile 对得上），但外部读 +6%，每帧 GPU_ACTIVE 对同状态的关（27.1 M）是 27.96 M（+3%）。帧率关 26.96 / 27.97 / 27.96，开 28.23 / 28.22 / 28.09，在噪声内。只有不到两成的 tile 没变，算 CRC 的代价比省下的写回多。**结论：交换链 TE 在 LOR 上没有收益，开关保持关**；对没有 STORAGE usage、画面大片静止的应用，`=1` 是安全的。
+- 同一配置下每帧 GPU_ACTIVE 也分两档（e01 26.0 M，e02/e03 27.1 M，c 组同样），差 4%，比较时要注意。
+- 回归（exp59，开关关）36/36。
+
 ## 3. 3 倍差距目前的结论
 
 **已经排除（不是主因）**
@@ -461,6 +472,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_ZS_PRELOAD` | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`。见 2.12 |
 | `PAN_G2_BDA_PUSH` | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取。LOR 无收益。见 2.13 |
 | `PANVK_G2_FRAG_SKIP` | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误。见 2.14 |
+| `PANVK_G2_ANB_CRC` | 默认 0。1：Android 交换链图像用单独的 BO 放 CRC 表，开 transaction elimination（带 STORAGE usage 的不开）；2：带 STORAGE 也开，只用于测量。LOR 上无收益。见 2.21 |
 | `PANVK_G2_ADPF` | 目标帧率，默认 0 关。给提交和 present 的线程建 Android performance hint 会话，每次 present 上报帧间隔。见 2.20 |
 | `PANVK_G2_ADPF_THREADS` | 默认 0。和 `PANVK_G2_ADPF` 一起用：每约 4 s 把本进程最忙的 k 个线程（最多 6）放进会话。LOR 979 MHz 锁频约 +19%。见 2.20 |
 | `PAN_G2_HOIST` | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。见 2.15 |

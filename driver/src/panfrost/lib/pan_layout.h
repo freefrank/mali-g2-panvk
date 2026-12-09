@@ -108,6 +108,10 @@ struct pan_image_props {
    unsigned nr_slices;
    unsigned array_size;
    bool crc;
+   /* The CRC buffer lives outside the image memory (an imported buffer with no room for it):
+    * the layout gets its row stride and size, with offsets relative to the CRC buffer, and the
+    * owner points slices[0].crc at it once it knows both addresses. */
+   bool crc_external;
 };
 
 struct pan_image_layout {

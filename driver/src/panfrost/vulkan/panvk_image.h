@@ -31,6 +31,9 @@ struct panvk_image_plane {
 
    /* Plane offset inside the memory object. */
    uint64_t mem_offset;
+
+   /* CRC header and table when they cannot live in the image memory (props.crc_external). */
+   struct panvk_priv_bo *crc_bo;
 };
 
 struct panvk_image {
@@ -162,6 +165,7 @@ panvk_image_stencil_only_pfmt(const struct panvk_image *image)
 }
 
 bool panvk_g2_wsi_afbc(void);
+bool panvk_g2_anb_crc(void);
 
 VkResult panvk_image_init(struct panvk_image *image,
                           const VkImageCreateInfo *pCreateInfo);
