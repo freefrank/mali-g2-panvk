@@ -398,7 +398,8 @@ Policy marker: biblioklept
       - 持续 9 分钟（`work/chain-long57.sh`，开始前冷却 3 分钟）：关 20.31（首分钟 19.88、末分钟 19.90），开 35.76（首分钟 36.97、末分钟 35.32，降约 4.5%）。开的时候 `cpu-ss-max` 53 → 58 °C、`gpu-ss-max` 60 → 67 °C，关的时候约 38 / 42 °C；perf HAL 中途把 policy4 上限从 3686 降到过 2668 MHz。
       - TOTK（exp58，`totkab.sh gov`，`work/chain-totk58.sh`，日志帧率取 t ≥ 50 s）：关 12.05 / 11.50，`ADPF=60` + `ADPF_THREADS=6` 12.01 / 12.83；TOTK 是 GPU 瓶颈，没有收益也没有变差，会话 6 个线程正常，skipped 两边都是每轮 1–2。
       - exp58 修了两处：`/proc` 扫描上限 256 → 1024 个线程；已登记的线程退出后组会话时去掉它（否则 `setThreads` 整体失败，会话不再更新）。会话仍然到进程退出才释放。
-      - 这是调频策略，按第 4 节要先问用户才能默认开。代价是 CPU 功耗；更合适的位置是 LOR 自己（应用知道自己的线程和目标帧时间）。
+      - 这是调频策略，按第 4 节要先问用户才能默认开。
+  - GameNative 调研（utkarshdalal/GameNative、GameNative/mesa 的 `wrapper-25`）：它的 Mali 支持是套在 ARM 原厂驱动上的 Vulkan 包装层，补原厂缺的功能；没有调频、ADPF 或帧节奏方面的工作。它补的 `KHR_maintenance5`、`KHR_pipeline_library`、`shaderInt64`、`dualSrcBlend`、BC 格式我们都已有，HOST_CACHED 非一致内存也已排在一致内存后面。留给兼容性的两条：`MAX_SETS` 是 7，vkd3d 要 8（它把 bindless 的几个集折叠成一个，`wrapper_set_fold.c`）；v15 上 `shaderClipDistance` 是 false（`PAN_ARCH < 9`），DXVK 的 D3D9 路径会用到。代价是 CPU 功耗；更合适的位置是 LOR 自己（应用知道自己的线程和目标帧时间）。
   - 结论：两个编译器开关在 LOR 上看不出收益，保持默认关。快状态下 exp42、exp55 一样；慢状态下 exp55 低约 3.5%（exp42 只有 3 轮），没有二分。可能的来源是 `d0635cf`：修复前 present 导出的 fence 是 -1，合成器不等 GPU。二分包已构建：`builds/bis1`（`151c40e`，只有上游移植）、`bis2`（`33df346`）、`bis3`（`d0635cf`）。
 
 ## 3. 3 倍差距目前的结论
