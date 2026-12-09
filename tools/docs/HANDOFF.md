@@ -411,7 +411,7 @@ Policy marker: biblioklept
 - **实现**（exp59–exp61）：`pan_image_props.crc_external`：布局只算 CRC 的行跨度和大小，不占图像内存，也不挡显式布局。绑定内存时另建一个 BO 放 CRC 头和表、清零，把 `slices[0].crc` 的偏移设成"BO 地址 − plane.base"（所有使用处都是 `base + 偏移`，u64 回绕）。销毁图像时释放（ANB 图像销毁前已经等 GPU 空闲）。这类图像算作 `crc_safe_external`：只有 GPU 写，合成器只读。
   - `PANVK_G2_ANB_CRC=1`：和 Mesa WSI 图像同样的条件，带 STORAGE usage 的不开。LOR 的交换链 usage 是 `0x1f`（含 STORAGE），所以对 LOR 不生效（c 组：`FRAG_TRANS_ELIM` 不变）。
   - `PANVK_G2_ANB_CRC=2`：带 STORAGE 也开，**只用于测量**：通过 storage 描述符写交换链的 shader 不会更新 CRC 表，会留下旧 tile。正式用要在 GENERAL / TRANSFER_DST 布局的屏障上让 CRC 失效，附件布局是 GENERAL 的 pass 不选它做 CRC 目标。
-- **LOR 结果（exp61，979 MHz，各 3 轮，计数器按每帧）**：开 2 后 10 个交换链图像都建了 CRC（日志 `ANB CRC on`、`ANB CRC buffer 248896 bytes`），画面正常。`FRAG_TRANS_ELIM` 20.7k → 31.8k，外部写 −4%（和多跳过的约 1.1 万个 tile 对得上），但外部读 +6%，每帧 GPU_ACTIVE 对同状态的关（27.1 M）是 27.96 M（+3%）。帧率关 26.96 / 27.97 / 27.96，开 28.23 / 28.22 / 28.09，在噪声内。只有不到两成的 tile 没变，算 CRC 的代价比省下的写回多。**结论：交换链 TE 在 LOR 上没有收益，开关保持关**；对没有 STORAGE usage、画面大片静止的应用，`=1` 是安全的。
+- **LOR 结果（exp61，979 MHz，各 3 轮，计数器按每帧）**：开 2 后 10 个交换链图像都建了 CRC（日志 `ANB CRC on`、`ANB CRC buffer 248896 bytes`），画面正常。`FRAG_TRANS_ELIM` 20.7k → 31.8k，外部写 −4%（和多跳过的约 1.1 万个 tile 对得上），但外部读 +6%，每帧 GPU_ACTIVE 对同状态的关（27.1 M）是 27.96 M（+3%）。帧率关 26.96 / 27.97 / 27.96，开 28.23 / 28.22 / 28.09，在噪声内。只有不到两成的 tile 没变，算 CRC 的代价比省下的写回多。**结论：交换链 TE 在 LOR 上没有收益，开关保持关**；`=1` 在平板上还没有一个真正建出 CRC 的应用跑过（LOR 带 STORAGE，不生效），正确性未验证。
 - 同一配置下每帧 GPU_ACTIVE 也分两档（e01 26.0 M，e02/e03 27.1 M，c 组同样），差 4%，比较时要注意。
 - 回归（exp59，开关关）36/36。
 

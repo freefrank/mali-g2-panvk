@@ -3106,6 +3106,41 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
          }
          pl->nfs++;
       }
+
+      /* Draw state histogram (dvsstat), to find what keeps draws off deferred
+       * vertex shading. */
+      const struct vk_dynamic_graphics_state *dk = &cmdbuf->vk.dynamic_graphics_state;
+      const struct pan_fb_layout *fbl = &cmdbuf->state.gfx.render.fb.layout;
+      struct panvk_physical_device *pdev =
+         to_panvk_physical_device(cmdbuf->vk.base.device->physical);
+      const unsigned isz = draw->index.index_size;
+      unsigned long long key =
+         (unsigned long long)(draw->prim & 0xf) |
+         (unsigned long long)(isz == 4 ? 3 : isz == 2 ? 2 : isz == 1 ? 1 : 0) << 4 |
+         (unsigned long long)draw->index.restart_enable << 6 |
+         (unsigned long long)(draw->instance.count > 1) << 7 |
+         (unsigned long long)(draw->indirect.buffer_dev_addr != 0) << 8 |
+         (unsigned long long)vs->info.vs.secondary_enable << 9 |
+         (unsigned long long)vs->info.vs.needs_extended_fifo << 10 |
+         (unsigned long long)(vs->info.tls_size != 0) << 11 |
+         (unsigned long long)!!(vs->info.outputs_written & VARYING_BIT_LAYER) << 12 |
+         (unsigned long long)(fs && fs->info.fs.reads_primitive_id) << 13 |
+         (unsigned long long)(fs != NULL) << 14 |
+         (unsigned long long)vk_rasterization_state_depth_clip_enable(&dk->rs) << 15 |
+         (unsigned long long)dk->rs.rasterizer_discard_enable << 16 |
+         (unsigned long long)get_first_provoking_vertex(cmdbuf) << 17 |
+         (unsigned long long)(fs && fs->info.fs.hsr.varying_before_atest_zsemit) << 18 |
+         (unsigned long long)(fs && fs->info.fs.sidefx) << 19 |
+         (unsigned long long)MIN2(vs->info.varyings.formats.generic_size_B, 0xfff) << 20 |
+         (unsigned long long)(vs->info.work_reg_count & 0xff) << 32 |
+         (unsigned long long)(util_logbase2(MAX2(fbl->tile_size_px, 1)) & 0xf) << 40 |
+         (unsigned long long)(util_logbase2(MAX2(fbl->sample_count, 1)) & 0x3) << 44 |
+         (unsigned long long)(panvk_select_tiler_hierarchy_mask(
+                                 pdev, &cmdbuf->state.gfx,
+                                 pdev->csf.tiler.chunk_size - 64) & 0xff) << 48 |
+         (unsigned long long)MIN2(util_logbase2(MAX2(draw->vertex.count, 1)), 15) << 56 |
+         (unsigned long long)(vs->info.vs.idvs) << 60;
+      panvk_g2_draw_key(key);
    }
 
    /* FIXME: support non-IDVS. */

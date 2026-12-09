@@ -2919,6 +2919,29 @@ compile_shaders(struct vk_device *vk_dev, uint32_t shader_count,
       use_static_noperspective = true;
    }
 
+   /* PAN_G2_LINK_VARY: when the VS and FS are compiled together, drop the
+    * generic VS outputs the FS never reads, so the vertex packet only holds
+    * what is used. */
+   if (pan_g2_link_vary()) {
+      for (i = 0; i + 1 < (int32_t)shader_count; i++) {
+         nir_shader *prod = infos[i].nir, *cons = infos[i + 1].nir;
+         if (prod->info.stage != MESA_SHADER_VERTEX ||
+             cons->info.stage != MESA_SHADER_FRAGMENT || prod->xfb_info)
+            continue;
+         const uint64_t before = prod->info.outputs_written;
+         if (nir_remove_unused_varyings(prod, cons)) {
+            NIR_PASS(_, prod, nir_opt_dce);
+            NIR_PASS(_, prod, nir_remove_dead_derefs);
+            NIR_PASS(_, cons, nir_opt_dce);
+            NIR_PASS(_, cons, nir_remove_dead_derefs);
+            nir_shader_gather_info(prod, nir_shader_get_entrypoint(prod));
+            nir_shader_gather_info(cons, nir_shader_get_entrypoint(cons));
+         }
+         panvk_g2_trace("linkvary outputs=%" PRIx64 "->%" PRIx64 " fs_inputs=%" PRIx64,
+                        before, prod->info.outputs_written, cons->info.inputs_read);
+      }
+   }
+
    /* Vulkan runtime passes us shaders in stage order */
    for (i = 0; i < shader_count; i++) {
       const uint32_t *noperspective_varyings_ptr =

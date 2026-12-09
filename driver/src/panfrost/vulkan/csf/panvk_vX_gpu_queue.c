@@ -1588,6 +1588,7 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, bool s
                      n / secs, sig / secs, inside / 1e6 / n, blocked / 1e6 / n, between / 1e6 / n,
                      max_inside / 1e6, max_between / 1e6, 100.0 * blocked / 1e9 / secs,
                      100.0 * (inside - blocked) / 1e9 / secs, 100.0 * between / 1e9 / secs);
+      panvk_g2_draw_key_dump();
       unsigned long rec[PANVK_G2_REC_COUNT];
       for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++)
          rec[i] = __atomic_exchange_n(&panvk_g2_rec_stats[i], 0, __ATOMIC_RELAXED);

@@ -50,6 +50,9 @@ panvk_g2_rec_stat(enum panvk_g2_rec_stat stat)
 }
 
 void panvk_g2_trace(const char *format, ...);
+/* Per-draw state histogram for the DVS investigation (diagnostics only). */
+void panvk_g2_draw_key(unsigned long long key);
+void panvk_g2_draw_key_dump(void);
 void panfrost_valhall_compile_error(const char *reason, const char *instruction);
 
 #endif

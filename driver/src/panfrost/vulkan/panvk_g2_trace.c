@@ -73,6 +73,7 @@ panvk_g2_trace(const char *format, ...)
    if (trace_after_s && now.tv_sec - trace_start_s < trace_after_s &&
        strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7) &&
        strncmp(format, "irdstat", 7) && strncmp(format, "bdapush", 7) &&
+       strncmp(format, "dvsstat", 7) &&
        strncmp(format, "shader ready", 12))
       goto out;
    char message[1024];
@@ -98,7 +99,8 @@ panvk_g2_trace(const char *format, ...)
              (const struct sockaddr *)&destination, sizeof(destination));
    /* Periodic statistics lines are few and must survive a log already full of per-pass lines. */
    const bool is_stat = strncmp(format, "submitstat", 10) == 0 ||
-                        strncmp(format, "recstat", 7) == 0;
+                        strncmp(format, "recstat", 7) == 0 ||
+                        strncmp(format, "dvsstat", 7) == 0;
    if (trace_file_fd >= 0 &&
        (atomic_fetch_add_explicit(&trace_file_bytes, length + 1,
                                   memory_order_relaxed) < 8388608 || is_stat)) {
@@ -110,6 +112,44 @@ panvk_g2_trace(const char *format, ...)
    }
 out:
    errno = saved_errno;
+}
+
+static pthread_mutex_t draw_key_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+   unsigned long long key;
+   unsigned long n;
+} draw_keys[48];
+static unsigned long draw_key_other;
+
+void
+panvk_g2_draw_key(unsigned long long key)
+{
+   pthread_mutex_lock(&draw_key_lock);
+   unsigned i;
+   for (i = 0; i < 48 && draw_keys[i].n; i++) {
+      if (draw_keys[i].key == key)
+         break;
+   }
+   if (i == 48) {
+      draw_key_other++;
+   } else {
+      draw_keys[i].key = key;
+      draw_keys[i].n++;
+   }
+   pthread_mutex_unlock(&draw_key_lock);
+}
+
+void
+panvk_g2_draw_key_dump(void)
+{
+   pthread_mutex_lock(&draw_key_lock);
+   for (unsigned i = 0; i < 48 && draw_keys[i].n; i++)
+      panvk_g2_trace("dvsstat k=%016llx n=%lu", draw_keys[i].key, draw_keys[i].n);
+   if (draw_key_other)
+      panvk_g2_trace("dvsstat other n=%lu", draw_key_other);
+   memset(draw_keys, 0, sizeof(draw_keys));
+   draw_key_other = 0;
+   pthread_mutex_unlock(&draw_key_lock);
 }
 
 void
