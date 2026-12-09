@@ -1261,6 +1261,14 @@ bi_preload_reg_legacy(enum bi_preload val, unsigned arch)
    UNREACHABLE("Non-handled BI_PRELOAD");
 }
 
+/* The v14 register numbers, folded into the 32 base registers on v15 */
+static inline unsigned
+bi_preload_reg_v14_layout(enum bi_preload val, unsigned arch)
+{
+   unsigned reg = bi_preload_reg_legacy(val, arch);
+   return (arch >= 15 && reg >= 48) ? reg - 32 : reg;
+}
+
 /* PAN_G2_PRELOAD_DIRECT (bifrost_compile.c) */
 bool pan_g2_preload_direct(void);
 
@@ -1298,8 +1306,7 @@ bi_preload_reg(enum bi_preload val, unsigned arch)
       }
    }
 
-   unsigned reg = bi_preload_reg_legacy(val, arch);
-   return (arch >= 15 && reg >= 48) ? reg - 32 : reg;
+   return bi_preload_reg_v14_layout(val, arch);
 }
 
 typedef struct {

@@ -123,8 +123,9 @@ static int replay_one(const char *path, const char *output_path)
             inputs.fau.reserved);
     struct util_dynarray binary = UTIL_DYNARRAY_INIT;
     pan_shader_compile(nir, &inputs, &binary, &info);
-    printf("REPLAY_PASS stage=%u regs=%u tls=%u fau=%u bytes=%u\n", stage,
-           info.work_reg_count, info.tls_size, info.fau.count, binary.size);
+    printf("REPLAY_PASS stage=%u regs=%u tls=%u fau=%u bytes=%u preload=0x%llx\n", stage,
+           info.work_reg_count, info.tls_size, info.fau.count, binary.size,
+           (unsigned long long)info.preload);
     if (output_path) {
         FILE *output = fopen(output_path, "wb");
         if (!output || fwrite(binary.data, 1, binary.size, output) != binary.size ||

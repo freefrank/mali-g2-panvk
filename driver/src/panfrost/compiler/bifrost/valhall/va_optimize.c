@@ -328,6 +328,10 @@ va_fuse_cmp_csel(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
    if (cmp->nr_srcs != 3 || !bi_is_zero(cmp->src[2]))
       return false;
 
+   /* Only the conditions the v15 encoding test covers */
+   if (cmp->cmpf == BI_CMPF_GTLT || cmp->cmpf == BI_CMPF_TOTAL)
+      return false;
+
    /* The compare may widen, negate or take the absolute value of a source; the select
     * may not. */
    for (unsigned s = 0; s < 2; s++) {

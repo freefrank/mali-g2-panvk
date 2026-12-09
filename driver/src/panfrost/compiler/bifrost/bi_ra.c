@@ -781,6 +781,14 @@ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
    /* Pick a node satisfying bi_spill_register's preconditions */
    BITSET_WORD *no_spill = BITSET_CALLOC(l->node_count);
 
+   /* This check does not look at the stage, so outside fragment shaders it also catches
+    * whatever shares the register number (the vertex ID). Keep that as it is: only
+    * fragment shaders follow PAN_G2_PRELOAD_DIRECT. */
+   const unsigned coverage_reg =
+      ctx->stage == MESA_SHADER_FRAGMENT
+         ? bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch)
+         : bi_preload_reg_v14_layout(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch);
+
    bi_foreach_instr_global(ctx, ins) {
       bi_foreach_dest(ins, d) {
          /* Don't allow spilling coverage mask writes because the
@@ -791,8 +799,7 @@ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
              ins->op == BI_OPCODE_ZS_EMIT ||
              (ins->op == BI_OPCODE_MOV_I32 &&
               ins->src[0].type == BI_INDEX_REGISTER &&
-              ins->src[0].value ==
-                 bi_preload_reg(BI_PRELOAD_CUMULATIVE_COVERAGE, ctx->arch))) {
+              ins->src[0].value == coverage_reg)) {
             BITSET_SET(no_spill, ins->dest[d].value);
          }
       }
