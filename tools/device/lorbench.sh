@@ -10,6 +10,8 @@
 #   LOR_DDR=1 holds the DDR at its top frequency step for the run; use it for every A/B that
 #   compares per-frame GPU time.
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
+#   LOR_SAMPLE_HOOK=<script> runs "sh <script> <label>" once, in the background, when the sample
+#   window starts (uijank.sh: a UI load next to the game).
 #   The original frequency limits, the DDR minimum and the prop names are saved to
 #   $R/lorbench.state before anything is changed. A normal end, INT/TERM/HUP and lorstop.sh all
 #   restore from it; a state file left by a run that was killed hard is restored first by the next run.
@@ -129,7 +131,7 @@ fi
 # (HANDOFF 2.26), which is more than most A/B differences.
 if [ "${LOR_DDR:-0}" = 1 ]; then cat $DD/max_freq > $DD/min_freq; fi
 rm -f $R/lorbench-gu0 $R/lorbench-gu1
-nofg=0; t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=; dead=0
+hooked=; nofg=0; t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=; dead=0
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   # The game died (it has crashed at startup in hwui before): stop, or the keys below go to
@@ -189,6 +191,7 @@ while [ $t -lt $((300 + warm + samp)) ]; do
       [ -z "$up0" ] && { u0=$u; up0=$up; cat $GD/gpufreq_usage > $R/lorbench-gu0; }
       cat $GD/gpufreq_usage > $R/lorbench-gu1
       u1=$u; up1=$up
+      if [ -z "$hooked" ] && [ -n "$LOR_SAMPLE_HOOK" ]; then hooked=1; sh $LOR_SAMPLE_HOOK $label > /dev/null 2>&1 & fi
       # LOR_CNT=1: one hardware counter capture (~6 s) 10 s into the sample window.
       if [ "${LOR_CNT:-0}" = 1 ] && [ -z "$cnt" ] &&
          awk -v a=$up -v b=$up0 'BEGIN { exit !(a - b >= 10) }'; then

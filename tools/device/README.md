@@ -17,6 +17,7 @@
 | `props.sh`、`propoff.sh` | 读出 GPU 相关属性；把诊断属性复位为关闭 |
 | `state.sh`、`loaded.sh` | Eden（`com.miHoYo.Yuanshen.nightly`）的进程、线程和已加载驱动 |
 | `sffps2.sh`、`jankprobe*.sh`、`schedprobe*.sh` | SF 帧率、界面卡顿、调度采样 |
+| `uijank.sh` | 游戏旁边拉通知栏并记 SystemUI 掉帧统计（`lorbench.sh` 的 `LOR_SAMPLE_HOOK`） |
 | `shaderdiag*.sh`、`fsdiag.sh`、`pstats.sh` | 开诊断跑一次 LOR，再把属性恢复原样 |
 | `lo*.sh`、`lslogs.sh`、`cplogs.sh`、`lormaps.sh` | 拷贝 LOR 日志、配置和 maps |
 | `tomb.sh`、`klog.sh`、`dm.sh` | tombstone、kmsg 和 dmesg |
