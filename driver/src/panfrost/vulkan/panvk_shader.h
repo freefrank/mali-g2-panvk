@@ -404,6 +404,7 @@ struct panvk_shader_fau_info {
    uint32_t total_count;
    uint32_t promo_count;
    struct panvk_g2_promo_run promo[PANVK_G2_MAX_PROMO_RUNS];
+   struct pan_g2_pilot pilot;
 };
 
 struct panvk_shader_desc_info {

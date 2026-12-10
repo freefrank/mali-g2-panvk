@@ -122,6 +122,14 @@ pan_g2_bda_push(void)
    return debug_get_option_g2_bda_push();
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_pilot, "PAN_G2_PILOT", 0)
+
+unsigned
+pan_g2_pilot(void)
+{
+   return debug_get_option_g2_pilot();
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_link_vary, "PAN_G2_LINK_VARY", 0)
 
 /* Remove vertex outputs the linked fragment shader does not read (panvk). */
@@ -182,7 +190,7 @@ pan_g2_compiler_key(void)
       pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
-      pan_g2_select_limit(),
+      pan_g2_select_limit(),   pan_g2_pilot(),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }

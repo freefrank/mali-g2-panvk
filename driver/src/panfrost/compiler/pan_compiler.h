@@ -31,6 +31,55 @@ uint32_t pan_g2_compiler_key(void);
  * draw. Bit 0 fragment, bit 1 vertex, bit 2 also loads under control flow. */
 unsigned pan_g2_bda_push(void);
 
+/* PAN_G2_PILOT (experiment, default 0): panvk moves integer expressions that only depend on
+ * FAU words and constants (flag tests such as ((flags >> k) & 3) == 2) out of the shader. The
+ * command stream evaluates them once per draw and stores the results in further FAU words,
+ * the way the vendor driver's pilot shaders do. Bit 0 fragment shaders. */
+unsigned pan_g2_pilot(void);
+
+/* PAN_G2_PILOT: a straight-line program over command stream scratch registers. The leaves
+ * are FAU words (known when the draw is recorded, or read through the same pointers as
+ * the promoted runs), every root is stored to its own FAU word. Registers are assigned
+ * when the shader is compiled. */
+#define PAN_G2_PILOT_MAX_LEAVES 16
+#define PAN_G2_PILOT_MAX_OPS    256
+#define PAN_G2_PILOT_REGS       44
+enum pan_g2_pilot_opcode {
+   PAN_G2_PILOT_MOVI,   /* dst = imm */
+   PAN_G2_PILOT_AND,    /* dst = a & b */
+   PAN_G2_PILOT_OR,
+   PAN_G2_PILOT_XOR,
+   PAN_G2_PILOT_ADD,
+   PAN_G2_PILOT_SUB,
+   PAN_G2_PILOT_UMIN,
+   PAN_G2_PILOT_NOT,    /* dst = ~a */
+   PAN_G2_PILOT_SHL,    /* dst = a << imm */
+   PAN_G2_PILOT_SHR,    /* dst = a >> imm, unsigned */
+   PAN_G2_PILOT_STORE,  /* FAU word imm = a */
+   PAN_G2_PILOT_FLUSH,  /* wait for the stores before their registers are reused */
+};
+
+struct pan_g2_pilot_op {
+   uint8_t op, dst, a, b;
+   uint32_t imm;
+};
+
+struct pan_g2_pilot {
+   uint16_t op_count;
+   uint8_t leaf_count;    /* leaf i lives in scratch register i */
+   uint8_t root_count;
+   uint8_t leaf_word[PAN_G2_PILOT_MAX_LEAVES]; /* 32-bit FAU word */
+   struct pan_g2_pilot_op ops[PAN_G2_PILOT_MAX_OPS];
+};
+
+struct nir_shader;
+
+/* Hoists what fits into max_words FAU words starting at 32-bit word base_word and
+ * rewrites the shader to read them. Returns the number of words used (0: nothing changed,
+ * *out is empty). stats: nodes, candidates, roots, self-check vectors run. */
+unsigned pan_nir_g2_pilot(struct nir_shader *nir, unsigned base_word, unsigned max_words,
+                          struct pan_g2_pilot *out, unsigned stats[4]);
+
 bool pan_will_dump_shaders(unsigned arch);
 bool pan_want_debug_info(unsigned arch);
 bool pan_use_kraid(unsigned arch, mesa_shader_stage stage, bool internal);

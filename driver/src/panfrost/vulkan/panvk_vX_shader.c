@@ -1200,6 +1200,31 @@ g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
    free(keys);
    util_dynarray_fini(&loads);
 }
+
+/* PAN_G2_PILOT: see pan_nir_g2_pilot(). The new words go after the promoted constants. */
+static void
+g2_pilot_hoist(nir_shader *nir, struct panvk_shader_variant *shader)
+{
+   memset(&shader->fau.pilot, 0, sizeof(shader->fau.pilot));
+
+   if (!(nir->info.stage == MESA_SHADER_FRAGMENT && (pan_g2_pilot() & 1)))
+      return;
+
+   const unsigned base_word = shader->fau.total_count * 2;
+   /* Leave 8 64-bit FAU slots to the compiler's promoted immediates. */
+   const int budget = (int)(FAU_WORD_COUNT - 8) * 2 - (int)base_word;
+   unsigned stats[4] = {0};
+   const unsigned words =
+      budget > 0 ? pan_nir_g2_pilot(nir, base_word, budget, &shader->fau.pilot, stats) : 0;
+
+   shader->fau.total_count = DIV_ROUND_UP(base_word + words, 2);
+
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("pilot stage=%u nodes=%u cand=%u roots=%u check=%u words=%u "
+                     "leaves=%u ops=%u base=%u",
+                     nir->info.stage, stats[0], stats[1], stats[2], stats[3], words,
+                     shader->fau.pilot.leaf_count, shader->fau.pilot.op_count, base_word);
+}
 #endif
 
 struct lower_ycbcr_state {
@@ -1722,6 +1747,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    lower_load_push_consts(nir, shader);
 #if PAN_ARCH == 15
    g2_promote_bda_consts(nir, shader);
+   g2_pilot_hoist(nir, shader);
 #endif
 
    /* Reserve sysvals/push-const, the compiler may fill the remaining space with

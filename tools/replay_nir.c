@@ -119,6 +119,20 @@ static int replay_one(const char *path, const char *output_path)
         free(data);
         return 0;
     }
+    /* PAN_G2_PILOT: the dumps hold the NIR as panvk hands it to the compiler without the
+     * switch; apply the same pass here (panvk leaves 8 of the 64 FAU slots alone). */
+    if (stage == MESA_SHADER_FRAGMENT && (pan_g2_pilot() & 1) && inputs.fau.reserved < 112) {
+        struct pan_g2_pilot pilot;
+        unsigned stats[4] = {0};
+        const unsigned words = pan_nir_g2_pilot(nir, inputs.fau.reserved,
+                                                112 - inputs.fau.reserved, &pilot, stats);
+        fprintf(stderr, "PILOT nodes=%u cand=%u roots=%u check=%u words=%u leaves=%u ops=%u base=%u\n",
+                stats[0], stats[1], stats[2], stats[3], words, pilot.leaf_count, pilot.op_count,
+                inputs.fau.reserved);
+        inputs.fau.reserved = (inputs.fau.reserved + words + 1) & ~1u;
+        if (getenv("MALI_G2_REPLAY_PRINT_NIR"))
+            nir_print_shader(nir, stderr);
+    }
     fprintf(stderr, "REPLAY_BEGIN file=%s stage=%u fau_reserved=%u\n", path, stage,
             inputs.fau.reserved);
     struct util_dynarray binary = UTIL_DYNARRAY_INIT;

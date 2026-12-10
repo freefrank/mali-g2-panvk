@@ -15,6 +15,8 @@
  * A and B change every frame, so a stale read from the previous frame is caught too.
  * Between a draw and the next write of X there is a write-after-read barrier from the vertex and
  * fragment stages, so only the read-after-write hazard under test is left open.
+ * BDAWRITE_PILOT=1 (PAN_G2_PILOT): the last four words of X hold bit patterns and the shader
+ *   also writes integer tests on them and on a push constant word to the z and w channels.
  * Prints BDAWRITE_RESULT frames=.. bad_rt1=.. bad_rt2=.. first_bad=.. got=.. want=..
  */
 #define _POSIX_C_SOURCE 200809L
@@ -77,6 +79,41 @@ block_values(uint32_t frame, int second, float *v)
    float base = (float)((frame % 60) * 2 + 1 + (second ? 1 : 0));
    for (uint32_t i = 0; i < 16; i++)
       v[i] = base + 0.25f * (float)i;
+}
+
+static uint32_t
+pilot_word(uint32_t frame, int second, uint32_t i)
+{
+   uint32_t x = (frame * 4 + (second ? 2 : 0) + 1) * 2654435761u + i * 0x9e3779b9u;
+   x ^= x >> 15; x *= 0x2c1b3c6du; x ^= x >> 12; x *= 0x297a2d39u; x ^= x >> 15;
+   /* Keep the word a normal float: the compute path moves it as one. */
+   const uint32_t exp = (x >> 23) & 0xff;
+   if (exp == 0) x |= 1u << 23;
+   if (exp == 0xff) x &= ~(1u << 23);
+   return x;
+}
+
+/* The fragment shader's tests (fixtures/bdawrite.frag, PILOT). */
+static void
+pilot_want(const uint32_t *w, uint32_t k, float *mask_out, float *acc_out)
+{
+   const int c0 = ((w[0] >> 3) & 3u) == 3u;
+   const int c1 = ((w[0] >> 8) & 7u) == 5u;
+   const int c2 = (w[1] & 0xffu) < 37u;
+   const int c3 = ((w[1] | k) & 0x00100000u) != 0u;
+   const int c4 = ((w[2] + k) & 0x10u) != 0u;
+   const int c5 = ((w[2] - w[3]) >> 31) == 1u;
+   const int c6 = (~w[3] & 0xf0u) == 0x30u;
+   const int c7 = (((w[0] << 5) ^ w[1]) & 0x4000u) != 0u;
+   const int c8 = (int32_t)(w[0] & 0xffffu) < (int32_t)(w[1] & 0xffffu);
+   const int c9 = ((c0 ? w[2] : w[3]) & 1u) != 0u;
+   const int c10 = (w[3] & 0xfffu) >= (k & 0xfffu);
+   const int c11 = ((k >> 4) & 3u) == 2u;
+   const int c12 = (c2 && !c6) || c5;
+   *mask_out = (float)(c0 | c1 << 1 | c2 << 2 | c3 << 3 | c4 << 4 | c5 << 5 | c6 << 6 | c7 << 7 |
+                       c8 << 8 | c9 << 9 | c10 << 10);
+   *acc_out = (float)(c1 | c2 << 1 | c3 << 2 | c4 << 3 | c5 << 4 | c6 << 5 | c7 << 6 | c8 << 7 |
+                      c9 << 8 | c11 << 9 | c12 << 10);
 }
 
 struct target {
@@ -265,14 +302,20 @@ main(int argc, char **argv)
    /* BDAWRITE_OUTSIDE=1: the read inside the branch is at offset 48, outside the bytes the shader
     * reads unconditionally. */
    const int outside = getenv("BDAWRITE_OUTSIDE") && getenv("BDAWRITE_OUTSIDE")[0] == '1';
+   const int pilot = getenv("BDAWRITE_PILOT") && getenv("BDAWRITE_PILOT")[0] == '1';
    smi.codeSize = outside ? sizeof(bdawrite_frag_outside_spv) : sizeof(bdawrite_frag_spv);
    smi.pCode = outside ? bdawrite_frag_outside_spv : bdawrite_frag_spv;
+   if (pilot) {
+      if (outside) { fprintf(stderr, "BDAWRITE_PILOT excludes BDAWRITE_OUTSIDE\n"); return 1; }
+      smi.codeSize = sizeof(bdawrite_frag_pilot_spv);
+      smi.pCode = bdawrite_frag_pilot_spv;
+   }
    CHECK(vkCreateShaderModule(device, &smi, NULL, &fs));
    smi.codeSize = sizeof(bdawrite_comp_spv);
    smi.pCode = bdawrite_comp_spv;
    CHECK(vkCreateShaderModule(device, &smi, NULL, &cs));
 
-   struct { uint64_t base; uint32_t flag; uint32_t pad; } pc;
+   struct { uint64_t base; uint32_t flag; uint32_t key; } pc;
    VkPushConstantRange graphics_range = {VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc)};
    VkPipelineLayoutCreateInfo gli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
       .pushConstantRangeCount = 1, .pPushConstantRanges = &graphics_range};
@@ -387,6 +430,16 @@ main(int argc, char **argv)
       float a[16], b[16];
       block_values(frame, 0, a);
       block_values(frame, 1, b);
+      uint32_t words[2][4], keys[2];
+      for (unsigned i = 0; i < 2; i++) {
+         for (unsigned j = 0; j < 4; j++)
+            words[i][j] = pilot_word(frame, i, j);
+         keys[i] = pilot_word(frame, i, 7);
+      }
+      if (pilot) {
+         memcpy(a + 12, words[0], 16);
+         memcpy(b + 12, words[1], 16);
+      }
       memcpy((char *)mapped[1], a, 64);
       memcpy((char *)mapped[1] + 64, b, 64);
 
@@ -422,7 +475,7 @@ main(int argc, char **argv)
          vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, graphics_pipeline);
          pc.base = x_address;
          pc.flag = step ? 0 : 1;
-         pc.pad = 0;
+         pc.key = pilot ? keys[step] : 0;
          vkCmdPushConstants(cmd, graphics_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
          vkCmdDraw(cmd, 3, 1, 0, 0);
          vkCmdEndRenderPass(cmd);
@@ -452,6 +505,8 @@ main(int argc, char **argv)
             const float *p = i ? b : a;
             want[c] = p[c] + p[8 + c] + (i ? 0.0f : p[(outside ? 12 : 4) + c]);
          }
+         if (pilot)
+            pilot_want(words[i], keys[i], &want[2], &want[3]);
          const char *base = (const char *)mapped[2] + (size_t)i * SIZE * SIZE * texel;
          uint32_t frame_bad = 0;
          for (uint32_t px = 0; px < SIZE * SIZE; px++) {

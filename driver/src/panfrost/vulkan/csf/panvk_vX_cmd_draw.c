@@ -2378,6 +2378,102 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
    if (any)
       cs_flush_stores(b);
 }
+
+/* PAN_G2_PILOT: evaluate the shader's pilot program (g2_pilot_hoist()) and store its
+ * results in the FAU buffer. Leaves that are promoted constants are read through the same
+ * pointer as the copy above; every other FAU word was filled in when the buffer was
+ * prepared, so its value is an immediate. */
+static void
+g2_emit_pilot(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+              const struct panvk_shader_variant *shader, struct pan_ptr fau)
+{
+   const struct pan_g2_pilot *p = &shader->fau.pilot;
+   if (!p->op_count || !fau.gpu)
+      return;
+
+   const uint64_t *push = cmdbuf->state.push_constants.data;
+   const uint32_t *fau_cpu = fau.cpu;
+   struct cs_index src = cs_scratch_reg64(b, PAN_G2_PILOT_REGS);
+   struct cs_index dst = cs_scratch_reg64(b, PAN_G2_PILOT_REGS + 2);
+   uint64_t cur_ptr = 0;
+
+   for (unsigned l = 0; l < p->leaf_count; l++) {
+      const unsigned word = p->leaf_word[l];
+      const struct panvk_g2_promo_run *run = NULL;
+
+      for (unsigned r = 0; r < shader->fau.promo_count; r++) {
+         const struct panvk_g2_promo_run *q = &shader->fau.promo[r];
+         if (word >= q->fau_word && word < (unsigned)q->fau_word + q->nwords) {
+            run = q;
+            break;
+         }
+      }
+
+      struct cs_index reg = cs_scratch_reg32(b, l);
+      if (!run) {
+         cs_move32_to(b, reg, fau_cpu[word]);
+      } else if (!push[run->ptr_word]) {
+         cs_move32_to(b, reg, 0);
+      } else {
+         if (cur_ptr != push[run->ptr_word]) {
+            cur_ptr = push[run->ptr_word];
+            cs_move64_to(b, src, cur_ptr);
+         }
+         cs_load32_to(b, reg, src, run->src_off + (word - run->fau_word) * 4);
+      }
+   }
+
+   cs_move64_to(b, dst, fau.gpu);
+   for (unsigned i = 0; i < p->op_count; i++) {
+      const struct pan_g2_pilot_op *op = &p->ops[i];
+      struct cs_index d = cs_scratch_reg32(b, op->dst);
+      struct cs_index x = cs_scratch_reg32(b, op->a);
+      struct cs_index y = cs_scratch_reg32(b, op->b);
+
+      switch (op->op) {
+      case PAN_G2_PILOT_MOVI:
+         cs_move32_to(b, d, op->imm);
+         break;
+      case PAN_G2_PILOT_AND:
+         cs_and32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_OR:
+         cs_or32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_XOR:
+         cs_xor32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_ADD:
+         cs_add32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_SUB:
+         cs_sub32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_UMIN:
+         cs_umin32(b, d, x, y);
+         break;
+      case PAN_G2_PILOT_NOT:
+         cs_not32(b, d, x);
+         break;
+      case PAN_G2_PILOT_SHL:
+         cs_lshift_imm32(b, d, x, op->imm);
+         break;
+      case PAN_G2_PILOT_SHR:
+         cs_rshift_imm_u32(b, d, x, op->imm);
+         break;
+      case PAN_G2_PILOT_STORE:
+         cs_store32(b, x, dst, op->imm * 4);
+         break;
+      case PAN_G2_PILOT_FLUSH:
+         cs_flush_stores(b);
+         break;
+      default:
+         UNREACHABLE("pilot op");
+      }
+   }
+
+   cs_flush_stores(b);
+}
 #endif
 
 static VkResult
@@ -2421,7 +2517,8 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
    }
 
    if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS) ||
-       (PAN_ARCH == 15 && fs && fs->fau.promo_count)) {
+       (PAN_ARCH == 15 && fs &&
+        (fs->fau.promo_count || fs->fau.pilot.op_count))) {
       uint64_t fau_ptr = 0;
 
       if (fs) {
@@ -2433,6 +2530,7 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
 #if PAN_ARCH == 15
          g2_copy_promoted_consts(cmdbuf, b, fs, push_uniforms, 1);
+         g2_emit_pilot(cmdbuf, b, fs, push_uniforms);
 #endif
 
          fau_ptr = cmdbuf->state.gfx.fs.push_uniforms |
