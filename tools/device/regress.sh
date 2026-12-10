@@ -7,7 +7,8 @@
 #
 # Layout under /data/local/tmp/mali-g2 (prepare with tools/device/regress-prep.sh):
 #   bin/vulkan_msaa bin/vulkan_tiles   shaders/*.spv   drv/<tag>/libvulkan_panfrost.so
-# "vendor" means /vendor/lib64/hw/vulkan.mali.so. REGRESS_SUITES="msaa" or "tiles" runs one part.
+# "vendor" means /vendor/lib64/hw/vulkan.mali.so. REGRESS_SUITES="msaa" or "tiles" runs one part;
+# "depthrb" (not in the default "msaa tiles") adds depth/stencil read-back cases.
 # Output: /storage/emulated/0/Download/panvk-regress/<tag>.txt, one "case PASS|FAIL [us]" line each.
 export PATH=/system/bin:/system/xbin
 unset LD_PRELOAD LD_LIBRARY_PATH
@@ -35,7 +36,8 @@ for tag in $tags; do
     r=\$(env \"\$@\" MALI_G2_TILES_TIMING=1 MALI_G2_TILES_PASSES=9 timeout 120 \$R/bin/vulkan_tiles \$d \$S/tiles_sample.comp.spv 1920 1308 41 37 \$S/tiles_depth.vert.spv \$S/tiles.frag.spv 2>&1 | grep -oE 'TILES_(PASS|FAIL)|render_median_us=[0-9.]+' | sed 's/TILES_//; s/render_median_us=//' | tr '\n' ' ')
     echo \"tiles-\$name \${r:-FAIL}\" >> \$f
   }
-  case \" $suites \" in *\" tiles \"*) ;; *) echo \"\$tag pass=\$(grep -c ' PASS' \$f) fail=\$(grep -c FAIL \$f)\"; continue;; esac
+  case \" $suites \" in *\" tiles \"*|*\" depthrb \"*) ;; *) echo \"\$tag pass=\$(grep -c ' PASS' \$f) fail=\$(grep -c FAIL \$f)\"; continue;; esac
+  case \" $suites \" in *\" tiles \"*)
   tiles rgba8 X=0
   tiles rgba16f MALI_G2_TILES_RT_FORMAT=97
   tiles d16 MALI_G2_TILES_DEPTH_FORMAT=124
@@ -48,6 +50,17 @@ for tag in $tags; do
   tiles d24s8-blend-scissor-load-partial MALI_G2_TILES_DEPTH_FORMAT=129 MALI_G2_TILES_WHITE=1 MALI_G2_TILES_BLEND=1 MALI_G2_TILES_SCISSOR=1 MALI_G2_TILES_LOAD_DRAW=1 MALI_G2_TILES_PARTIAL_RENDER=1
   tiles idx16 MALI_G2_TILES_INDEX_BITS=16
   tiles idx32-negoffset MALI_G2_TILES_INDEX_BITS=32 MALI_G2_TILES_VERTEX_OFFSET=-30000
+  ;; esac
+  # Opt-in (REGRESS_SUITES=\"depthrb\" or \"msaa tiles depthrb\"): the cases above never read the
+  # depth/stencil values back, these do (DEPTH_READBACK) and also round-trip them (DEPTH_ROUNDTRIP).
+  case \" $suites \" in *\" depthrb \"*)
+  tiles d16-rb MALI_G2_TILES_DEPTH_FORMAT=124 MALI_G2_TILES_DEPTH_READBACK=1
+  tiles d32-rb MALI_G2_TILES_DEPTH_FORMAT=126 MALI_G2_TILES_DEPTH_READBACK=1
+  tiles d24s8-rb MALI_G2_TILES_DEPTH_FORMAT=129 MALI_G2_TILES_DEPTH_READBACK=1
+  tiles d32s8-rb MALI_G2_TILES_DEPTH_FORMAT=130 MALI_G2_TILES_DEPTH_READBACK=1
+  tiles d24s8-roundtrip MALI_G2_TILES_DEPTH_FORMAT=129 MALI_G2_TILES_DEPTH_ROUNDTRIP=1
+  tiles d32s8-roundtrip MALI_G2_TILES_DEPTH_FORMAT=130 MALI_G2_TILES_DEPTH_ROUNDTRIP=1
+  ;; esac
   echo \"\$tag pass=\$(grep -c ' PASS' \$f) fail=\$(grep -c FAIL \$f)\"
 done
 chmod -R a+r \$out

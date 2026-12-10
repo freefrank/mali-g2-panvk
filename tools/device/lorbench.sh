@@ -10,6 +10,9 @@
 #   LOR_DDR=1 holds the DDR at its top frequency step for the run; use it for every A/B that
 #   compares per-frame GPU time.
 #   props are system properties (debug.mesa.panvk.*), set for the run and cleared after.
+#   The original frequency limits, the DDR minimum and the prop names are saved to
+#   $R/lorbench.state before anything is changed. A normal end, INT/TERM/HUP and lorstop.sh all
+#   restore from it; a state file left by a run that was killed hard is restored first by the next run.
 # Output line: label tag map fps frames secs gpu_mhz top_mhz (gpufreq_top, not pinned); log and screenshot in Download/panvk-lor/.
 export PATH=/system/bin:/system/xbin
 unset LD_PRELOAD LD_LIBRARY_PATH
@@ -19,19 +22,76 @@ P=io.github.freefrank.lostodyssey
 R=/data/local/tmp/mali-g2
 LD=/data/media/0/Android/data/$P/files/logs
 out=/storage/emulated/0/Download/panvk-lor
-mkdir -p $out
 # The driver directory LOR has selected (from its newest log), kept as is; the original library
-# is saved once to $R/lor-orig.so.
-dd=$(grep -ho 'LO_CUSTOM_DRIVER_DIR=[^ ]*' $(ls -t $LD/runtime-*.log | head -3) | head -1 | sed 's/.*=//; s#/$##')
+# is saved once to $R/lor-orig.so. Runs on the system driver log no directory, so look back over
+# more logs and then at the directory this tablet has always used; if that does not exist either,
+# stop before touching anything (copying into a directory LOR does not use would record the run
+# under the wrong driver).
+dd=$(grep -ho 'LO_CUSTOM_DRIVER_DIR=[^ ]*' $(ls -t $LD/runtime-*.log 2>/dev/null | head -30) 2>/dev/null </dev/null | head -1 | sed 's/.*=//; s#/$##')
 dd=${dd:-/data/user/0/$P/files/gpu_driver/panvk-mali-g2-vtnowait-8a1dd93-cd5aea84}
+if [ -z "$dd" ] || [ ! -d "$dd" ]; then
+  # A vendor run needs no driver directory if the original library was saved before.
+  if [ $tag != vendor ] || [ ! -e $R/lor-orig.so ]; then
+    echo "lorbench: LOR driver directory not found in $LD/runtime-*.log (got '$dd'); start LOR once with a custom driver selected" >&2
+    exit 1
+  fi
+fi
+mkdir -p $out
 [ -e $R/lor-orig.so ] || cp $dd/libvulkan_panfrost.so $R/lor-orig.so
 u=$(stat -c %u /data/data/$P)
-# tag "vendor": select LOR's "System GPU driver" (empty "selected" in shared_prefs/gpu_driver.xml)
-# for this run; the preference file is restored afterwards.
 GP=/data/data/$P/shared_prefs/gpu_driver.xml
+GD=/sys/class/devfreq/gpufreq_core; TD=/sys/class/devfreq/gpufreq_top; DD=/sys/class/devfreq/ddr_devfreq
+ST=$R/lorbench.state; BAK=$R/lor-gpu_driver.xml.bak
+HZ=${LOR_HZ:-979200000}
+props=; for p in "$@"; do props="$props ${p%%=*}"; done
+tpin_on=; [ -n "$LOR_TOP_HZ" ] && tpin_on=1
+pin=; tpin=; cleaned=
+kill_pins() { for q in $(ps -A -o PID,ARGS | grep -E '^ *[0-9]+ sh [^ ]*pinfreq' | awk '{print $1}'); do kill $q; done; }
+restore_xml() { if [ -s $BAK ]; then cat $BAK > $GP; rm -f $BAK; fi; }
+restore_freq() {
+  [ -n "$pin" ] && kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
+  [ -n "$tpin_on" ] && { [ -n "$tpin" ] && kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
+  [ -n "$dmin" ] && echo $dmin > $DD/min_freq
+  for q in $props; do setprop $q ""; done
+}
+# Restores everything lorbench changed, once: called at the normal end, from the signal traps and
+# from EXIT.
+cleanup() {
+  [ -n "$cleaned" ] && return; cleaned=1
+  trap '' INT TERM HUP
+  am force-stop $P
+  restore_xml
+  restore_freq
+  rm -f $ST
+}
+# The originals: from a state file an earlier run left behind (it died before restoring, and the
+# pins or the DDR floor may still be in place), else what the system holds now.
+omin=; omax=; tmin=; tmax=; dmin=
+if [ -s $ST ]; then
+  . $ST
+  echo "lorbench: restoring the state left by an interrupted run" >&2
+  kill_pins; am force-stop $P; restore_xml; restore_freq
+  props=; for p in "$@"; do props="$props ${p%%=*}"; done
+  tpin_on=; [ -n "$LOR_TOP_HZ" ] && tpin_on=1
+else
+  if [ -n "$(ps -A -o PID,ARGS | grep -E '^ *[0-9]+ sh [^ ]*pinfreq')" ]; then
+    echo "lorbench: a pinfreq from an earlier run is still active and no state file exists; run lorstop.sh first" >&2
+    exit 1
+  fi
+  omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
+  tmin=$(cat $TD/min_freq); tmax=$(cat $TD/max_freq)
+fi
+[ -z "$dmin" ] && [ "${LOR_DDR:-0}" = 1 ] && dmin=$(cat $DD/min_freq)
+printf "omin=%s\nomax=%s\ntmin=%s\ntmax=%s\ndmin=%s\ntpin_on=%s\nprops='%s'\n" "$omin" "$omax" "$tmin" "$tmax" "$dmin" "$tpin_on" "$props" > $ST
+trap cleanup EXIT
+trap 'cleanup; exit 1' INT TERM HUP
+# tag "vendor": select LOR's "System GPU driver" (empty "selected" in shared_prefs/gpu_driver.xml)
+# for this run; the preference file is restored afterwards. A backup left by an interrupted vendor
+# run holds the user's real selection, so it is never overwritten; any other tag puts it back first.
+if [ $tag != vendor ]; then am force-stop $P; restore_xml; fi
 if [ $tag = vendor ]; then
   am force-stop $P
-  cp -p $GP $R/lor-gpu_driver.xml.bak
+  [ -s $BAK ] || cp -p $GP $BAK
   # Rewrite in place (cat >) so the file keeps the app's owner and SELinux label.
   sed 's#<string name="selected">[^<]*</string>#<string name="selected"></string>#' $R/lor-gpu_driver.xml.bak > $R/lor-gpu_driver.xml.new
   cat $R/lor-gpu_driver.xml.new > $GP; rm -f $R/lor-gpu_driver.xml.new
@@ -56,14 +116,10 @@ FD=/sys/class/devfreq/ddr_devfreq/cur_freq
 echo -1000 > /proc/$$/oom_score_adj 2>/dev/null
 lim=${LOR_GPU_LIMIT_PAGES:-786432}   # 3 GiB of GPU pages, then stop the game
 minavail=${LOR_MIN_AVAIL_KB:-1500000}
-GD=/sys/class/devfreq/gpufreq_core; omin=$(cat $GD/min_freq); omax=$(cat $GD/max_freq)
-HZ=${LOR_HZ:-979200000}
-TD=/sys/class/devfreq/gpufreq_top; tmin=$(cat $TD/min_freq); tmax=$(cat $TD/max_freq); tpin=
 if [ -n "$LOR_TOP_HZ" ]; then
   sh $R/pinfreq.sh $LOR_TOP_HZ $((300 + warm + samp)) 0 $TD > /dev/null 2>&1 &
   tpin=$!
 fi
-pin=
 if [ "$HZ" != 0 ]; then
   sh $R/pinfreq.sh $HZ $((300 + warm + samp)) > /dev/null 2>&1 &
   pin=$!
@@ -71,10 +127,9 @@ fi
 # LOR_DDR=1 holds the DDR at its top step for the run. Left alone, the DDR governor settles on
 # different steps from one run to the next and our per-frame GPU time follows it by 13-16%
 # (HANDOFF 2.26), which is more than most A/B differences.
-DD=/sys/class/devfreq/ddr_devfreq; dmin=
-if [ "${LOR_DDR:-0}" = 1 ]; then dmin=$(cat $DD/min_freq); cat $DD/max_freq > $DD/min_freq; fi
+if [ "${LOR_DDR:-0}" = 1 ]; then cat $DD/max_freq > $DD/min_freq; fi
 rm -f $R/lorbench-gu0 $R/lorbench-gu1
-t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=; dead=0
+nofg=0; t=0; log=; map=; mapts=; killed=; k=0; kb=0; lastkey=0; lt=0; fs=0; fn=0; ft=0; fdd=0; u0=; u1=; up0=; up1=; cnt=; dead=0
 while [ $t -lt $((300 + warm + samp)) ]; do
   pid=$(pidof $P)
   # The game died (it has crashed at startup in hwui before): stop, or the keys below go to
@@ -105,14 +160,21 @@ while [ $t -lt $((300 + warm + samp)) ]; do
       # - then Z (A) on the save slot. Keys stop at "scene load".
       lt=$(( $(date +%s) - t0 ))
       if [ $lt -ge 6 ] && [ $((lt - lastkey)) -ge 3 ]; then
-        lastkey=$lt; k=$((k + 1))
-        u=$(grep -m1 'update check:' $log)
-        if [ -n "$u" ] && [ "${u#*up-to-date}" = "$u" ] && [ $kb = 0 ]; then
-          input keyevent --longpress KEYCODE_X; kb=1
-        elif grep -q "content create 'save'" $log || [ $((k % 2)) = 0 ]; then
-          input keyevent --longpress KEYCODE_Z
+        lastkey=$lt
+        # Only while LOR is the resumed activity; a crash dialog, the browser or the user's own
+        # app in front must not get the key.
+        if ! dumpsys activity activities | grep -m1 topResumedActivity | grep -q $P; then
+          nofg=$((nofg + 1))
         else
-          input keyevent --longpress KEYCODE_ENTER
+          k=$((k + 1))
+          u=$(grep -m1 'update check:' $log)
+          if [ -n "$u" ] && [ "${u#*up-to-date}" = "$u" ] && [ $kb = 0 ]; then
+            input keyevent --longpress KEYCODE_X; kb=1
+          elif grep -q "content create 'save'" $log || [ $((k % 2)) = 0 ]; then
+            input keyevent --longpress KEYCODE_Z
+          else
+            input keyevent --longpress KEYCODE_ENTER
+          fi
         fi
       fi
     fi
@@ -138,14 +200,8 @@ while [ $t -lt $((300 + warm + samp)) ]; do
   sleep 1; t=$((t + 1))
 done
 screencap -p $out/$label-end.png
-am force-stop $P
-if [ $tag = vendor ] && [ -s $R/lor-gpu_driver.xml.bak ]; then
-  cat $R/lor-gpu_driver.xml.bak > $GP; rm -f $R/lor-gpu_driver.xml.bak
-fi
-[ -n "$pin" ] && kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
-[ -n "$tpin" ] && { kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
-[ -n "$dmin" ] && echo $dmin > $DD/min_freq
-for p in "$@"; do setprop ${p%%=*} ""; done
+cleanup
+[ $nofg -gt 0 ] && echo "lorbench: $nofg key presses skipped, LOR was not in front" >&2
 [ -n "$log" ] && cp $log $out/$label.log
 res=none
 if [ -n "$mapts" ]; then

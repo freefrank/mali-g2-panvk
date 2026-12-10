@@ -584,6 +584,16 @@ int main(int argc, char **argv)
     if (!frames || frames > 120) return 2;
     unsigned tested_frames = 0;
     for (unsigned frame = 0; frame < frames; frame++) {
+        /* Poison the readback area (and the vertex_store results) so a copy or draw that never
+         * ran in this submit cannot pass on the previous frame's data. The memory is
+         * HOST_COHERENT, so plain stores need no flush. A textured run keeps the first 16 bytes:
+         * they are the texture upload source, rewritten below. */
+        memset((uint8_t *)pixels + (textured ? 16 : 0), 0xa5, 1024 - (textured ? 16 : 0));
+        if (vertex_store) {
+            uint32_t *results = (void *)((uint8_t *)pixels + 2048);
+            results[0] = 0;   /* atomicOr target must start at 0 */
+            results[1] = results[2] = results[3] = 0xa5a5a5a5u;
+        }
         if (textured) {
             uint8_t upload[16];
             for (unsigned i = 0; i < sizeof(upload); i++)
