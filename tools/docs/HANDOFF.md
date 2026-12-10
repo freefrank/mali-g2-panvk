@@ -1233,7 +1233,51 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
 - 三个较早的 `vulkan_bdawrite` 模式加 PILOT：bad 0。
 - tile 夹具：我们各配置之间没有 md5 不一致；`tiles_xe_epilogue` 颜色和深度 `TILES_PASS`。
 - `regress` 开关栈 + PILOT 36/36，默认 36/36；`vulkan_draw` 10/10；`dmesg` 0。
-- 计时和 LOR 对照：待补
+- **计时**（979.2 MHz、DDR 锁最高档、9 个 pass 1920×1308、41 帧中位，µs，两轮；v 原厂，a 开关栈加 `ISEL=255`，p = a 加 `PILOT=1`，q = p 换成 `ISEL=1535`）：
+
+  | 用例 | v | a | p | q |
+  | --- | ---: | ---: | ---: | ---: |
+  | tiles_xe_epilogue | 1418 / 1414 | 1460 / 1479 | 1455 / 1487 | 1475 / 1533 |
+  | tiles_xe_h6 | 3609 / 3619 | 3826 / 3832 | 3761 / 3768 | 3656 / 3652 |
+  | tiles_xe_h6p | 3243 / 3242 | 3342 / 3339 | 3330 / 3355 | 3329 / 3332 |
+
+  `PILOT` 只在 h6 上快 1.7%。`tiles_xe_epilogue` 的 a 比 exp80 同配置（1418–1427）慢约 3%，原厂没变；`work/chain-bis86.sh` 排在队尾按构建二分。LOR 里 exp83 和 exp84 的 i 行 `ITER_FRAG_ACTIVE` 相同，这 3% 没有出现在游戏里。
+
+#### G. `PAN_G2_PILOT` 在 LOR 里：净亏，保持默认 0；这一类（uniform 测试）到此为止
+
+exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 `IDVS_SPEC=1`，p = i 加 `PILOT=1`。每帧 M：
+
+| | i97 | p97 | i98 | p98 |
+| --- | ---: | ---: | ---: | ---: |
+| GPU_ACTIVE | 16.69 | 17.23 | 16.52 | 16.71 |
+| GPU_ITER_ACTIVE | 14.97 | 15.20 | 15.01 | 15.19 |
+| ITER_FRAG_ACTIVE | 14.54 | 14.44 | 14.56 | 14.43 |
+| ITER_TILER_ACTIVE | 2.83 | 3.33 | 2.85 | 3.34 |
+| LSU_ACTIVE | 1.63 | 2.63 | 1.64 | 2.65 |
+| MCU_ACTIVE | 2.22 | 2.55 | 2.01 | 2.03 |
+| EXEC_INSTR_CVT | 108.50 | 104.70 | 108.34 | 104.71 |
+| EXEC_ISSUE_SLOT_ANY | 474.2 | 466.6 | 473.5 | 466.6 |
+| EXEC_CORE_ACTIVE | 209.5 | 209.3 | 209.8 | 209.3 |
+
+- 开关进了游戏：`EXEC_INSTR_CVT` 两轮都是 −3.5%。
+- 片元只省 0.10 / 0.13 M；命令流里按 draw 算字的代价是 tiler 侧 +0.5 M、`LSU_ACTIVE` +1.0 M，`GPU_ITER_ACTIVE` +0.2 M。代价约是收益的三倍。
+- 即使命令流代价为零，上限也只有片元那 0.1 M。所以 STORE 合批、FAU 字数放宽、pilot 支持 phi / `fneg` / `b2f32` 都不再做。
+- **静态语料总数不能再当目标。** 离线静态 CVT −20%，游戏里动态 CVT −3.5%，`EXEC_CORE_ACTIVE` 没动：热的片元变体不是语料里按数量占多的那些。下一个编译器改动之前先要知道采样窗口里实际画的是哪些变体。
+- 位 12/13（分支前等待）没有上机：比 pilot 更小的静态改动，不单独为它出构建；有别的构建时顺带测一对。
+
+#### H. 离线试过、没有提交的两项（补丁在 `work/isel/pilot-fau-ext.patch`）
+
+- **FAU 字数上限**。v15 的源操作数是 9 位：`256 | page<<6 | idx`，448 以上是特殊常量，所以字 128–191 在编码上放得下（`fau_page_index` = 1）；上游注释说已知硬件都只有 64 个 FAU 槽，没有实机验证。把上限放到 192 字回放语料（`ISEL=14591` 加 `PILOT=1`）：2281189 → 2247688 条（−1.5%），被字数截断的 shader 1939 → 1274（剩下的卡在 256 条 pilot 指令上）。160 字是 2254648。收益太小，没有做实机探针。
+- **pilot 认 uniform 的 phi、`fneg`、`b2f32`**。LOR 每个片元 shader 尾段的颜色钳位下界是 `flag ? -max : 0`（一个 if 包四条取负）；swizzle 的常量分支是 `b2f32(sel == 5)`。把这些也算进字里，`fs-122` 482 → 472 条，但 44 个基础字加 68 个 pilot 字已经到 128 上限，要和条件抢字。原厂在同一处用 `FCLAMP r, u0, u8`，上下界都是 pilot 字。
+
+#### I. 和原厂的计数器再对一遍（i97 / i98 对 qv1 / qv2，每帧 M）
+
+- 纹理操作数相同（`TEX_FILT_NUM_OPERATIONS` 61.0 对 60.2），读得多：`BEATS_RD_TEX` 46.0 对 38.8（+7.2），`L2_READ_LOOKUP` 22.6 对 17.2，`TEX_TFCH_STARVED_PENDING_DATA_FETCH` 107.6 对 86.0。
+- `TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS` 3.65 对 0；我们的 L1 CT / CL 操作各少约 4 M，`RP` 16.3 对 19.2。多读的 7.2 M 拍约等于每个 direct path 操作 2 拍。
+- LOR 里我们不是 AFBC 的采样图像（`mods83.txt`）：BC 纹理、R32G32F 960×640 两张（AO）、R32F 1920×1280（AO 的线性深度）、R32F 1728×1728（阴影图）。AO 关掉后 direct path 是 1.49 M（2.29）。
+- 已有的描述符快照里，原厂的 AFBC 纹理 `Texel interleave: false`、非 AFBC 的 RGBA8 是 `Clump ordering: Linear`；我们的 AFBC 纹理 `Texel interleave: true`，非 AFBC 用 `Tiled U-Interleaved`。v15 的 `Clump Ordering` 还多出 `Block-linear interleaved 16x16 / 8x16 / 8x8` 和 `Interleaved 64k`，我们没有用。
+- 原厂对 R32F / R32G32F 采样纹理写的 plane 还没看到：`work/chain-vcap87.sh` 抓 `vulkan_fsrun visibility`（2.29 里我们全走 direct path、原厂走缓存的那个用例）两边的 kick 快照。
+- 另外两处差距没变：`GPU_ACTIVE − GPU_ITER_ACTIVE` 1.5–1.7 对 0.76–0.96（`MCU_ACTIVE` 2.0–2.2 对 0.74–0.91），`EXEC_CORE_OCCUPANCY_75` 35.5 对 4.4（其中约 28 M 属于 AO，2.25）。
 
 ## 3. 差距目前的结论
 
