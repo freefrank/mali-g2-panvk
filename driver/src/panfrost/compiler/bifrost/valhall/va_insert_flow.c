@@ -267,6 +267,13 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
       bi_flow(ctx, bi_after_block(blk), flow);
    }
 
+   /* PAN_G2_ISEL bit 12: the waits both successors start with happen ahead of the branch.
+    * The NOP goes in once, after the analysis (va_insert_flow_control_nops). */
+   u_foreach_bit(slot, blk->g2_hoist) {
+      if (state.write[slot] || ((state.varying | state.memory) & BITFIELD_BIT(slot)))
+         blk->g2_hoist_flow |= bi_pop_slot(&state, slot);
+   }
+
    /* To figure out progress, diff scoreboard_out */
    progress = !!memcmp(&state, &blk->scoreboard_out, sizeof(state));
 
@@ -276,7 +283,7 @@ scoreboard_block_update(bi_context *ctx, bi_block *blk)
 }
 
 static void
-va_assign_scoreboard(bi_context *ctx)
+va_run_scoreboard(bi_context *ctx)
 {
    u_worklist worklist;
    bi_worklist_init(ctx, &worklist);
@@ -297,6 +304,227 @@ va_assign_scoreboard(bi_context *ctx)
    }
 
    u_worklist_fini(&worklist);
+}
+
+static bi_instr *
+g2_last_instr(bi_block *blk)
+{
+   bi_foreach_instr_in_block_rev(blk, I) {
+      if (I->op != BI_OPCODE_NOP)
+         return I;
+   }
+
+   return NULL;
+}
+
+/* The slots a block waits for within its first `look` instructions, before it sends a
+ * message. *through: the block ended inside that window, so what its successors start
+ * with comes right after. */
+static uint8_t
+g2_entry_waits(bi_block *blk, unsigned look, bool *through)
+{
+   uint8_t waits = 0;
+   unsigned n = 0;
+
+   *through = true;
+
+   bi_foreach_instr_in_block(blk, I) {
+      if (I->op == BI_OPCODE_NOP)
+         continue;
+
+      if (n++ >= look) {
+         *through = false;
+         break;
+      }
+
+      waits |= I->flow & BITFIELD_MASK(VA_NUM_GENERAL_SLOTS);
+
+      if (bi_get_opcode_props(I)->message) {
+         *through = false;
+         break;
+      }
+   }
+
+   return waits;
+}
+
+static void
+va_assign_scoreboard(bi_context *ctx)
+{
+   bi_foreach_block(ctx, block) {
+      block->g2_ant = 0;
+      block->g2_hoist = 0;
+      block->g2_hoist_flow = 0;
+   }
+
+   va_run_scoreboard(ctx);
+
+   if (ctx->arch < 15 || !(pan_g2_isel() & 4096))
+      return;
+
+   /* Least fixed point of: a block starts with a wait for a slot if it waits for it in
+    * its first instructions, or it ends there and all its successors start with it. */
+   const unsigned look = (pan_g2_isel() & 8192) ? 4 : 1;
+   bool progress;
+
+   do {
+      progress = false;
+
+      bi_foreach_block_rev(ctx, block) {
+         bool through;
+         uint8_t ant = g2_entry_waits(block, look, &through);
+
+         if (through && bi_num_successors(block)) {
+            uint8_t all = BITFIELD_MASK(VA_NUM_GENERAL_SLOTS);
+
+            bi_foreach_successor(block, succ)
+               all &= succ->g2_ant;
+
+            ant |= all;
+         }
+
+         if (ant != block->g2_ant) {
+            block->g2_ant = ant;
+            progress = true;
+         }
+      }
+   } while (progress);
+
+   bool any = false;
+
+   bi_foreach_block(ctx, block) {
+      bi_instr *last = g2_last_instr(block);
+
+      if (!block->successors[0] || !block->successors[1] || !last ||
+          last->op != BI_OPCODE_BRANCHZ_I16)
+         continue;
+
+      block->g2_hoist = block->successors[0]->g2_ant & block->successors[1]->g2_ant;
+      any |= block->g2_hoist != 0;
+   }
+
+   if (!any)
+      return;
+
+   /* Again, with those waits in the model: the waits they make redundant go away */
+   bi_foreach_instr_global_safe(ctx, I) {
+      if (I->op == BI_OPCODE_NOP && I->flow)
+         bi_remove_instruction(I);
+      else
+         I->flow = 0;
+   }
+
+   bi_foreach_block(ctx, block) {
+      block->scoreboard_in = (struct bi_scoreboard_state){0};
+      block->scoreboard_out = (struct bi_scoreboard_state){0};
+   }
+
+   va_run_scoreboard(ctx);
+}
+
+/* PAN_G2_FLOW_CHECK=1: walk the finished instructions and count the ones that touch a
+ * register (or memory, or the varying hidden register) a message may still be writing.
+ * Flow control on an instruction takes effect after it; on a branch it is taken to hold
+ * on both ways out, as the pass above places it. */
+static void
+g2_check_block(bi_block *blk, struct bi_scoreboard_state *st, unsigned *bad)
+{
+   bi_foreach_instr_in_block(blk, I) {
+      uint8_t need = 0;
+      uint64_t regs = bi_read_mask(I) | bi_write_mask(I);
+
+      for (unsigned slot = 0; slot < ARRAY_SIZE(st->write); ++slot) {
+         if (st->write[slot] & regs)
+            need |= BITFIELD_BIT(slot);
+      }
+
+      if (bi_ld_vary_writes_hidden_register(I))
+         need |= st->varying;
+
+      if (bi_is_memory_access(I))
+         need |= st->memory;
+
+      if (I->op == BI_OPCODE_BARRIER) {
+         for (unsigned i = 0; i < VA_NUM_GENERAL_SLOTS; ++i) {
+            if (st->write[i] || ((st->varying | st->memory) & BITFIELD_BIT(i)))
+               need |= BITFIELD_BIT(i);
+         }
+      }
+
+      if (need && bad) {
+         fprintf(stderr, "FLOW_CHECK block %u op %s needs slots %x\n", blk->index,
+                 bi_get_opcode_props(I)->name, need);
+         (*bad)++;
+      }
+
+      /* What a missing wait leaves pending stays pending: one report per message */
+      bi_push_instr(st, I);
+
+      uint8_t pop = 0;
+
+      if (I->flow >= VA_FLOW_WAIT0 && I->flow <= VA_FLOW_WAIT012)
+         pop = I->flow;
+      else if (I->flow == VA_FLOW_WAIT0126 || I->flow == VA_FLOW_WAIT)
+         pop = BITFIELD_MASK(BI_NUM_SLOTS);
+
+      u_foreach_bit(slot, pop) {
+         uint8_t gone = bi_pop_slot(st, slot);
+         (void)gone;
+      }
+   }
+}
+
+unsigned
+va_g2_validate_flow(bi_context *ctx)
+{
+   unsigned bad = 0;
+   struct bi_scoreboard_state *out =
+      rzalloc_array(NULL, struct bi_scoreboard_state, ctx->num_blocks);
+   bool progress;
+
+   do {
+      progress = false;
+
+      bi_foreach_block(ctx, blk) {
+         struct bi_scoreboard_state st = {0};
+
+         bi_foreach_predecessor(blk, pred) {
+            const struct bi_scoreboard_state *p = &out[(*pred)->index];
+
+            for (unsigned i = 0; i < BI_NUM_SLOTS; ++i)
+               st.write[i] |= p->write[i];
+
+            st.varying |= p->varying;
+            st.memory |= p->memory;
+         }
+
+         g2_check_block(blk, &st, NULL);
+
+         if (memcmp(&st, &out[blk->index], sizeof(st))) {
+            out[blk->index] = st;
+            progress = true;
+         }
+      }
+   } while (progress);
+
+   bi_foreach_block(ctx, blk) {
+      struct bi_scoreboard_state st = {0};
+
+      bi_foreach_predecessor(blk, pred) {
+         const struct bi_scoreboard_state *p = &out[(*pred)->index];
+
+         for (unsigned i = 0; i < BI_NUM_SLOTS; ++i)
+            st.write[i] |= p->write[i];
+
+         st.varying |= p->varying;
+         st.memory |= p->memory;
+      }
+
+      g2_check_block(blk, &st, &bad);
+   }
+
+   ralloc_free(out);
+   return bad;
 }
 
 /*
@@ -402,6 +630,8 @@ va_insert_flow_control_nops(bi_context *ctx)
    va_assign_scoreboard(ctx);
    bi_analyze_helper_terminate(ctx);
 
+   unsigned g2_hoisted = 0;
+
    bi_foreach_block(ctx, block) {
       /* Handle discards along control flow edges */
       if (va_discard_before_block(block))
@@ -465,6 +695,14 @@ va_insert_flow_control_nops(bi_context *ctx)
          }
       }
 
+      if (block->g2_hoist_flow) {
+         bi_instr *last = g2_last_instr(block);
+
+         assert(last && last->op == BI_OPCODE_BRANCHZ_I16);
+         bi_flow(ctx, bi_before_instr(last), block->g2_hoist_flow);
+         g2_hoisted++;
+      }
+
       /* Terminate helpers after the last use */
       if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
           block->pass_flags && bi_block_terminates_helpers(block)) {
@@ -501,6 +739,9 @@ va_insert_flow_control_nops(bi_context *ctx)
 
    if (frag && !start->pass_flags)
       bi_flow(ctx, bi_before_block(start), VA_FLOW_DISCARD);
+
+   if (g2_hoisted && debug_get_bool_option("PAN_G2_FLOW_CHECK", false))
+      fprintf(stderr, "G2_HOIST blocks=%u\n", g2_hoisted);
 }
 
 /*

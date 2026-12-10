@@ -1012,6 +1012,11 @@ typedef struct bi_block {
     */
    bool needs_nop;
 
+   /* PAN_G2_ISEL bit 12: slots every successor waits for on entry (g2_ant), and the
+    * slots this block waits for ahead of its conditional branch (g2_hoist: asked for,
+    * g2_hoist_flow: pending when the block was analysed). */
+   uint8_t g2_ant, g2_hoist, g2_hoist_flow;
+
    /* Flags available for pass-internal use */
    uint8_t pass_flags;
 

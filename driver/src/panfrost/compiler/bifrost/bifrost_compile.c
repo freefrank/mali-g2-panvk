@@ -4347,6 +4347,14 @@ pan_g2_fuse_csel(void)
  *           and the threshold is the count of whichever constant sits at that index:
  *           with 34 free words and 24 constants a shader still built the ones used
  *           less than 52 times with MOV_IMM.
+ *   bit 12: a wait that both successors of a conditional branch start with is done once
+ *           ahead of the branch, where it rides on the instruction before it. Left at the
+ *           start of a block it has nothing to ride on and costs a NOP: with the tests of
+ *           a uniform word in a chain of ifs, every arm that touches a texture result
+ *           started with one.
+ *   bit 13: with bit 12, a successor counts as starting with the wait when the wait is
+ *           within its first four instructions (bit 12 alone: its first instruction, or
+ *           the block is only a branch).
  */
 DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 0)
 
@@ -4690,6 +4698,13 @@ bi_compile_variant_nir(nir_shader *nir,
       va_assign_slots(ctx);
       va_insert_flow_control_nops(ctx);
       va_merge_flow(ctx);
+
+      if (ctx->arch >= 15 && debug_get_bool_option("PAN_G2_FLOW_CHECK", false)) {
+         unsigned bad = va_g2_validate_flow(ctx);
+
+         if (bad)
+            fprintf(stderr, "FLOW_CHECK_FAIL %u\n", bad);
+      }
       va_mark_last(ctx);
    } else {
       bi_schedule(ctx);
