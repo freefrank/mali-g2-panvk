@@ -42,7 +42,8 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_shared_sb, "PANVK_G2_SHARED_SB", true)
 /* PANVK_G2_PASS_NOSIG: bit 0, the fragment subqueue does not bump its sync object after each
  * render pass; bit 1, with PANVK_G2_SHARED_SB, neither does the vertex/tiler subqueue after
  * tiling. Only barriers wait on these sync objects, and they drain the subqueue and signal it
- * themselves. */
+ * themselves. Bit 2: a subqueue that does not signal does not load its sync object address
+ * either. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_pass_nosig, "PANVK_G2_PASS_NOSIG", 3)
 /* PANVK_G2_ZS_EXP (debug.mesa.panvk.g2.zs.exp), experiment, default off. A fragment shader that
  * writes depth forces late depth/stencil kill. Bit 0: keep the early kill (on the rasterized
@@ -5316,11 +5317,18 @@ flush_tiling(struct panvk_cmd_buffer *cmdbuf)
 #if PAN_ARCH >= 11
    struct cs_index sync_addr = cs_scratch_reg64(b, 0);
    struct cs_index add_val = cs_scratch_reg64(b, 2);
+   bool vt_signals = true;
 
-   cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
-                offsetof(struct panvk_cs_subqueue_context, syncobjs));
+#if PAN_ARCH == 15
+   vt_signals = !debug_get_option_g2_shared_sb() ||
+                (debug_get_option_g2_pass_nosig() & 6) != 6;
+#endif
+   if (vt_signals) {
+      cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
 
-   cs_move64_to(b, add_val, 1);
+      cs_move64_to(b, add_val, 1);
+   }
    cs_vt_end(b, cs_defer_indirect());
 #if PAN_ARCH == 15
    if (debug_get_option_g2_shared_sb()) {
@@ -5917,10 +5925,15 @@ issue_fragment_jobs(struct panvk_cmd_buffer *cmdbuf)
 
    cs_move32_to(b, tiler_count, td_count);
 
-   cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
-                offsetof(struct panvk_cs_subqueue_context, syncobjs));
-   cs_add_imm64(b, sync_addr, sync_addr,
-                PANVK_SUBQUEUE_FRAGMENT * sizeof(struct panvk_cs_sync64));
+#if PAN_ARCH == 15
+   if ((debug_get_option_g2_pass_nosig() & 5) != 5)
+#endif
+   {
+      cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
+                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
+      cs_add_imm64(b, sync_addr, sync_addr,
+                   PANVK_SUBQUEUE_FRAGMENT * sizeof(struct panvk_cs_sync64));
+   }
 
    cs_iter_sb_update(cmdbuf, PANVK_SUBQUEUE_FRAGMENT, sb_update_scratch_regs,
                      sb_upd_ctx) {

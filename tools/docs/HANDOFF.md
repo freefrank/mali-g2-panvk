@@ -1678,7 +1678,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_TILER_INITIAL_CHUNKS` / `PANVK_G2_TILER_MAX_CHUNKS` | 5 / 1024 | tiler heap 大小 |
 | `PANVK_G2_EXPERIMENTAL` | 1 | 0 时关闭实验性特性 |
 | `PANVK_G2_SHARED_SB` | 1 | VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步（2.3、2.5） |
-| `PANVK_G2_PASS_NOSIG` | 3 | 位 0：FRAG 每个 pass 后不 signal；位 1（要求 SHARED_SB）：VT 每次 tiling 后不 signal |
+| `PANVK_G2_PASS_NOSIG` | 3 | 位 0：FRAG 每个 pass 后不 signal；位 1（要求 SHARED_SB）：VT 每次 tiling 后不 signal；位 2（值 7）：不 signal 的队列也不再读同步对象地址（FRAG 每个 pass 少一条 load、一条加法和随之而来的等 LS；VT 每次 tiling 少一条 load、一条 move）。审计查出的死指令，exp104，未上机；合成探针里不带屏障的 pass 我们和原厂的 MCU 单价本来就持平（2964 对 2953 周期），预期收益很小 |
 | `PANVK_G2_QUIET_SKIP` | 3 | 位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前。LAZY_WAITS 打开时见 2.4 |
 | `PANVK_G2_OWED_COMPUTE` | 0 | 需要 `PANVK_G2_QUIET_SKIP` 位 1、`LAZY_WAITS` 关。位 0：只有没录过工作的计算队列在等片元队列时，IRD 放宽照常进行，计算队列的等待记成欠账，到它要录命令、signal、命令缓冲结束等时机再结清；位 1：计算队列的只读缓存失效一起推后；位 2（值 4）**不安全**，只做反向对照。未上机（2.49） |
 | `PANVK_G2_DISPATCH_NOSIG` | 1 | 应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
