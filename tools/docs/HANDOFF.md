@@ -1407,7 +1407,7 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 - 1 档相对基线多出来的 tiler 时间全是等位置着色：`TILER_ACTIVE` +0.52 / +0.52，`PRIMASSY_POS_SHADER_WAIT` +0.51 / +0.52，同时 `COMPUTE_ACTIVE`（16 核合计）+6.67、`L2_EXT_W_STALL` +2.0、`L2_WR_MSG_IN_STALL` +1.2、`FRAG_FPK_ACTIVE` +3.7 / +3.3；三角形、图元、IDVS 任务、warp 数不变。测量开关（只动投影 draw）下这些都不动。
 - **不是 HSR / 覆盖率标志**：3 档（只改 `DCD0` 的 kill / update，`Shader Modifies Coverage` 和 `DCD2` 保持保守）相对 1 档 `ITER_TILER_ACTIVE` +0.005 / +0.012，`GPU_ACTIVE` −0.04 / −0.09，片元收益相同。增量跟着“深度更新从 late 变 early”走。
 - 每帧约 77 次命令流选择是谁（`panvk-zscs`）：投影 `f6a2f615` 10 次（写模板）；其余全是写深度的 alpha test draw，更新 late → early：`b0f33cc2` 约 20、`399c21d9` 约 16、`92197845` 约 7、`83b2cb6d` 约 6、`0c951481` 约 5、`0928c414` 约 4……前 10 个占 97%。这约 66 个 draw 没带来片元收益（1 档和只动投影的测量开关片元差相同），却带来 tiler 的 +0.5 M。
-- 指令缩短开关在游戏里没有收益（相对 1 档，M / 帧，第 1 轮 / 第 2 轮）：
+- 这几个开关只让整帧的发射量变了不到 1%，所以这一轮没有检验“缩短执行路径”本身（相对 1 档，M / 帧，第 1 轮 / 第 2 轮）：
 
 | 计数器 | tb | fu |
 | --- | ---: | ---: |
@@ -1418,8 +1418,24 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 | `EXEC_INSTR_SFU` | +0.00 / +0.02 | +1.67 / +1.71 |
 | `LS_MEM_READ_SHORT` | −0.68 / −0.71 | +0.66 / +0.77 |
 
-  `TEX_SIZE_FAU` 只让 4601 个片元 shader 里的 17 个拿到尺寸字。fu 把 CVT 换成了 FMA / SFU，`GPU_ACTIVE` 两轮都略差。tb 对 1 档的 profile 一对：每帧总采样 86.11 对 86.00 M，各行在 ±9% 的轮间波动内。
+  `TEX_SIZE_FAU` 只让 4601 个片元 shader 里的 17 个拿到尺寸字。fu 的 CVT −8.6、FMA +4、SFU +1.7 合计约 −3 M（整帧约 186 M），`EXEC_ISSUE_SLOT_ANY` −2.9 / +0.8（整帧 474），`GPU_ACTIVE` 两轮都略差；是哪个开关加了 FMA / SFU 没查。tb 对 1 档的 profile 一对：每帧总采样 86.11 对 86.00 M，各行在 ±9% 的轮间波动内。
 - 整帧对照原厂（qv1 / qv2 对 i97 / i98，2.35 的文件）：`FRAG_SHADER_THREADS` 40.5 对 40.5、`FRAG_LZS_TEST` 12.8 对 12.8、`FRAG_LZS_KILL` 11.6 对 11.5，原厂同样 late kill；`PANVK_G2_ZS_GUARD` 少跑的 140 万线程是原厂没有的。剩下的差在每线程的发射量（`EXEC_ISSUE_SLOT_ANY` 379 对 474）、纹理读拍数（`BEATS_RD_TEX` 38.8 对 46.0，`TEX_FILT` 次数相同）和片元迭代器之外的时间（`ITER_TILER_ACTIVE` 1.57 对 2.84）。
+
+**片元时间跟什么走**（已有的整帧计数器成对相减，同场景、979 MHz、DDR 9600，按 31.6 万三角形折算，M / 帧）
+
+| 对照 | `ITER_FRAG_ACTIVE` | `EXEC_ISSUE_SLOT_ANY` | `EXEC_INSTR_CVT` | `LS_MEM_READ_SHORT` | `BEATS_RD_TEX` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 五开关（b11/b12）→ 加 `ISEL` 等、无 `BDA_PUSH`（n83/n84） | −0.65 | −68 | −31 | 0 | 0 |
+| 加 `BDA_PUSH=5`（p11/p12）→ 开关栈 i（i91–i98） | −0.37 | −40.5 | −18.5 | −1.1 | 0 |
+| n83/n84 → 开关栈 i（只差 `BDA_PUSH`） | −1.15 | −25 | −1 | −36.6 | 0 |
+| 开关栈 i → 丢投影 draw | −2.10 | −73 | −17 | −3.7 | −7.95 |
+| 开关栈 i → `ZS_NODISCARD_HASH` | −0.80 | −35.5 | −8.5 | – | −3.5 |
+| 开关栈 i → 原厂（qv1/qv2） | −1.70 | −95 | −31 | −1.4 | −7.2 |
+
+- 只减 CVT 发射的两行都是每 M 个发射槽约 0.0095 M 片元时间。只差 `BDA_PUSH` 的那行扣掉发射槽后，每 M 次 LS 读约 0.025 M。
+- 按这两个价格，丢投影 draw 和测量开关两行还各剩 1.3 M 和 0.46 M 解释不了，除以纹理读拍数是每 M 拍 0.13–0.165 M。
+- 套到“开关栈 i → 原厂”：发射槽 95 M 约值 0.9 M，剩下约 0.8 M 和多读的 7.2 M 拍纹理（`TEX_FILT` 次数相同）量级相当。所以纹理读拍数和发射量是并列的两块，前者一直没查到原因；阴影一项里原厂 +5.8 对我们 +8.3 M 拍。
+- 这是用现成数据反推的价格，不是受控实验：各行里发射、LS 读、纹理拍数一起变，价格之间有相关。
 
 **MCU 探针（`work/mcu-probe2.sh`，exp80，64×64、每帧 400 个 pass）**：每个 pass 的周期按 `ITER_TILER_JOB_COMPLETED` 归一（`ITER_FRAG_JOB_COMPLETED` 在我们这边是它的一半，不能用）。
 
