@@ -1624,6 +1624,7 @@ levels、LOD、samples、交换顺序、像素格式、过滤、wrap、seamless�
   1. `lorbench.sh` 第一次用先跑一轮短的，中途用 `lorstop.sh` 停掉，手工核对每个还原点：没有 `pinfreq` 进程、`gpufreq_core` 1593600000 / 119370000、`gpufreq_top` 1593600000 / 238740000、DDR 下限 836000000、`debug.mesa` 只剩 `log.alloc=0`、`lorbench.state` 已删、LOR 的驱动偏好没变。再跑一轮被 TERM 的，核对同样的点。
   2. 新的 `vulkan_draw`（每帧重置读回区）和 `regress.sh` 的 `depthrb` 用例先在原厂驱动和 exp100 上跑，确认测试本身的期望值没问题，再用来把关。
 - **然后**：① 拉回并分析 `sg100/` 第 1 轮；② `chain-g102.sh`（`TAG=exp104`）回归门，另用 `ISEL=767`、`ISEL=33535`（767 加位 15）、`PASS_NOSIG=7` 各跑一遍 `regress` 和 tiles 夹具图；③ **在途数重测**（`chain-if104.sh exp104`，预期收益最大，提到前面）；④ `probe102.sh`；⑤ 游戏内对照：g1 / `OWED_COMPUTE` 1、3 / `ISEL=767` / FPK / guard 4；⑥ 丢 draw 链 `run99.sh`。
+- **BCn（用户 2026-12-10 问）**：v15 上 BC 走硬件解码，没有仿真（`panvk_bc_emu` 只对 arch 6–7）。`textureCompressionBC` 要求 GPU 的 `TEXTURE_FEATURES_0` 里 BC1–BC7 十个格式位全有（`panvk_vX_physical_device.c:298`），单个格式按各自的位判断。BC1 / BC3 在平板上实测过采样，和原厂持平（2.46）；BC2、BC4–BC7 没单独测过，寄存器的值也没记录。平板回来后读一次格式支持（`vulkaninfo` 或 `vkGetPhysicalDeviceFormatProperties`）补上。
 - **平板清理**：只留最新两个驱动（exp100、exp104），删 exp98 / exp99 / exp101 和旧日志、截图。
 
 ## 3. 差距目前的结论
