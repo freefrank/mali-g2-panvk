@@ -4210,6 +4210,341 @@ va_gather_stats(bi_context *ctx, unsigned size, struct valhall_stats *out,
    va_count_stats(ctx, nr_ins, size, &counts, out);
 }
 
+/* PAN_G2_ISEL bit 16: ushr and iand are selected one by one (RSHIFT_OR with zero, then
+ * LSHIFT_AND by zero), so a bit field extract (x >> n) & m costs two instructions. When the
+ * shift has no other use, both become one RSHIFT_AND.i32 (x, m, n) = (x >> n) & m; the mask may
+ * be either source of the AND. Logical shifts of 32-bit words only, without inversions. */
+static void
+g2_fuse_rshift_and(bi_context *ctx)
+{
+   unsigned *uses = calloc(ctx->ssa_alloc, sizeof(unsigned));
+   bi_instr **defs = calloc(ctx->ssa_alloc, sizeof(bi_instr *));
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_ssa_src(I, s)
+         uses[I->src[s].value]++;
+      bi_foreach_ssa_dest(I, d)
+         defs[I->dest[d].value] = I;
+   }
+
+   bi_foreach_instr_global_safe(ctx, I) {
+      if (I->op != BI_OPCODE_LSHIFT_AND_I32 || I->not_result ||
+          I->src[2].type != BI_INDEX_CONSTANT || I->src[2].value != 0)
+         continue;
+
+      for (unsigned k = 0; k < 2; ++k) {
+         bi_index r = I->src[k], m = I->src[1 - k];
+
+         if (!bi_is_ssa(r) || r.neg || r.abs || r.swizzle != BI_SWIZZLE_H01 ||
+             uses[r.value] != 1 || m.neg || m.abs || m.swizzle != BI_SWIZZLE_H01)
+            continue;
+
+         bi_instr *S = defs[r.value];
+         if (!S || S->op != BI_OPCODE_RSHIFT_OR_I32 || S->arithmetic || S->not_result ||
+             S->nr_dests != 1 || !bi_is_equiv(S->src[1], bi_zero()) || S->src[1].neg ||
+             S->src[0].neg || S->src[0].abs || S->src[0].swizzle != BI_SWIZZLE_H01)
+            continue;
+
+         bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+         bi_rshift_and_i32_to(&b, I->dest[0], S->src[0], m, S->src[2], false);
+         bi_remove_instruction(I);
+         bi_remove_instruction(S);
+         break;
+      }
+   }
+
+   free(uses);
+   free(defs);
+}
+
+/* PAN_G2_ISEL bit 15: a copy of one register word to another, or of a constant / uniform word
+ * into a register. */
+static bool
+g2_is_word_copy(const bi_instr *I)
+{
+   if (I->nr_dests != 1 || I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].offset)
+      return false;
+
+   bi_index s = I->src[0];
+   if (s.abs || s.neg || s.swizzle != BI_SWIZZLE_H01)
+      return false;
+
+   if (I->op == BI_OPCODE_MOV_I32)
+      return s.type == BI_INDEX_REGISTER ? !s.offset : s.type == BI_INDEX_FAU;
+
+   return I->op == BI_OPCODE_IADD_IMM_I32 && !I->saturate &&
+          (bi_is_equiv(s, bi_zero()) ||
+           bi_is_equiv(s, bi_fau(BIR_FAU_IMMEDIATE | 0, false)));
+}
+
+/* Value of a register at the end of a run of copies: still the register r (copy == NULL,
+ * reg == r), another register's value at the start of the run, or what copy (a constant or
+ * uniform copy) writes. */
+struct g2_copy_val {
+   const bi_instr *copy;
+   unsigned reg;
+};
+
+static void
+g2_apply_copy(struct g2_copy_val *val, const bi_instr *I)
+{
+   if (I->src[0].type == BI_INDEX_REGISTER)
+      val[I->dest[0].value] = val[I->src[0].value];
+   else
+      val[I->dest[0].value] = (struct g2_copy_val){.copy = I};
+}
+
+/* Emit the parallel copy "r = val[r] for every r in need" with single-word moves; a cycle goes
+ * through tmp. Returns the number of moves, or ~0 when a cycle needs tmp and there is none.
+ * With emit false it only counts. */
+static unsigned
+g2_emit_parallel_copy(bi_builder *b, const struct g2_copy_val *val, uint64_t need,
+                      int tmp, bool emit)
+{
+   struct g2_copy_val cur[64];
+   memcpy(cur, val, sizeof(cur));
+   unsigned moves = 0;
+
+   while (need) {
+      /* Registers some pending copy still reads */
+      uint64_t read = 0;
+      u_foreach_bit64(r, need) {
+         if (!cur[r].copy)
+            read |= BITFIELD64_BIT(cur[r].reg);
+      }
+
+      bool progress = false;
+      u_foreach_bit64(r, need) {
+         if (read & BITFIELD64_BIT(r))
+            continue;
+
+         if (emit) {
+            if (cur[r].copy && cur[r].copy->op == BI_OPCODE_IADD_IMM_I32)
+               bi_iadd_imm_i32_to(b, bi_register(r), cur[r].copy->src[0],
+                                  cur[r].copy->index);
+            else if (cur[r].copy)
+               bi_mov_i32_to(b, bi_register(r), cur[r].copy->src[0]);
+            else
+               bi_mov_i32_to(b, bi_register(r), bi_register(cur[r].reg));
+         }
+         moves++;
+         need &= ~BITFIELD64_BIT(r);
+         progress = true;
+      }
+
+      if (progress)
+         continue;
+
+      /* Only cycles are left: park one register of a cycle in tmp */
+      if (tmp < 0)
+         return ~0;
+
+      unsigned r = u_bit_scan64(&(uint64_t){need});
+      if (emit)
+         bi_mov_i32_to(b, bi_register(tmp), bi_register(r));
+      moves++;
+
+      u_foreach_bit64(q, need) {
+         if (!cur[q].copy && cur[q].reg == r)
+            cur[q].reg = tmp;
+      }
+   }
+
+   return moves;
+}
+
+/* PAN_G2_ISEL bit 15. Out of SSA, each phi gets a temporary that every predecessor writes and
+ * the joining block copies again into the phi's register; when the temporaries do not land on
+ * the final registers both copies stay. The colour of the common Lost Odyssey epilogue goes
+ * through two such joins and the copies into the BLEND registers (another run after ATEST).
+ *
+ * For a block whose predecessors all come before it and lead only to it: take the copies at
+ * its start, together with the later ones that can move up to the start (nothing between
+ * reads or writes their destination or writes their source), and the run of copies each
+ * predecessor ends with. Replay both runs on the register values; every register still live
+ * at the start of the block, without those copies, gets its replayed value with one parallel
+ * copy at the end of the predecessor. Done only when no predecessor ends up with more copies
+ * than its run plus the block's, one ends up with fewer, and the shader does not end up with
+ * more copies in all. Every register the result writes
+ * was written by the copies it replaces, including the one a cycle is parked in. */
+static void
+g2_merge_join_copies(bi_context *ctx)
+{
+   bi_postra_liveness(ctx);
+
+   bi_foreach_block(ctx, join) {
+      if (!bi_num_predecessors(join))
+         continue;
+
+      bool ok = true;
+      bi_foreach_predecessor(join, pred) {
+         if ((*pred)->index >= join->index || (*pred)->successors[1] ||
+             (*pred)->successors[0] != join)
+            ok = false;
+
+         /* The parallel copy goes in front of the branch, which must not read a register */
+         bi_instr *last = list_is_empty(&(*pred)->instructions)
+                             ? NULL
+                             : list_last_entry(&(*pred)->instructions, bi_instr, link);
+         if (last && last->branch_target) {
+            bi_foreach_src(last, s) {
+               if (last->src[s].type == BI_INDEX_REGISTER)
+                  ok = false;
+            }
+         }
+      }
+      if (!ok)
+         continue;
+
+      /* The block's copies that can move to its start */
+      bi_instr *jc[16];
+      unsigned njc = 0, scanned = 0;
+      uint64_t skip_read = 0, skip_write = 0;
+      uint64_t written = 0;
+
+      bi_foreach_instr_in_block(join, I) {
+         if (I->branch_target || ++scanned > 24 || njc == ARRAY_SIZE(jc))
+            break;
+
+         if (g2_is_word_copy(I)) {
+            unsigned d = I->dest[0].value;
+            bool src_ok = I->src[0].type != BI_INDEX_REGISTER ||
+                          !(skip_write & BITFIELD64_BIT(I->src[0].value));
+
+            if (src_ok && !((skip_read | skip_write) & BITFIELD64_BIT(d))) {
+               jc[njc++] = I;
+               written |= BITFIELD64_BIT(d);
+               continue;
+            }
+         }
+
+         bi_foreach_src(I, s) {
+            if (I->src[s].type == BI_INDEX_REGISTER)
+               skip_read |= BITFIELD64_MASK(bi_count_read_registers(I, s))
+                            << I->src[s].value;
+         }
+         bi_foreach_dest(I, d) {
+            if (I->dest[d].type == BI_INDEX_REGISTER)
+               skip_write |= BITFIELD64_MASK(bi_count_write_registers(I, d))
+                             << I->dest[d].value;
+         }
+      }
+
+      if (!njc)
+         continue;
+
+      /* Live at the start of the block once its copies are gone */
+      uint64_t live = join->reg_live_out;
+      bi_foreach_instr_in_block_rev(join, I) {
+         bool moved = false;
+         for (unsigned i = 0; i < njc; ++i)
+            moved |= (jc[i] == I);
+         if (!moved)
+            live = bi_postra_liveness_ins(live, I);
+      }
+
+      /* Plan every predecessor first; change nothing unless all of them can be done */
+      struct {
+         struct g2_copy_val val[64];
+         uint64_t need;
+         int tmp;
+         unsigned run;
+      } *plan = calloc(bi_num_predecessors(join), sizeof(*plan));
+      unsigned p = 0, old_total = njc, new_total = 0;
+      bool better = false;
+
+      bi_foreach_predecessor(join, pred) {
+         struct g2_copy_val *val = plan[p].val;
+         for (unsigned r = 0; r < 64; ++r)
+            val[r] = (struct g2_copy_val){.reg = r};
+
+         /* The run of copies the predecessor ends with */
+         bi_instr *first = NULL;
+         unsigned run = 0;
+         bi_foreach_instr_in_block_rev(*pred, I) {
+            if (I->branch_target && !first && !run)
+               continue;
+            if (!g2_is_word_copy(I))
+               break;
+            first = I;
+            run++;
+         }
+
+         uint64_t wr = written;
+         if (first) {
+            for (bi_instr *I = first; &I->link != &(*pred)->instructions;
+                 I = list_entry(I->link.next, bi_instr, link)) {
+               if (I->branch_target)
+                  break;
+               g2_apply_copy(val, I);
+               wr |= BITFIELD64_BIT(I->dest[0].value);
+            }
+         }
+         for (unsigned i = 0; i < njc; ++i)
+            g2_apply_copy(val, jc[i]);
+
+         uint64_t need = 0;
+         u_foreach_bit64(r, live) {
+            if (val[r].copy || val[r].reg != r)
+               need |= BITFIELD64_BIT(r);
+         }
+
+         /* A register to park a cycle in: one the copies already clobber, dead after them
+          * and not read by the parallel copy. */
+         uint64_t srcs = 0;
+         u_foreach_bit64(r, need) {
+            if (!val[r].copy)
+               srcs |= BITFIELD64_BIT(val[r].reg);
+         }
+         uint64_t spare = wr & ~live & ~srcs;
+         plan[p].tmp = spare ? (int)u_bit_scan64(&spare) : -1;
+         plan[p].need = need;
+         plan[p].run = run;
+
+         unsigned moves = g2_emit_parallel_copy(NULL, val, need, plan[p].tmp, false);
+         if (moves == ~0u || moves > run + njc)
+            ok = false;
+         else if (moves < run + njc)
+            better = true;
+         old_total += run;
+         new_total += moves;
+         p++;
+      }
+
+      /* Nor more copies in all: each predecessor gets its own copy of the block's */
+      if (new_total > old_total)
+         ok = false;
+
+      if (ok && better) {
+         p = 0;
+         bi_foreach_predecessor(join, pred) {
+            /* Drop the run, then emit the parallel copy in its place */
+            unsigned run = plan[p].run;
+            bi_foreach_instr_in_block_safe_rev(*pred, I) {
+               if (!run)
+                  break;
+               if (I->branch_target)
+                  continue;
+               bi_remove_instruction(I);
+               run--;
+            }
+
+            bi_builder b = bi_init_builder(ctx, bi_after_block_logical(*pred));
+            g2_emit_parallel_copy(&b, plan[p].val, plan[p].need, plan[p].tmp, true);
+            p++;
+         }
+
+         for (unsigned i = 0; i < njc; ++i)
+            bi_remove_instruction(jc[i]);
+
+         /* Liveness of the predecessors changed */
+         bi_postra_liveness(ctx);
+      }
+
+      free(plan);
+   }
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -4218,6 +4553,9 @@ bi_opt_post_ra(bi_context *ctx)
           bi_is_equiv(ins->dest[0], ins->src[0]))
          bi_remove_instruction(ins);
    }
+
+   if (ctx->arch >= 15 && (pan_g2_isel() & 32768))
+      g2_merge_join_copies(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
@@ -4355,6 +4693,13 @@ pan_g2_fuse_csel(void)
  *   bit 13: with bit 12, a successor counts as starting with the wait when the wait is
  *           within its first four instructions (bit 12 alone: its first instruction, or
  *           the block is only a branch).
+ *   bit 15: after register allocation, the copies a block starts with (out of SSA: phi
+ *           temporary to phi register, and the moves into the BLEND registers that can go
+ *           up to the start) merge with the copies each predecessor ends with into one
+ *           parallel copy per predecessor (g2_merge_join_copies).
+ *   bit 16: (x >> n) & m with a shift used once becomes one RSHIFT_AND.i32
+ *           (g2_fuse_rshift_and).
+ * Bit 14 is in bifrost_nir.c.
  */
 DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 0)
 
@@ -4554,6 +4899,9 @@ bi_compile_variant_nir(nir_shader *nir,
 
    bi_lower_opt_instructions(ctx);
    bi_lower_mkvec_swz(ctx);
+
+   if (ctx->arch >= 15 && (pan_g2_isel() & 65536))
+      g2_fuse_rshift_and(ctx);
 
    if (ctx->arch >= 9) {
       va_lower_isel(ctx);
