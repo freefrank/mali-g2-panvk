@@ -193,9 +193,9 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.36）
+## 2. 实验记录（2.1–2.44）
 
-每节先给结论。细节和原始数字见快照中同编号的章节。
+每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
 ### 2.1 2026-12-07 夜间自动模式（memory group 等）
 
@@ -1278,6 +1278,14 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 - 已有的描述符快照里，原厂的 AFBC 纹理 `Texel interleave: false`、非 AFBC 的 RGBA8 是 `Clump ordering: Linear`；我们的 AFBC 纹理 `Texel interleave: true`，非 AFBC 用 `Tiled U-Interleaved`。v15 的 `Clump Ordering` 还多出 `Block-linear interleaved 16x16 / 8x16 / 8x8` 和 `Interleaved 64k`，我们没有用。
 - 原厂对 R32F / R32G32F 采样纹理写的 plane 还没看到：`work/chain-vcap87.sh` 抓 `vulkan_fsrun visibility`（2.29 里我们全走 direct path、原厂走缓存的那个用例）两边的 kick 快照。
 - 另外两处差距没变：`GPU_ACTIVE − GPU_ITER_ACTIVE` 1.5–1.7 对 0.76–0.96（`MCU_ACTIVE` 2.0–2.2 对 0.74–0.91），`EXEC_CORE_OCCUPANCY_75` 35.5 对 4.4（其中约 28 M 属于 AO，2.25）。
+
+### 2.44 2026-12-10 片元回放、exp85 游戏对照、片元样本采集与 AFBC
+
+- **片元回放工具 `0719c1f`**：`vulkan_fsrun` 支持跨描述符集、BDA 和仅编译模式。llvmpipe 上旧版单集 set 2 用例的读回逐字节一致。新用例覆盖 set 0/2 同号 binding、20 元素纹理数组和 push constant 中的 BDA 指针，8×8 读回 64/64 像素符合 CPU 期望值 `[64,128,191,255]`。仅编译路径调用了快照 hook，且未生成像素转储；五种非法 BDA 偏移均被拒绝。Android NDK 构建已通过，像素 oracle 跑在 llvmpipe。证据见本机 `tools/work/sol-fsrun/{compat,check}.log`。
+- **exp85，LOR 同场景六次运行**：i 为开关栈加 `ISEL=255`、`IDVS_SPEC=1`，k 仅把 `ISEL` 改为 2303，q 在 k 上加 `PILOT=1`。同一地图 `u11_0_scrw`（id=2）、`building=0`，GPU 约 979 MHz、DDR 9600 MHz。每次合计三个窗口（约 6.01 s），按 `TRIANGLES / 316000` 估算帧数，计数器总数除以估计帧数，单位为百万。两轮 i/k/q 的 `GPU_ACTIVE` 分别为 16.660 / 16.629 / 16.835 和 16.530 / 16.676 / 16.524。k 对 i 无一致整帧收益；q 对 k 的 `ITER_TILER_ACTIVE` 增加 9.17% / 9.44%，`LSU_ACTIVE` 增加 27.26% / 28.07%，`GPU_ACTIVE` 一升一降。原始日志和计算脚本在本机 `tools/work/sol-fsrun/lor-exp85/`，见 `comparison.log` 和 `compare.py`。
+- **片元样本采集 `2bdd386`**：`PANVK_G2_FS_PROFILE` 默认 0，正值每录制 1024 个可采集 draw 检查秒数阈值，负值按录制 draw 数触发 `partial`。已有应用遮挡查询的 draw 跳过采集，继续写应用自己的查询。正常销毁时追加 `final`，输出到 `Download/panvk-fsprof/<pid>-<device_id>.txt`。Mali-G2 用 0 和 −1 各跑一次 [合成探针](../fixtures/vulkan_draw_fsprof_probe.patch)（`8009abd`）。每次同进程建立两个逻辑 `VkDevice`，每设备 3/3 帧、256/256 像素正确，应用自己的两次查询均为 256。关闭时无采集日志；开启后两个设备各有独立 `final`，均为 1536 个通过样本、2 个录制 draw、6 个顶点，`overflow=0`，未见新增 GPU fault、reset 或 device lost。部分记录可能早于 GPU 完成，通过样本数只反映覆盖量，不能当作 GPU 时间。覆盖限于合成探针，尚无游戏内的变体排名。见本机 `tools/work/sol-fsrun/sol-prof-probe.log`。
+- **AFBC texel interleave `a474652`**：Mali-G2 上 `PAN_G2_TEX_INTERLEAVE=1` 只关闭 AFBC 采样描述符的该位，默认 0。exp86 在 320×200、每例 5 帧、partial LOAD / scissor 下用 RGBA8（`VK_FORMAT_R8G8B8A8_UNORM`，37）和 RGBA16F（`VK_FORMAT_R16G16B16A16_SFLOAT`，97）各跑 AFBC 和非 AFBC 对照。开关共八例均通过 CPU 像素检查，同格式的读回逐字节一致。夹具通过 `vkGetImageSubresourceLayout2EXT` 查询实际压缩属性，PanVK 按图像的 DRM modifier 返回 AFBC 为 0，非 AFBC 为 0x4。1920×1308、61 帧 × 16 pass 的首个计时基线在 14 s 超时。缩小到 960×640 RGBA8 AFBC、17 帧 × 9 pass，锁 GPU 979.2 MHz / DDR 9600 MHz，关闭三次渲染中位数为 297.760 / 298.240 / 298.912 µs，开启为 299.328 / 199.872 / 299.008 µs。开关各三次的中位数为 299.008 / 298.240 µs（+0.26%）。开启第二次渲染快约三分之一，计算也同时变快，其余两次未复现。合成用例无可复现收益，游戏内性能仍未测。证据见本机 `tools/work/sol-fsrun/sol-afbc-exp86.log` 和 `tools/work/sol-fsrun/afbc-perf86-slot/run.log`。
+- **设备恢复**：已核对 LOR 原驱动库、设置和存档的 SHA-256，UU 远程控制已回前台。见本机 `tools/work/sol-fsrun/sol-restore-after-spv-verified.log`。
 
 ## 3. 差距目前的结论
 
