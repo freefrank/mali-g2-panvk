@@ -45,7 +45,9 @@
 
 #include "shader_enums.h"
 
+#include "util/hash_table.h"
 #include "util/mesa-blake3.h"
+#include "util/u_debug.h"
 
 struct vk_pipeline_binary {
    struct vk_object_base base;
@@ -163,6 +165,32 @@ vk_set_subgroup_size(nir_shader *shader,
    assert(shader->info.max_subgroup_size >= shader->info.min_subgroup_size);
 }
 
+/* PANVK_G2_DUMP_SPV=<bytes> (debug.mesa.panvk.g2.dump.spv): write every fragment SPIR-V
+ * module of at least that size to Download/panvk-vsdump/spv-<hash>-<size>.spv, so that a
+ * shader a game generates at run time can be compiled alone, by this driver or another.
+ * Only modules that are compiled are seen: a warm pipeline cache hides them. */
+static void
+vk_g2_dump_spirv(mesa_shader_stage stage, const uint32_t *data, uint32_t size)
+{
+   static int64_t least = -1;
+
+   if (least < 0)
+      least = debug_get_num_option("PANVK_G2_DUMP_SPV", 0);
+   if (least <= 0 || stage != MESA_SHADER_FRAGMENT || size < least)
+      return;
+
+   char path[128];
+   snprintf(path, sizeof(path),
+            "/storage/emulated/0/Download/panvk-vsdump/spv-%08x-%u.spv",
+            _mesa_hash_data(data, size), size);
+
+   FILE *f = fopen(path, "wb");
+   if (f) {
+      fwrite(data, 1, size, f);
+      fclose(f);
+   }
+}
+
 VkResult
 vk_pipeline_shader_stage_to_nir(struct vk_device *device,
                                 VkPipelineCreateFlags2KHR pipeline_flags,
@@ -207,6 +235,8 @@ vk_pipeline_shader_stage_to_nir(struct vk_device *device,
       spirv_data = minfo->pCode;
       spirv_size = minfo->codeSize;
    }
+
+   vk_g2_dump_spirv(stage, spirv_data, spirv_size);
 
    nir_shader *nir = vk_spirv_to_nir(device, spirv_data, spirv_size, stage,
                                      info->pName,

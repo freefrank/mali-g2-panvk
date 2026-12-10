@@ -20,6 +20,9 @@
  *                             0.5, 2 depth-like: ramp across x with steps
  *   FSRUN_UBO_b<N>=file       contents of that uniform buffer (default zero)
  *   FSRUN_PUSH=file           push-constant bytes (default zero)
+ *   FSRUN_VS=file             vertex shader to use in place of the built-in full-screen
+ *                             triangle, for a fragment shader that reads varyings (for example
+ *                             fixtures/fsrun_vary16.vert: a vec4 at each of locations 0-15)
  *   FSRUN_PASSES=n            render passes per submission (default 1)
  *   FSRUN_DUMP=file           write target 0 of the last frame to a file (raw texels)
  * Prints FSRUN_RESULT ... frame_us=<median wall time of submit + wait> hash=<FNV of target 0>.
@@ -558,6 +561,11 @@ main(int argc, char **argv)
    /* Pipeline. */
    VkShaderModuleCreateInfo vmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(ird_vert_spv), .pCode = ird_vert_spv};
+   if (getenv("FSRUN_VS")) {
+      size_t vs_size;
+      vmi.pCode = read_file(getenv("FSRUN_VS"), &vs_size);
+      vmi.codeSize = vs_size;
+   }
    VkShaderModuleCreateInfo fmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = spv_size, .pCode = spv};
    VkShaderModule vs = VK_NULL_HANDLE, fs;
