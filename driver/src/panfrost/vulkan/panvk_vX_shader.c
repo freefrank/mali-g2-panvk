@@ -844,10 +844,23 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
  * The pointer value is known when the draw is recorded, so the command stream
  * copies the words from memory into the FAU buffer right before the draw.
  * Runs after lower_load_push_consts(), so load_push_constant offsets are
- * already final FAU byte offsets. */
+ * already final FAU byte offsets.
+ *
+ * Bits: 0 fragment shaders, 1 vertex shaders, 2 also loads inside control
+ * flow, 3 drop the range check on those.
+ *
+ * A promoted load is read by the command stream for every draw, whether or
+ * not the shader would have reached it. A load inside control flow is only
+ * promoted when its bytes lie between the first and the last byte the shader
+ * reads unconditionally through the same pointer: those bytes belong to the
+ * same buffer, so the read cannot fault where the shader would not have.
+ * Bit 3 promotes every such load (measurement only).
+ *
+ * Shaders that write memory are left alone, their loads may see the writes. */
 struct g2_promo_load {
    nir_intrinsic_instr *intr;
    uint32_t key; /* ptr_word << 16 | 32-bit word offset */
+   bool cf;
 };
 
 static char g2_promo_first_fail[64];
@@ -1020,6 +1033,7 @@ g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
    nir_function_impl *impl = nir_shader_get_entrypoint(nir);
    struct util_dynarray loads = UTIL_DYNARRAY_INIT;
    unsigned seen = 0, why_hist[8] = {0};
+   bool writes = nir->info.writes_memory;
    g2_promo_first_fail[0] = 0;
 
    nir_foreach_block(block, impl) {
@@ -1027,19 +1041,72 @@ g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
          if (instr->type != nir_instr_type_intrinsic)
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+            writes = true;
+            break;
+         default:
+            break;
+         }
          if (intr->intrinsic != nir_intrinsic_load_global &&
              intr->intrinsic != nir_intrinsic_load_global_constant)
             continue;
          seen++;
          uint32_t key;
          unsigned why = 0;
-         if (g2_promo_match(shader, intr, mode & 4, &key, &why)) {
-            struct g2_promo_load l = {intr, key};
+         if (g2_promo_match(shader, intr, mode & 12, &key, &why)) {
+            struct g2_promo_load l = {
+               intr, key,
+               block->cf_node.parent->type != nir_cf_node_function,
+            };
             util_dynarray_append(&loads, l);
          } else {
             why_hist[why]++;
          }
       }
+   }
+
+   if (writes) {
+      util_dynarray_fini(&loads);
+      if (panvk_g2_diagnostics)
+         panvk_g2_trace("bdapush stage=%u globals=%u skipped: writes memory",
+                        nir->info.stage, seen);
+      return;
+   }
+
+   /* Keep loads inside control flow only when they stay within what the
+    * shader reads unconditionally through the same pointer. */
+   if (!(mode & 8)) {
+      struct g2_promo_load *out =
+         util_dynarray_begin(&loads);
+      const struct g2_promo_load *end = util_dynarray_end(&loads);
+      for (const struct g2_promo_load *l = out; l < end; l++) {
+         if (l->cf) {
+            const uint32_t ptr_word = l->key >> 16;
+            const uint32_t lo = l->key & 0xffff;
+            const uint32_t hi = lo + l->intr->def.num_components;
+            uint32_t hull_lo = UINT32_MAX, hull_hi = 0;
+            for (const struct g2_promo_load *u =
+                    util_dynarray_begin(&loads); u < end; u++) {
+               if (u->cf || (u->key >> 16) != ptr_word)
+                  continue;
+               hull_lo = MIN2(hull_lo, u->key & 0xffff);
+               hull_hi = MAX2(hull_hi, (u->key & 0xffff) +
+                                          u->intr->def.num_components);
+            }
+            if (lo < hull_lo || hi > hull_hi) {
+               why_hist[2]++;
+               continue;
+            }
+         }
+         *out++ = *l;
+      }
+      loads.size = (uint8_t *)out - (uint8_t *)loads.data;
    }
 
    const unsigned nloads = util_dynarray_num_elements(&loads, struct g2_promo_load);

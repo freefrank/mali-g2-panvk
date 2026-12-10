@@ -42,6 +42,7 @@
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_synchronization.h"
+#include "compiler/pan_compiler.h"
 
 static void
 emit_tls(struct panvk_cmd_buffer *cmdbuf)
@@ -649,6 +650,32 @@ normalize_dependency(struct panvk_sync_scope *src,
    dst->access = vk_filter_dst_access_flags2(dst->stages, dst->access);
 }
 
+/* PAN_G2_BDA_PUSH: the constants a fragment shader reads through push constant
+ * pointers are copied by the vertex/tiler subqueue when it reaches the draw.
+ * A buffer write the fragment stage has to see must therefore be finished
+ * before that subqueue goes on, not only before the fragment subqueue does.
+ * Image barriers are left alone, they do not cover buffer contents. Barriers
+ * inside a render pass too: its fragment job has not been issued yet, and a
+ * buffer written and read by fragment shaders of one pass is not covered. */
+static void
+g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
+                      struct panvk_sync_scope *dst)
+{
+#if PAN_ARCH == 15
+   if (!(pan_g2_bda_push() & 1))
+      return;
+   if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf))
+      return;
+   if (!(dst->stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) ||
+       !(dst->access &
+         (VK_ACCESS_2_UNIFORM_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+          VK_ACCESS_2_SHADER_READ_BIT)))
+      return;
+
+   dst->stages |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+#endif
+}
+
 void
 panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
                             const VkDependencyInfo *in,
@@ -676,6 +703,7 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
 
       normalize_dependency(&src, &dst, VK_QUEUE_FAMILY_IGNORED,
                            VK_QUEUE_FAMILY_IGNORED);
+      g2_bda_push_widen_dst(cmdbuf, &dst);
 
       collect_cs_deps(cmdbuf, in, src, dst, out);
    }
@@ -686,6 +714,7 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
       struct panvk_sync_scope dst = {barrier->dstStageMask, barrier->dstAccessMask};
       normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
                            barrier->dstQueueFamilyIndex);
+      g2_bda_push_widen_dst(cmdbuf, &dst);
 
       collect_cs_deps(cmdbuf, in, src, dst, out);
    }

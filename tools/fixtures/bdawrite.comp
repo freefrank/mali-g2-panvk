@@ -1,0 +1,11 @@
+#version 450
+// vulkan_bdawrite: writes the 16 floats of its push constants into the storage buffer.
+layout(local_size_x = 1) in;
+layout(std430, binding = 0) buffer X { vec4 v[4]; } x;
+layout(push_constant) uniform PC { vec4 v[4]; } pc;
+
+void main()
+{
+   for (int i = 0; i < 4; i++)
+      x.v[i] = pc.v[i];
+}
