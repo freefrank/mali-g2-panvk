@@ -659,12 +659,22 @@ normalize_dependency(struct panvk_sync_scope *src,
  * buffer written and read by fragment shaders of one pass is not covered. */
 static void
 g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
+                      const struct panvk_sync_scope *src,
                       struct panvk_sync_scope *dst)
 {
 #if PAN_ARCH == 15
    if (!(pan_g2_bda_push() & 1))
       return;
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf))
+      return;
+   /* Only writes that can land in a buffer matter. A barrier whose source is
+    * attachment writes alone (what a game records between passes) keeps the
+    * tiler free to run ahead of the previous pass's fragment job. */
+   if (!(src->access &
+         (VK_ACCESS_2_SHADER_WRITE_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT |
+          VK_ACCESS_2_TRANSFER_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
+          VK_ACCESS_2_TRANSFORM_FEEDBACK_WRITE_BIT_EXT |
+          VK_ACCESS_2_TRANSFORM_FEEDBACK_COUNTER_WRITE_BIT_EXT)))
       return;
    if (!(dst->stages & VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT) ||
        !(dst->access &
@@ -703,7 +713,7 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
 
       normalize_dependency(&src, &dst, VK_QUEUE_FAMILY_IGNORED,
                            VK_QUEUE_FAMILY_IGNORED);
-      g2_bda_push_widen_dst(cmdbuf, &dst);
+      g2_bda_push_widen_dst(cmdbuf, &src, &dst);
 
       collect_cs_deps(cmdbuf, in, src, dst, out);
    }
@@ -714,7 +724,7 @@ panvk_per_arch(add_cs_deps)(struct panvk_cmd_buffer *cmdbuf,
       struct panvk_sync_scope dst = {barrier->dstStageMask, barrier->dstAccessMask};
       normalize_dependency(&src, &dst, barrier->srcQueueFamilyIndex,
                            barrier->dstQueueFamilyIndex);
-      g2_bda_push_widen_dst(cmdbuf, &dst);
+      g2_bda_push_widen_dst(cmdbuf, &src, &dst);
 
       collect_cs_deps(cmdbuf, in, src, dst, out);
    }
