@@ -12,19 +12,37 @@
  *   Compute: every storage image is w x h (format from FSRUN_TEX_FORMAT_b<N>), the first one is
  *   the target that is hashed, and each pass dispatches ceil(w / local x) by ceil(h / local y)
  *   groups.
- * Environment (b<N> is the binding number, set 0 unless FSRUN_SET is given):
+ * Descriptors: every variable in every descriptor set (0..7) is reflected. One layout is made per
+ *   set index up to the highest used one (unused indices are empty), one descriptor set per
+ *   non-empty set, and all of them are written and bound. Arrays are written for every element.
+ *   Setting FSRUN_SET restricts the run to that one set, as before.
+ * Environment (b<N> is the binding number; the per-binding variables apply to binding N of any set,
+ * and FSRUN_..._s<S>b<N> applies to binding N of set S only and wins when both are present):
  *   FSRUN_TEX_SIZE=WxH        size of every sampled image (default: the target size)
  *   FSRUN_TEX_FORMAT_b<N>=F   VkFormat of that image: 97 RGBA16F (default), 100 R32F, 37 RGBA8,
  *                             109 RGBA32F, 103 RG32F
  *   FSRUN_TEX_MODE_b<N>=M     0 smooth pattern plus noise in [0.05, 0.95] (default), 1 constant
  *                             0.5, 2 depth-like: ramp across x with steps
  *   FSRUN_UBO_b<N>=file       contents of that uniform buffer (default zero)
+ *   FSRUN_SET=n               use only the variables of set n (default: all sets)
  *   FSRUN_PUSH=file           push-constant bytes (default zero)
+ *   FSRUN_BDA=bytes           make a zero-filled buffer of that size with a device address (needs
+ *                             Vulkan 1.2 and bufferDeviceAddress; requested only when this is set)
+ *   FSRUN_BDA_FILE=file       copy this file into the start of that buffer (cut to its size)
+ *   FSRUN_BDA_AT=o0,o1,...    write the buffer's 64-bit address at these byte offsets of the push
+ *                             constants, after FSRUN_PUSH (decimal; an offset past the block is an
+ *                             error). Without it nothing points at the buffer, and a shader that
+ *                             loads through a zero pointer must not be run, only compiled.
+ *   FSRUN_COMPILE_ONLY=1      stop after the pipeline has been created: call the trace snapshot
+ *                             hook, print FSRUN_RESULT compile_only=1 bindings=<n> sets=<n>
+ *                             push=<bytes> and exit 0 without submitting anything
  *   FSRUN_VS=file             vertex shader to use in place of the built-in full-screen
  *                             triangle, for a fragment shader that reads varyings (for example
  *                             fixtures/fsrun_vary16.vert: a vec4 at each of locations 0-15)
  *   FSRUN_PASSES=n            render passes per submission (default 1)
  *   FSRUN_DUMP=file           write target 0 of the last frame to a file (raw texels)
+ * At start-up one line on stderr lists what was reflected (bindings, push size, colour outputs,
+ * varying locations read).
  * Prints FSRUN_RESULT ... frame_us=<median wall time of submit + wait> hash=<FNV of target 0>.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -32,6 +50,7 @@
 #include <vulkan/vulkan.h>
 #include <hardware/hwvulkan.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -48,7 +67,8 @@
 #define DLOAD(name) PFN_##name name = (PFN_##name)get_dev(device, #name); \
    if (!name) { fprintf(stderr, "%s missing\n", #name); return 1; }
 
-#define MAX_BINDINGS 32
+#define MAX_BINDINGS 64
+#define MAX_SETS 8
 #define MAX_RT 4
 
 enum { OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23,
@@ -95,6 +115,7 @@ type_size(uint32_t id)
       return spv[def[t[3]] + 3] * (stride ? stride : type_size(t[2]));
    }
    case OpTypeRuntimeArray: return decoration(id, DecArrayStride, 16);
+   case OpTypePointer: return 8; /* physical storage buffer address */
    case OpTypeStruct: {
       uint32_t size = 0;
       for (uint32_t m = 0; m + 2 < (t[0] >> 16); m++) {
@@ -130,12 +151,31 @@ read_file(const char *path, size_t *size)
    return data;
 }
 
+/* PREFIX_s<S>b<N> if set, else PREFIX_b<N>. */
 static const char *
-env_b(const char *prefix, uint32_t binding)
+env_sb(const char *prefix, uint32_t set, uint32_t binding)
 {
    char name[64];
+   snprintf(name, sizeof(name), "%s_s%ub%u", prefix, set, binding);
+   const char *v = getenv(name);
+   if (v)
+      return v;
    snprintf(name, sizeof(name), "%s_b%u", prefix, binding);
    return getenv(name);
+}
+
+static const char *
+descriptor_name(VkDescriptorType t)
+{
+   switch (t) {
+   case VK_DESCRIPTOR_TYPE_SAMPLER: return "SAMPLER";
+   case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER: return "COMBINED_IMAGE_SAMPLER";
+   case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return "SAMPLED_IMAGE";
+   case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return "STORAGE_IMAGE";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: return "UNIFORM_BUFFER";
+   case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return "STORAGE_BUFFER";
+   default: return "?";
+   }
 }
 
 static uint16_t
@@ -209,7 +249,7 @@ compare_double(const void *a, const void *b)
 }
 
 struct binding {
-   uint32_t binding, count;
+   uint32_t set, binding, count;
    VkDescriptorType type;
    uint32_t size; /* buffers */
 };
@@ -226,7 +266,13 @@ main(int argc, char **argv)
    uint32_t frames = strtoul(argv[5], NULL, 10);
    if (frames < 1) frames = 1;
    uint32_t passes = getenv("FSRUN_PASSES") ? strtoul(getenv("FSRUN_PASSES"), NULL, 10) : 1;
-   uint32_t want_set = getenv("FSRUN_SET") ? strtoul(getenv("FSRUN_SET"), NULL, 10) : 0;
+   const int only_set = getenv("FSRUN_SET") != NULL;
+   uint32_t want_set = only_set ? strtoul(getenv("FSRUN_SET"), NULL, 10) : 0;
+   if (want_set >= MAX_SETS) { fprintf(stderr, "FSRUN_SET: at most %u sets\n", MAX_SETS - 1); return 1; }
+   const int compile_only = getenv("FSRUN_COMPILE_ONLY") && getenv("FSRUN_COMPILE_ONLY")[0] == '1';
+   const int bda = getenv("FSRUN_BDA") != NULL;
+   const uint64_t bda_bytes = bda ? strtoull(getenv("FSRUN_BDA"), NULL, 10) : 0;
+   if (bda && !bda_bytes) { fprintf(stderr, "FSRUN_BDA: size must be above zero\n"); return 1; }
    uint32_t tex_w = w, tex_h = h;
    if (getenv("FSRUN_TEX_SIZE"))
       sscanf(getenv("FSRUN_TEX_SIZE"), "%ux%u", &tex_w, &tex_h);
@@ -260,7 +306,8 @@ main(int argc, char **argv)
       compute ? VK_PIPELINE_BIND_POINT_COMPUTE : VK_PIPELINE_BIND_POINT_GRAPHICS;
 
    struct binding bindings[MAX_BINDINGS];
-   uint32_t n_bindings = 0, push_size = 0, n_rt = 0;
+   uint32_t n_bindings = 0, push_size = 0, n_rt = 0, max_set = only_set ? want_set : 0;
+   uint32_t inputs[64], n_inputs = 0;
    for (uint32_t i = 5; i < spv_words; i += spv[i] >> 16) {
       if ((spv[i] & 0xffff) != OpVariable)
          continue;
@@ -270,17 +317,24 @@ main(int argc, char **argv)
          uint32_t loc = decoration(id, DecLocation, ~0u);
          if (loc != ~0u && loc + 1 > n_rt) n_rt = loc + 1;
       } else if (sc == ScInput) {
-         if (decoration(id, DecBuiltIn, ~0u) == ~0u)
-            fprintf(stderr, "warning: varying input at location %u is not driven\n",
-                    decoration(id, DecLocation, 0));
+         if (decoration(id, DecBuiltIn, ~0u) == ~0u) {
+            uint32_t loc = decoration(id, DecLocation, 0);
+            fprintf(stderr, "warning: varying input at location %u is not driven\n", loc);
+            if (n_inputs < 64) inputs[n_inputs++] = loc;
+         }
       } else if (sc == ScPushConstant) {
          push_size = (type_size(type) + 3) & ~3u;
       } else if (sc == ScUniformConstant || sc == ScUniform || sc == ScStorageBuffer) {
-         if (decoration(id, DecDescriptorSet, 0) != want_set) {
-            fprintf(stderr, "variable in set %u ignored\n", decoration(id, DecDescriptorSet, 0));
+         uint32_t set_index = decoration(id, DecDescriptorSet, 0);
+         if (only_set && set_index != want_set) {
+            fprintf(stderr, "variable in set %u ignored\n", set_index);
             continue;
          }
+         if (set_index >= MAX_SETS) { fprintf(stderr, "descriptor set %u: at most %u sets\n", set_index, MAX_SETS - 1); return 1; }
+         if (n_bindings >= MAX_BINDINGS) { fprintf(stderr, "too many bindings\n"); return 1; }
+         if (set_index > max_set) max_set = set_index;
          struct binding *b = &bindings[n_bindings++];
+         b->set = set_index;
          b->binding = decoration(id, DecBinding, 0);
          b->count = 1;
          b->size = 0;
@@ -305,6 +359,14 @@ main(int argc, char **argv)
          }
       }
    }
+   fprintf(stderr, "FSRUN_REFLECT bindings=%u:", n_bindings);
+   for (uint32_t i = 0; i < n_bindings; i++)
+      fprintf(stderr, " [set %u binding %u %s x%u]", bindings[i].set, bindings[i].binding,
+              descriptor_name(bindings[i].type), bindings[i].count);
+   fprintf(stderr, " push=%u colour_outputs=%u varyings=", push_size, n_rt);
+   for (uint32_t i = 0; i < n_inputs; i++)
+      fprintf(stderr, "%s%u", i ? "," : "", inputs[i]);
+   fprintf(stderr, "%s\n", n_inputs ? "" : "none");
    if (n_rt < 1) n_rt = 1;
    if (compute) n_rt = 0; /* the first storage image is the target */
    if (n_rt > MAX_RT) { fprintf(stderr, "too many colour outputs\n"); return 1; }
@@ -328,7 +390,8 @@ main(int argc, char **argv)
    if (!create)
       create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
    VkApplicationInfo application = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-      .pApplicationName = "g2_fsrun", .apiVersion = VK_API_VERSION_1_1};
+      .pApplicationName = "g2_fsrun",
+      .apiVersion = bda ? VK_API_VERSION_1_2 : VK_API_VERSION_1_1};
    VkInstanceCreateInfo instance_info = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo = &application};
    VkInstance instance;
@@ -353,8 +416,11 @@ main(int argc, char **argv)
    float priority = 1.0f;
    VkDeviceQueueCreateInfo queue_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = 0, .queueCount = 1, .pQueuePriorities = &priority};
+   VkPhysicalDeviceBufferDeviceAddressFeatures bda_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES,
+      .bufferDeviceAddress = VK_TRUE};
    VkDeviceCreateInfo device_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-      .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features};
+      .pNext = bda ? &bda_features : NULL, .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features};
    VkDevice device;
    CHECK(vkCreateDevice(physical, &device_info, NULL, &device));
 
@@ -401,6 +467,67 @@ main(int argc, char **argv)
          .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}; \
       CHECK(vkCreateImageView(device, &vi_, NULL, &view)); } while (0)
 
+   /* Buffer behind FSRUN_BDA, and the push-constant bytes (with its address patched in). */
+   uint64_t bda_address = 0;
+   if (bda) {
+      DLOAD(vkGetBufferDeviceAddress);
+      VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = bda_bytes,
+         .usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT};
+      VkBuffer bda_buffer;
+      CHECK(vkCreateBuffer(device, &bci, NULL, &bda_buffer));
+      VkMemoryRequirements bda_req;
+      vkGetBufferMemoryRequirements(device, bda_buffer, &bda_req);
+      VkMemoryAllocateFlagsInfo afi = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT};
+      VkMemoryAllocateInfo bai_mem = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &afi,
+         .allocationSize = bda_req.size, .memoryTypeIndex = memory_type(&mp, bda_req.memoryTypeBits,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
+      VkDeviceMemory bda_memory;
+      CHECK(vkAllocateMemory(device, &bai_mem, NULL, &bda_memory));
+      CHECK(vkBindBufferMemory(device, bda_buffer, bda_memory, 0));
+      uint8_t *bda_mapped;
+      CHECK(vkMapMemory(device, bda_memory, 0, VK_WHOLE_SIZE, 0, (void **)&bda_mapped));
+      memset(bda_mapped, 0, bda_bytes);
+      if (getenv("FSRUN_BDA_FILE")) {
+         size_t file_size;
+         uint8_t *data = read_file(getenv("FSRUN_BDA_FILE"), &file_size);
+         memcpy(bda_mapped, data, file_size < bda_bytes ? file_size : bda_bytes);
+      }
+      VkBufferDeviceAddressInfo bai = {.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+         .buffer = bda_buffer};
+      bda_address = vkGetBufferDeviceAddress(device, &bai);
+      fprintf(stderr, "FSRUN_BDA: %llu bytes at 0x%llx\n", (unsigned long long)bda_bytes,
+              (unsigned long long)bda_address);
+   }
+   uint8_t push[256] = {0};
+   if (push_size > sizeof(push)) { fprintf(stderr, "push constants above %zu bytes\n", sizeof(push)); return 1; }
+   if (getenv("FSRUN_PUSH")) {
+      size_t size;
+      uint8_t *data = read_file(getenv("FSRUN_PUSH"), &size);
+      memcpy(push, data, size < sizeof(push) ? size : sizeof(push));
+   }
+   if (getenv("FSRUN_BDA_AT")) {
+      if (!bda) { fprintf(stderr, "FSRUN_BDA_AT needs FSRUN_BDA\n"); return 1; }
+      for (const char *p = getenv("FSRUN_BDA_AT");;) {
+         char *end;
+         errno = 0;
+         unsigned long long off = strtoull(p, &end, 10);
+         if (*p < '0' || *p > '9' || errno == ERANGE || (*end && *end != ',')) {
+            fprintf(stderr, "FSRUN_BDA_AT: bad list\n");
+            return 1;
+         }
+         if (push_size < 8 || off > push_size - 8) {
+            fprintf(stderr, "FSRUN_BDA_AT: offset %llu is past the %u-byte push block\n", off, push_size);
+            return 1;
+         }
+         for (uint32_t k = 0; k < 8; k++) /* little endian */
+            push[off + k] = (uint8_t)(bda_address >> (8 * k));
+         if (!*end)
+            break;
+         p = end + 1;
+      }
+   }
+
    /* Colour targets. */
    VkImage rt[MAX_RT];
    VkImageView rt_view[MAX_RT];
@@ -444,34 +571,43 @@ main(int argc, char **argv)
    CHECK(vkCreateSampler(device, &sci, NULL, &sampler));
    VkDescriptorSetLayoutBinding lb[MAX_BINDINGS];
    VkDescriptorPoolSize ps[MAX_BINDINGS];
-   for (uint32_t i = 0; i < n_bindings; i++) {
-      lb[i] = (VkDescriptorSetLayoutBinding){.binding = bindings[i].binding,
-         .descriptorType = bindings[i].type, .descriptorCount = bindings[i].count,
-         .stageFlags = stage};
+   for (uint32_t i = 0; i < n_bindings; i++)
       ps[i] = (VkDescriptorPoolSize){bindings[i].type, bindings[i].count};
-   }
-   VkDescriptorSetLayoutCreateInfo dsli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = n_bindings, .pBindings = lb};
-   VkDescriptorSetLayout dsl[4];
-   for (uint32_t s = 0; s <= want_set; s++) {
-      VkDescriptorSetLayoutCreateInfo empty = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-      CHECK(vkCreateDescriptorSetLayout(device, s == want_set ? &dsli : &empty, NULL, &dsl[s]));
+   /* One layout per set index up to the highest used; unused indices get an empty one. */
+   VkDescriptorSetLayout dsl[MAX_SETS];
+   uint32_t set_bindings[MAX_SETS] = {0}, n_sets = 0;
+   for (uint32_t s = 0; s <= max_set; s++) {
+      uint32_t nb = 0;
+      for (uint32_t i = 0; i < n_bindings; i++)
+         if (bindings[i].set == s)
+            lb[nb++] = (VkDescriptorSetLayoutBinding){.binding = bindings[i].binding,
+               .descriptorType = bindings[i].type, .descriptorCount = bindings[i].count,
+               .stageFlags = stage};
+      set_bindings[s] = nb;
+      if (nb) n_sets++;
+      VkDescriptorSetLayoutCreateInfo dsli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = nb, .pBindings = lb};
+      CHECK(vkCreateDescriptorSetLayout(device, &dsli, NULL, &dsl[s]));
    }
    VkPushConstantRange pcr = {stage, 0, push_size};
    VkPipelineLayoutCreateInfo pli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = want_set + 1, .pSetLayouts = dsl,
+      .setLayoutCount = max_set + 1, .pSetLayouts = dsl,
       .pushConstantRangeCount = push_size ? 1 : 0, .pPushConstantRanges = &pcr};
    VkPipelineLayout layout;
    CHECK(vkCreatePipelineLayout(device, &pli, NULL, &layout));
-   VkDescriptorSet set = VK_NULL_HANDLE;
+   VkDescriptorSet sets[MAX_SETS] = {VK_NULL_HANDLE};
    if (n_bindings) {
       VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-         .maxSets = 1, .poolSizeCount = n_bindings, .pPoolSizes = ps};
+         .maxSets = n_sets, .poolSizeCount = n_bindings, .pPoolSizes = ps};
       VkDescriptorPool pool;
       CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &pool));
-      VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-         .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl[want_set]};
-      CHECK(vkAllocateDescriptorSets(device, &dsai, &set));
+      for (uint32_t s = 0; s <= max_set; s++) {
+         if (!set_bindings[s])
+            continue;
+         VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+            .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl[s]};
+         CHECK(vkAllocateDescriptorSets(device, &dsai, &sets[s]));
+      }
    }
 
    VkCommandPoolCreateInfo cpi = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -496,16 +632,17 @@ main(int argc, char **argv)
    }
    for (uint32_t i = 0; i < n_bindings; i++) {
       struct binding *b = &bindings[i];
-      VkDescriptorImageInfo dii[16];
-      VkDescriptorBufferInfo dbi[16];
-      if (b->count > 16) { fprintf(stderr, "binding %u: array too long\n", b->binding); return 1; }
+      VkDescriptorImageInfo *dii = calloc(b->count, sizeof(*dii));
+      VkDescriptorBufferInfo *dbi = calloc(b->count, sizeof(*dbi));
       for (uint32_t e = 0; e < b->count; e++) {
+         /* Past 16 elements of one array the first ones are reused. */
+         if (e >= 16) { dii[e] = dii[e - 16]; dbi[e] = dbi[e - 16]; continue; }
          dii[e] = (VkDescriptorImageInfo){.sampler = sampler};
          if (b->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
              b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
-            const char *v = env_b("FSRUN_TEX_FORMAT", b->binding);
+            const char *v = env_sb("FSRUN_TEX_FORMAT", b->set, b->binding);
             VkFormat f = v ? strtoul(v, NULL, 10) : VK_FORMAT_R16G16B16A16_SFLOAT;
-            v = env_b("FSRUN_TEX_MODE", b->binding);
+            v = env_sb("FSRUN_TEX_MODE", b->set, b->binding);
             uint32_t mode = v ? strtoul(v, NULL, 10) : 0;
             if (!bytes_per_texel(f)) { fprintf(stderr, "binding %u: format %d unsupported\n", b->binding, f); return 1; }
             VkImage image;
@@ -518,7 +655,8 @@ main(int argc, char **argv)
                       ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0));
             if (target && !out_image) { out_image = image; out_format = f; }
             BUFFER(staging, texels, (VkDeviceSize)tw * th * bytes_per_texel(f), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-            fill(texels, f, tw, th, b->binding + e, mode);
+            uint32_t seed = b->binding + e + (only_set ? 0 : 16 * b->set);
+            fill(texels, f, tw, th, seed, mode);
             VkImageMemoryBarrier to_dst = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -540,7 +678,7 @@ main(int argc, char **argv)
             dii[e].imageLayout = to_read.newLayout;
          } else if (b->type != VK_DESCRIPTOR_TYPE_SAMPLER) {
             size_t file_size = 0;
-            const char *path = env_b("FSRUN_UBO", b->binding);
+            const char *path = env_sb("FSRUN_UBO", b->set, b->binding);
             uint8_t *data = path ? read_file(path, &file_size) : NULL;
             VkDeviceSize size = b->size > file_size ? b->size : file_size;
             if (size < 256) size = 256;
@@ -551,10 +689,12 @@ main(int argc, char **argv)
             dbi[e] = (VkDescriptorBufferInfo){buffer, 0, VK_WHOLE_SIZE};
          }
       }
-      VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set,
+      VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[b->set],
          .dstBinding = b->binding, .descriptorCount = b->count, .descriptorType = b->type,
          .pImageInfo = dii, .pBufferInfo = dbi};
       vkUpdateDescriptorSets(device, 1, &wds, 0, NULL);
+      free(dii);
+      free(dbi);
    }
    CHECK(vkEndCommandBuffer(cmds[0]));
 
@@ -616,20 +756,24 @@ main(int argc, char **argv)
    else
       CHECK(vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &gpi, NULL, &pipeline));
 
-   /* Frame commands. */
-   uint8_t push[256] = {0};
-   if (getenv("FSRUN_PUSH")) {
-      size_t size;
-      uint8_t *data = read_file(getenv("FSRUN_PUSH"), &size);
-      memcpy(push, data, size < sizeof(push) ? size : sizeof(push));
+   if (compile_only) {
+      /* Nothing has been submitted: the pipeline is compiled and that is all. */
+      void (*snapshot)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "mali_g2_trace_snapshot");
+      if (snapshot)
+         snapshot();
+      printf("FSRUN_RESULT compile_only=1 bindings=%u sets=%u push=%u\n", n_bindings, n_sets, push_size);
+      return 0;
    }
+
+   /* Frame commands. */
    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
    VkRect2D sc = {{0, 0}, {w, h}};
    CHECK(vkBeginCommandBuffer(cmds[1], &cbbi));
    for (uint32_t p = 0; p < passes && compute; p++) {
       vkCmdBindPipeline(cmds[1], bind_point, pipeline);
-      if (n_bindings)
-         vkCmdBindDescriptorSets(cmds[1], bind_point, layout, want_set, 1, &set, 0, NULL);
+      for (uint32_t s = 0; s <= max_set; s++)
+         if (set_bindings[s])
+            vkCmdBindDescriptorSets(cmds[1], bind_point, layout, s, 1, &sets[s], 0, NULL);
       if (push_size)
          vkCmdPushConstants(cmds[1], layout, stage, 0, push_size, push);
       vkCmdDispatch(cmds[1], (w + local[0] - 1) / local[0], (h + local[1] - 1) / local[1], 1);
@@ -639,8 +783,9 @@ main(int argc, char **argv)
          .renderPass = rp, .framebuffer = fb, .renderArea = sc};
       vkCmdBeginRenderPass(cmds[1], &rbi, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-      if (n_bindings)
-         vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, want_set, 1, &set, 0, NULL);
+      for (uint32_t s = 0; s <= max_set; s++)
+         if (set_bindings[s])
+            vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, s, 1, &sets[s], 0, NULL);
       vkCmdSetViewport(cmds[1], 0, 1, &vp);
       vkCmdSetScissor(cmds[1], 0, 1, &sc);
       if (push_size)
