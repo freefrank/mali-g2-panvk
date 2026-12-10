@@ -1,0 +1,129 @@
+--- a/tools/vulkan_draw.c
++++ b/tools/vulkan_draw.c
+@@ -42,7 +42,7 @@
+     return data;
+ }
+
+-int main(int argc, char **argv)
++static int run(int argc, char **argv)
+ {
+     setbuf(stdout, NULL);
+     if (argc < 4 || argc > 5) return 2;
+@@ -118,6 +118,13 @@
+     LOAD(vkCmdBindDescriptorSets);
+     LOAD(vkCmdCopyBufferToImage);
+     LOAD(vkCmdDraw);
++    LOAD(vkCreateQueryPool);
++    LOAD(vkDestroyQueryPool);
++    LOAD(vkCmdResetQueryPool);
++    LOAD(vkCmdBeginQuery);
++    LOAD(vkCmdEndQuery);
++    LOAD(vkGetQueryPoolResults);
++    LOAD(vkCmdClearAttachments);
+     LOAD(vkCmdBindVertexBuffers);
+     LOAD(vkCmdDrawIndirect);
+     LOAD(vkCmdPushConstants);
+@@ -198,8 +205,16 @@
+     if (drawid)
+         device_info.pNext = &draw_features;
+     device_info.pEnabledFeatures = &enabled;
++    enabled.occlusionQueryPrecise = VK_TRUE;
+     VkDevice device;
+     CHECK(vkCreateDevice(physical, &device_info, NULL, &device));
++    const VkQueryPoolCreateInfo query_info = {
++        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
++        .queryType = VK_QUERY_TYPE_OCCLUSION,
++        .queryCount = 2,
++    };
++    VkQueryPool query_pool;
++    CHECK(vkCreateQueryPool(device, &query_info, NULL, &query_pool));
+     VkQueue queue;
+     vkGetDeviceQueue(device, family, 0, &queue);
+     AHardwareBuffer *android_buffer = NULL;
+@@ -526,6 +541,7 @@
+     VkRenderPassBeginInfo render_begin = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
+         .renderPass = render, .framebuffer = framebuffer, .renderArea = scissor,
+         .clearValueCount = 1, .pClearValues = &clear};
++    vkCmdResetQueryPool(command, query_pool, 0, 2);
+     vkCmdBeginRenderPass(command, &render_begin, VK_SUBPASS_CONTENTS_INLINE);
+     vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+     if (vertex_input) {
+@@ -539,21 +555,21 @@
+     if (textured || vertex_store)
+         vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_GRAPHICS, layout,
+                                  0, 1, &descriptor_set, 0, NULL);
+-    if (getenv("MALI_G2_TEST_NO_DRAW"))
+-        ;
+-    else if (drawid)
+-        vkCmdDrawIndirect(command, buffer, 2048, 2, sizeof(VkDrawIndirectCommand));
+-    else if (instbase) {
+-        const VkDeviceSize offset = 3072;
+-        const uint32_t magic = 0x600d1234u;
+-        vkCmdBindVertexBuffers(command, 0, 1, &buffer, &offset);
+-        vkCmdPushConstants(command, layout, VK_SHADER_STAGE_VERTEX_BIT, 0, 4, &magic);
+-        vkCmdDrawIndirect(command, buffer, 2048, 2, sizeof(VkDrawIndirectCommand));
++    const VkClearAttachment clear_color = {
++        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++        .clearValue = {.color = {{0, 1, 0, 1}}},
++    };
++    const VkClearRect rect = {
++        .rect = {.offset = {1, 1}, .extent = {8, 8}},
++        .layerCount = 1,
++    };
++    for (unsigned i = 0; i < 2; i++) {
+         vkCmdDraw(command, 3, 1, 0, 0);
+-    }
+-    else
+-        vkCmdDraw(command, getenv("MALI_G2_TEST_VERTS") ? strtoul(getenv("MALI_G2_TEST_VERTS"), NULL, 0) : 3,
+-                  getenv("MALI_G2_TEST_INSTANCES") ? strtoul(getenv("MALI_G2_TEST_INSTANCES"), NULL, 0) : 1, 0, 0);
++        vkCmdClearAttachments(command, 1, &clear_color, 1, &rect);
++        vkCmdBeginQuery(command, query_pool, i, VK_QUERY_CONTROL_PRECISE_BIT);
++        vkCmdDraw(command, 3, 1, 0, 0);
++        vkCmdEndQuery(command, query_pool, i);
++    }
+     vkCmdEndRenderPass(command);
+     VkImageMemoryBarrier barrier = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+         .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT,
+@@ -603,6 +619,14 @@
+         if (frame) CHECK(vkResetFences(device, 1, &fence));
+         CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+         CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(5000000000)));
++        uint64_t counts[2] = {0};
++        CHECK(vkGetQueryPoolResults(device, query_pool, 0, 2, sizeof(counts), counts,
++                                    sizeof(counts[0]), VK_QUERY_RESULT_64_BIT));
++        if (counts[0] != 256 || counts[1] != 256) {
++            fprintf(stderr, "Unexpected application query samples %llu %llu\n",
++                    (unsigned long long)counts[0], (unsigned long long)counts[1]);
++            return 1;
++        }
+         correct = 0;
+         for (unsigned i = 0; i < 256; i++) {
+             uint8_t expected[4] = {255,0,255,255};
+@@ -651,6 +675,7 @@
+     vkUnmapMemory(device, buffer_memory);
+     vkDestroyFence(device, fence, NULL);
+     vkDestroyCommandPool(device, pool, NULL);
++    vkDestroyQueryPool(device, query_pool, NULL);
+     vkDestroyPipeline(device, pipeline, NULL);
+     vkDestroyPipelineLayout(device, layout, NULL);
+     if (textured || vertex_store) {
+@@ -680,3 +705,19 @@
+     dlclose(library);
+     return correct == 256 ? 0 : 1;
+ }
++
++int main(int argc, char **argv)
++{
++    if (argc != 4)
++        return 2;
++    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
++    if (!library)
++        return 1;
++    for (unsigned i = 0; i < 2; i++) {
++        if (run(argc, argv))
++            return 1;
++        printf("FSPROF_PROBE_PASS device=%u application_queries=256,256\n", i + 1);
++    }
++    dlclose(library);
++    return 0;
++}
