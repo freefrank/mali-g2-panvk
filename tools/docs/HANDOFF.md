@@ -1593,6 +1593,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
 | `PANVK_G2_ZS_NODISCARD_HASH` | 0 | 只用于测量：片元二进制哈希等于给定值的 draw 按“shader 不会 discard”算 early-ZS 状态（`ZS Update` 提前、`Shader Modifies Coverage` 关），logcat 打一行 `panvk-zsnd`。shader 真的 discard 时画面会错。见 2.45 |
 | `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）；4：选法同 1，但只对不写深度的 draw 生效（没上机验证）。见 2.45、2.46 |
+| `PANVK_G2_ZS_GUARD_FPK` | 0 | 需要 `PANVK_G2_ZS_GUARD`。位 0：guard 判定不会 discard 的那份状态重新算 `Allow forward pixel to kill`（静态 `can_fpk` 只要 shader 能 discard 就是假）；位 1：1、4 档里两份状态只差这一位的 draw 也做选择。exp100 编译通过，没上机，没有回归和游戏内数据。见 2.47 |
 | `PANVK_G2_ZS_LOG` | 0 | 只用于排查：给片元二进制哈希，logcat 打 `panvk-zslog`（那组 draw 的 early-ZS、覆盖率、模板状态）和 `panvk-zsguard`（各类 draw 的累计数） |
 | `PANVK_G2_TEXSZ_LOG` | 0 | 只用于排查：`TEX_SIZE_FAU` 打开时每编一个片元 shader 在 logcat 打一行 `panvk-texsz`（尺寸字个数） |
 | `PAN_G2_TEX_SIZE_FAU` | 0 | 1：固定 binding、LOD 0 的 `textureSize()` 由驱动在录制 draw 时从描述符的主机副本填进 FAU 字，shader 不再 `LD_PKA` 读描述符和转换。只接受绑定后内容不会变的 set（非 update-after-bind、非 push descriptor、非 descriptor buffer）。见 2.45 |

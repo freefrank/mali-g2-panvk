@@ -107,6 +107,15 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
  * the depth/stencil write state, and the top 10 of each 20000 guarded draws are logged
  * ("panvk-zscs"). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard, "PANVK_G2_ZS_GUARD", 0)
+/* PANVK_G2_ZS_GUARD_FPK (debug.mesa.panvk.g2.zs.guard.fpk, default 0, needs PANVK_G2_ZS_GUARD):
+ * the shader's static can_fpk is false whenever it can discard, so a draw the guard proved
+ * discard-free still was not allowed to kill earlier fragments (forward pixel kill).
+ *   bit 0: the no-discard flags recompute "allow forward pixel to kill" without the discard
+ *          term (the other terms, shader depth/stencil/coverage writes and output reads, and
+ *          the per-draw blend / attachment conditions, stay).
+ *   bit 1: at guard levels 1 and 4, a draw whose two variants differ only in that bit also
+ *          takes the choice (without it only draws whose kill/update operations differ do). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard_fpk, "PANVK_G2_ZS_GUARD_FPK", 0)
 /* PANVK_G2_ZS_LOG=<fs hash> (default 0): after 3000 draws with that fragment binary, log the
  * next 40 draws from the first draw of a frame's group of them, and the zsguard counts every
  * 5000 guarded draws, to logcat ("panvk-zslog" / "panvk-zsguard": shader, early-ZS, coverage
@@ -2940,6 +2949,7 @@ struct panvk_dcd_flags {
    struct pan_earlyzs_state earlyzs;
    uint8_t rt_written;
    uint8_t rt_read;
+   bool fpk_kill;
 };
 
 static void
@@ -3003,10 +3013,20 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
             VK_IMAGE_ASPECT_COLOR_BIT;
 
+         bool can_fpk = fs->info.fs.can_fpk;
+#if PAN_ARCH == 15
+         if (no_discard && (debug_get_option_g2_zs_guard_fpk() & 1)) {
+            /* pan_compiler.c's can_fpk without the can_discard term. */
+            can_fpk = !fs->info.fs.writes_depth && !fs->info.fs.writes_stencil &&
+                      !fs->info.fs.writes_coverage && !fs->info.fs.outputs_read;
+         }
+#endif
+
          cfg.allow_forward_pixel_to_kill =
-            fs->info.fs.can_fpk && !(rt_mask & ~out->rt_written) &&
+            can_fpk && !(rt_mask & ~out->rt_written) &&
             !(out->rt_read & out->rt_written) && !alpha_to_coverage &&
             !cmdbuf->state.gfx.cb.info.any_dest_read && !roa_color;
+         out->fpk_kill = cfg.allow_forward_pixel_to_kill;
 
          cfg.allow_forward_pixel_to_be_killed = !fs->info.writes_global;
 
@@ -3393,7 +3413,9 @@ g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
       kind = G2_ZS_GUARD_SAME;
    } else if ((level == 1 || level == 3 || level == 4) &&
               nd.earlyzs.kill == flags->earlyzs.kill &&
-              nd.earlyzs.update == flags->earlyzs.update) {
+              nd.earlyzs.update == flags->earlyzs.update &&
+              !((debug_get_option_g2_zs_guard_fpk() & 2) && level != 3 &&
+                nd.fpk_kill != flags->fpk_kill)) {
       kind = G2_ZS_GUARD_COV;
    } else if (level == 4 && writes_depth(cmdbuf)) {
       kind = G2_ZS_GUARD_COV;
