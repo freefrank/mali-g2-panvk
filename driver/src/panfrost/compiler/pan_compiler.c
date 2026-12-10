@@ -170,13 +170,17 @@ pan_nir_select_limit(const nir_shader *nir, unsigned arch)
 uint32_t
 pan_g2_compiler_key(void)
 {
+   /* The original CSEL boolean occupies bit 0. Keeping the array length and
+    * other bits unchanged preserves cache keys when pair reuse is off. */
+   const uint32_t flags = pan_g2_fuse_csel() | (pan_g2_reuse_tex_pair() << 1);
+
    /* Every switch that changes generated code goes in here unclamped: the key feeds
     * pipelineCacheUUID and the disk cache, and a switch missing from it makes an A/B run
     * silently reuse binaries built with the other setting. */
    const uint32_t vals[] = {
       pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
-      pan_g2_fuse_csel(),      pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
+      flags,                   pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
       pan_g2_select_limit(),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;

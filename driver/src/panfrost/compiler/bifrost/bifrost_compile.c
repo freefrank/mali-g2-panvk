@@ -4257,6 +4257,14 @@ pan_g2_fuse_csel(void)
    return debug_get_option_g2_fuse_csel();
 }
 
+DEBUG_GET_ONCE_BOOL_OPTION(g2_reuse_tex_pair, "PAN_G2_REUSE_TEX_PAIR", false)
+
+bool
+pan_g2_reuse_tex_pair(void)
+{
+   return debug_get_option_g2_reuse_tex_pair();
+}
+
 /* PAN_G2_PRELOAD_DIRECT=1 (default 0): v15 fragment shaders read their inputs from r0-r4,
  * where the hardware puts them, instead of copying them to r26-r30 first (two or three
  * moves at the top of every fragment shader). Fragment and blend shaders must agree, so

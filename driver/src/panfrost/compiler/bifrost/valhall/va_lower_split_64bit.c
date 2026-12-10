@@ -5,17 +5,24 @@
  */
 
 #include "bi_builder.h"
+#include "pan_nir.h"
 #include "va_compiler.h"
+
+struct tex_pair {
+   bi_index src[2];
+   bi_index dest[2];
+};
 
 /*
  * Bifrost uses split 64-bit addresses, specified as two consecutive sources.
  * Valhall uses contiguous 64-bit addresses, specified as a single source with
  * an aligned register pair. This simple pass inserts moves to lower split
  * 64-bit sources into a collect, ensuring the register constraints will be
- * respected by RA. This could be optimized, but this is deferred for now.
+ * respected by RA.
  */
 static void
-lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
+lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr **lut,
+                struct tex_pair *previous)
 {
    /* Skip sources that are already split properly */
    bi_index offset_fau = I->src[s];
@@ -40,6 +47,20 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
       }
    }
 
+   /* A texture handle reused in a block needs only one aligned register
+    * pair. Both words must be immutable. */
+   bool cacheable = previous && I->op == BI_OPCODE_TEX_SINGLE &&
+                    bi_is_ssa(*src_a) &&
+                    (bi_is_ssa(*src_b) ||
+                     (src_b->type == BI_INDEX_FAU &&
+                      (src_b->value & BIR_FAU_UNIFORM)));
+   if (cacheable && bi_is_value_equiv(*src_a, previous->src[0]) &&
+       bi_is_value_equiv(*src_b, previous->src[1])) {
+      I->src[s] = previous->dest[0];
+      I->src[s + 1] = previous->dest[1];
+      return;
+   }
+
    /* Allocate temporary before the instruction */
    bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
    bi_index vec = bi_temp(ctx);
@@ -52,6 +73,13 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr** lut)
 
       split->dest[w] = bi_temp(ctx);
       I->src[s + w] = split->dest[w];
+   }
+
+   if (cacheable) {
+      for (unsigned w = 0; w < 2; ++w) {
+         previous->src[w] = collect->src[w];
+         previous->dest[w] = split->dest[w];
+      }
    }
 }
 
@@ -73,17 +101,29 @@ va_lower_split_64bit(bi_context *ctx)
       }
    }
 
-   bi_foreach_instr_global(ctx, I) {
-      bi_foreach_src(I, s) {
-         if (bi_is_null(I->src[s]) || s >= 4)
-            continue;
+   bool reuse_tex = ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+                    pan_g2_reuse_tex_pair();
+   if (reuse_tex) {
+      /* Keeping an aligned pair live between samples can induce spills.
+       * Leave at least the width of the pair available before lowering. */
+      unsigned limit = ctx->g2_reg_cap ? ctx->g2_reg_cap : BI_MAX_REGS;
+      bi_compute_liveness_ssa(ctx);
+      reuse_tex = bi_calc_register_demand(ctx) + 2 <= limit;
+   }
+   bi_foreach_block(ctx, block) {
+      struct tex_pair previous = {0};
+      bi_foreach_instr_in_block(block, I) {
+         bi_foreach_src(I, s) {
+            if (bi_is_null(I->src[s]) || s >= 4)
+               continue;
 
-         struct va_src_info info = va_src_info(I->op, s);
+            struct va_src_info info = va_src_info(I->op, s);
 
-         /* Only split if the instruction expects 64-bit inputs as two separate
-          * sources. */
-         if (info.size == VA_SIZE_64 && bi_count_read_registers(I, s) == 1)
-            lower_split_src(ctx, I, s, lut);
+            /* Only split if the instruction expects 64-bit inputs as two separate
+             * sources. */
+            if (info.size == VA_SIZE_64 && bi_count_read_registers(I, s) == 1)
+               lower_split_src(ctx, I, s, lut, reuse_tex ? &previous : NULL);
+         }
       }
    }
 
