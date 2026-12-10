@@ -1127,7 +1127,7 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
   - 4566 个变体有候选。候选根 401489 个，放进去 230399 个（223743 个字，716250 条运算，平均每个 shader 约 157 条）。2810 个变体被 FAU 字预算截断，丢掉 171090 个候选（43%）。单个 shader 最多 247 条运算、80 个字。
 - 样本 `fs-122`：616 → 537 条指令，CVT 402 → 323；68 个根、6 个叶子、222 条运算。
 - 真机：`vulkan_bdawrite` 新增 `BDAWRITE_PILOT=1`（片元 shader 对 X 缓冲区最后 4 个字和一个 push constant 字做 13 种整数测试，z/w 通道输出，逐像素对照 CPU 算出的值）。exp84 加 `PAN_G2_BDA_PUSH=5 PAN_G2_PILOT=1` 跑 20 帧 bad=0，trace 行 `pilot stage=4 nodes=80 cand=15 roots=15 words=14 leaves=5 ops=85 base=26`，`dmesg` 0。
-- 未测：完整合成回归和 LOR 对照（chain-pil84）未跑完，结果待补。
+- 未测：完整合成回归和 LOR 对照（chain-pil84）未跑完，结果待补。（2026-12-10 更正：exp84 的合成闸门已通过，见 2.43 F；LOR 对照和计时仍未测。）
 - 已知限制：
   - v15 上 FAU 字 128 以上能不能用未验证。原厂抓到的 shader 最高到 u65；上游参考编译器 kraid 不支持 v15；我们的编译器按 `PAN_MAX_PUSH=128` 写的。
   - 每个 draw 的命令流指令数对 `ITER_TILER_ACTIVE` 的影响未测。
@@ -1138,6 +1138,102 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
 - `tools/vulkan_bdawrite.c`：`BDAWRITE_PILOT=1`（和 `BDAWRITE_OUTSIDE` 互斥），着色器 `tools/fixtures/bdawrite.frag` 的 `-DPILOT` 变体。
 - `am force-stop` 在链脚本末尾会挂住（`cmd activity force-stop` 不返回）。新脚本用 `timeout 30 am force-stop`。
 - `vulkan_tiles` 拒绝大于 1000 的帧数。mcu-probe 第一版因此全空，mcu-probe2 改成 1000 帧 × 400 passes。
+
+### 2.43 2026-12-10 `PANVK_G2_CRC_INTERSECT` 上机；`PAN_G2_ISEL` 位 11–13；`PAN_G2_PILOT` 按删除指令数排名；exp84 合成闸门通过
+
+#### A. exp83：`PANVK_G2_CRC_INTERSECT` 上机
+
+- 机制见 2.41。
+- 合成闸门（`work/chain-te83.sh`）：
+  - `vulkan_teseq` 96 行全部 `rc=0 steps=54`。12 组（格式 37 / 97 × 尺寸 64×64 / 320×200 / 1920×1308 × 深度 0 / 1）里，8 种配置（原厂、默认、`ZS_PRELOAD=1`、CRC、CRC+`ZS_PRELOAD`、CRC+INTERSECT、CRC+INTERSECT+`ZS_PRELOAD`、再加 `TIB_SIZE=65536`）每组的 md5 都相同。
+  - `regress` 带 CRC+INTERSECT 属性 36/36，默认 36/36；`vulkan_draw` 5/5 `VULKAN_DRAW_PASS`；`dmesg` 0；`GATE_PASS`。
+- LOR 对照：979.2 MHz，DDR 锁定，每次运行 `building=0`。i = 六个开关（2.39）+ `ISEL=255` + `IDVS_SPEC=1`；c = i + `debug.mesa.panvk.g2.afbc.crc=1`、`debug.mesa.panvk.g2.crc.bpp=8`、`debug.mesa.panvk.g2.crc.intersect=1`。每帧 M，顺序 i95、c95、i96、c96：
+
+  | 每帧 M | i95 | c95 | i96 | c96 |
+  | --- | ---: | ---: | ---: | ---: |
+  | GPU_ACTIVE | 16.483 | 16.302 | 16.628 | 16.303 |
+  | GPU_ITER_ACTIVE | 14.983 | 14.761 | 14.974 | 14.813 |
+  | ITER_FRAG_ACTIVE | 14.540 | 14.306 | 14.533 | 14.366 |
+  | ITER_TILER_ACTIVE | 2.835 | 2.792 | 2.791 | 2.784 |
+  | MCU_ACTIVE | 1.990 | 2.009 | 2.161 | 1.951 |
+  | FRAG_TRANS_ELIM | 0.021 | 0.083 | 0.021 | 0.083 |
+  | L2_EXT_WRITE_BEATS | 8.502 | 6.829 | 8.489 | 6.810 |
+  | BEATS_WR_TIB | 14.694 | 11.464 | 14.675 | 11.426 |
+  | FRAG_QUADS_RAST | 54.722 | 54.556 | 54.715 | 54.553 |
+  | BEATS_RD_TEX | 45.964 | 45.870 | 45.931 | 45.752 |
+
+- c 比 i 低：`ITER_FRAG_ACTIVE` 0.17–0.23 M，`GPU_ACTIVE` 0.18–0.33 M（两对都是）；外部写 beats 约 −20%。
+- c95 运行结束时的截图（裁剪）看过，没有陈旧的 tile。
+- 三个属性仍默认关，默认开由用户决定。之后的开关栈应包含它们。
+
+#### B. 图像 modifier（`PANVK_G2_LOG_MODS=1`，`mods83.txt` 在平板上，57 个不同的行）
+
+- BC 纹理（VkFormat 133、137）和格式 103：`0x0810000000000001`（16×16 块，u 向交错）。
+- 渲染目标：格式 37 / 97 为 AFBC `0x0800000000000351`；格式 130、16 为 `0x0800000000000341`；格式 9 为 `0x0800000000000041`。
+- 唯一线性（`mod 0x0`）的图像是 4 个 1×1 格式 37。
+- 因此没有任何尺寸的采样图像仍是线性的。
+- 这些 modifier 解释不了 direct path 纹理操作（2.29：`TEX_CFCH_NUM_DIRECT_PATH_OPERATIONS` 我们每帧 3.5 M，原厂 0）。未解决。
+
+#### C. 常量阈值排序（`PAN_G2_ISEL` 位 11，值 2048；`814f498`）
+
+- 原因：`bifrost_compile.c` 的 `compare_u32()` 把元素指针强转成整数比较，`util_qsort_r` 因此不排序，使用次数列表保持哈希表顺序。`min_count_for_fau = sorted[max_amount-1]` 取的是该下标处那个常量的次数。例：`fs-193` 有 24 个常量、34 个空闲 FAU 字，阈值算成 52，产生 100 条 `MOV_IMM`。
+- 位 11 按解引用后的值降序排序。
+- 离线（4579 个 LOR 片元变体，主机回放，开关栈加 `BDA_PUSH=5`）：
+
+  | 配置 | 指令 | CVT |
+  | --- | ---: | ---: |
+  | `ISEL=255` | 2751128 | 1725567 |
+  | `ISEL=2303` | 2607266（−5.2%） | 1581661（−8.3%） |
+
+- `MOV_IMM` 233323 → 46345；`fs-193` 1659 → 1592，`fs-122` 616 → 574。
+- 副作用：静态 NOP 117888 → 149925。block 开头的 `MOV_IMM` 原来是等待可以附着的指令（见 E）。
+
+#### D. `PAN_G2_PILOT`：字按能删掉的指令数排名（`814f498`）
+
+- 每个候选根的分数是删掉它时一起消失的 shader 指令数（它独占的 cone；共享的表达式平分给能到达它的根）。非条件根要付一条读取的指令。
+- 共享同一个值的根共用一个字，字的分数是各根分数之和。分数小于 1 的根，以及单纯的 `ieq/ine(FAU 字, 0)` 测试，被丢掉（不省指令）。
+- 只选了部分根时，表达式只有在所有使用者都被改写后才消失；被选根的其余使用者改读新字。
+- `tools/replay_nir.c` 打印 `condcand= condkept= ranked= gone=`，以及 `PILOT_OPS` 直方图。
+- 离线（同一语料，`PAN_G2_PILOT_CHECK=32`，回放失败 0，自检失败 0）：
+
+  | 配置 | 指令 | CVT | 说明 |
+  | --- | ---: | ---: | --- |
+  | `ISEL=255` + PILOT | 2523295 | 1497999 | ranked 267118，roots 191420，words 184482，command-stream ops 593775（每 shader 129.7，最多 242），1939 个 shader 因 FAU 字预算截断 |
+  | `ISEL=2303` + PILOT | 2410421 | 1385125 | 相对 `ISEL=255`（无 PILOT，2751128 / 1725567）：−12.4% / −19.7%。`fs-122` 517（CVT 303），`fs-193` 1532 |
+  | 2.42 D 的未排名结果（对照） | 2486971 | 1461695 | 716250 条运算 |
+
+  排名版的 `ISEL=255` + PILOT（2523295）比未排名的（2486971）多 1.5%，命令流运算少 17%（593775 对 716250）。两行开关相同（开关栈 + `ISEL=255` + `BDA_PUSH=5`），但 `ISEL=255` 下常量阈值是乱的（C），pilot 占掉的字数一变，被 `MOV_IMM` 物化的常量就跟着变，这个差不能当成排名的效果。未排名的版本没有在位 11 下重跑。
+
+- 运算种类：LOR 语料只用 shr / xor / and / umin / movi / store / flush。`vulkan_bdawrite` 的 `BDAWRITE_PILOT=1` 覆盖所有运算类型（主机回放其 dump：`movi=13 and=13 or=2 xor=11 add=1 sub=3 umin=4 not=1 shl=1 shr=3 store=9`）。
+
+#### E. 分支前的等待：`PAN_G2_ISEL` 位 12、13（值 4096、8192；`8698223`）与 `PAN_G2_FLOW_CHECK`
+
+- 发现：block 开头的等待没有可以附着的指令，要单独一条 NOP。LOR 的 shader 取一次纹理，然后对 uniform 字做一串 if；每个碰到纹理结果的分支臂都以 `NOP.wait` 开头，因为跳过前一个分支臂的那条路径上，结果还没写完。
+- 位 12：条件分支的两个后继都以同一个 slot 的等待开头（第一条指令；只有分支的 block 会穿过去看它的后继）时，等待提到分支前做一次，然后重新跑 scoreboard 分析，让它留下的多余等待消失。
+- 位 13（需要位 12）：等待只要在后继的前四条指令之内、且在任何消息指令之前，就算数。
+- 代码：`va_insert_flow.c`（`va_assign_scoreboard()`、`g2_entry_waits()`）；block 字段 `g2_ant` / `g2_hoist` / `g2_hoist_flow`。
+- `PAN_G2_FLOW_CHECK=1`（调试，默认 0）：`va_g2_validate_flow()` 在 `va_merge_flow()` 之后检查最终指令流，统计读或写某个消息可能仍在写入的寄存器（或内存、varying 隐藏寄存器）的指令，打印 `FLOW_CHECK_FAIL n`；同时打印 `G2_HOIST blocks=n`。
+- 离线（同一语料，`ISEL` 如下 + PILOT，validator 开；validator 失败在所有行都是 0，包括位关着的行）：
+
+  | ISEL | 指令 | CVT | NOP | 有提前等待的 block |
+  | ---: | ---: | ---: | ---: | ---: |
+  | 2303 | 2410421 | 1385125 | 149172 | 0 |
+  | 6399（位 12） | 2395490 | 1370194 | 134217 | 16129 |
+  | 14591（位 12+13） | 2281189 | 1255893 | 19934 | 24391 |
+
+- 不带 PILOT 的 `ISEL=14591`：2482106 / CVT 1456501，NOP 24759。
+- `fs-122`（`ISEL=2303` + PILOT 对 `ISEL=14591` + PILOT）：517 → 482 条指令，NOP 37 → 2；它的纹理取指现在自己带等待。
+- 静态 NOP 149172 个中，140324 个直接跟在 `BRANCH` 后面（`ISEL=2303` + PILOT）。
+- 位 12+13 之后剩下的：4565 个 `NOP.wait0126` 在 `ATEST` 前（每个 shader 一个，前面的 block 以 reconverge 结束）；2593 个 `NOP.discard` 在一条现在带等待的 `TEX_SINGLE` 之后；约 12000 个在分支之后。
+- 相对 `ISEL=255`（无 PILOT，2751128 / 1725567）：指令 −17.1%，CVT −27.2%，都是离线数。平板上还没跑。
+
+#### F. exp84 合成闸门（`work/chain-pil84.sh`）：`GATE_PASS`
+
+- `vulkan_bdawrite` `BDAWRITE_PILOT=1`，每个配置 200 帧，`bad_rt1=0 bad_rt2=0`：原厂（两次：片元写和计算写）、exp84 默认、`PILOT=1`、`BDA_PUSH=5`、`BDA_PUSH=5` + `PILOT=1`（两种写入；trace `roots=15 words=14 leaves=5 ops=85`）、开关栈 + `PILOT=1`（两种写入）。
+- 三个较早的 `vulkan_bdawrite` 模式加 PILOT：bad 0。
+- tile 夹具：我们各配置之间没有 md5 不一致；`tiles_xe_epilogue` 颜色和深度 `TILES_PASS`。
+- `regress` 开关栈 + PILOT 36/36，默认 36/36；`vulkan_draw` 10/10；`dmesg` 0。
+- 计时和 LOR 对照：待补
 
 ## 3. 差距目前的结论
 
@@ -1205,6 +1301,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_IRD` | 11 | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2（=7，含 0、1）不检查目标，**不安全**，vendor 行为；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空；位 4（=27）第一个屏障有等待者也放宽，LOR 无变化，TOTK 约 −3%（2.11）。设 0 关闭 |
 | `PANVK_G2_AFBC_CRC` | 0 | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 略慢，LOR 无变化（2.6、2.14、2.29） |
 | `PANVK_G2_CRC_BPP` | 4 | 建 CRC 表的像素字节数上限。8 时 RGBA16F 目标也有 CRC（AFBC 目标还要 `AFBC_CRC=1`）。合成测试持平原厂，LOR 整帧 +2.8%（2.28、2.29） |
+| `PANVK_G2_CRC_INTERSECT` | 0 | 1 时 `force_clean_tile` 不再因为有 CRC 把 INTERSECT 改成 ALWAYS（去掉 `has_crc` 项）；只和 `PANVK_G2_AFBC_CRC=1`、`PANVK_G2_CRC_BPP=8` 一起开才有意义。默认关（2.41）。上机结果见 2.43 A |
 | `PANVK_G2_ZS_EXP` | 0 | 写深度的 shader 保留 early kill：位 0 按声明的保守深度方向，位 1 无条件（**不安全**，只测量）（2.12） |
 | `PANVK_G2_ZS_PRELOAD` | 0 | ZS 预载 frame shader 的模式：0 `PREPASS_ALWAYS`（默认），1 `PREPASS_INTERSECT`，2 `INTERSECT`（2.12） |
 | `PANVK_G2_SKIP_OPS` | 0 | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2`（2.12） |
@@ -1230,12 +1327,14 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_PRELOAD_DIRECT` | 0 | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。LOR 帧率不变（2.18、2.20） |
 | `PAN_G2_FUSE_CSEL` | 0 | 只用一次的比较并进 CSEL，进编译器 key。LOR 帧率不变（2.18、2.20） |
 | `PAN_G2_REUSE_TEX_PAIR` | 0 | 在寄存器容量允许时复用同块 v15 片元纹理句柄的寄存器对，进编译器缓存 key。实机投影管线的静态指令数及像素校验见 2.36。 |
-| `PAN_G2_ISEL` | 0 | 位掩码，进编译器缓存 key，只对 v15。各位含义见 2.39 的表。位 8–10 在 exp80 上机，合成图 md5 一致（2.42 A） |
-| `PAN_G2_PILOT` | 0 | 位 0 = 片元 shader：只依赖 FAU 字的整数/布尔表达式摘出来，每个 draw 在命令流里求值。需要 `PAN_G2_BDA_PUSH`，进编译器缓存 key，只对 v15（2.42 D） |
+| `PAN_G2_ISEL` | 0 | 位掩码，进编译器缓存 key，只对 v15。位 0–10 见 2.39 的表；位 11 = 常量阈值按次数排序（2.43 C）；位 12、13 = 分支前的等待（2.43 E）。位 8–10 在 exp80 上机，合成图 md5 一致（2.42 A）。常用值：255、2303（255 + 2048）、14591（2303 + 4096 + 8192） |
+| `PAN_G2_FLOW_CHECK` | 0 | 只用于调试和回放。1 时 `va_g2_validate_flow()` 检查最终指令流里读或写消息可能仍在写入的寄存器（或内存、varying 隐藏寄存器）的指令，打印 `FLOW_CHECK_FAIL n` 和 `G2_HOIST blocks=n`（2.43 E） |
+| `PAN_G2_PILOT` | 0 | 位 0 = 片元 shader：只依赖 FAU 字的整数/布尔表达式摘出来，每个 draw 在命令流里求值。需要 `PAN_G2_BDA_PUSH`，进编译器缓存 key，只对 v15。字按能删掉的指令数排名（2.43 D；2.42 D） |
 | `PAN_G2_PILOT_CHECK` | 0 | N：改写 shader 之前用 N 组随机 FAU 字在 CPU 上比对 pilot 程序和 NIR 表达式，不一致就不改该 shader。只用于调试和回放（2.42 D） |
+| `PAN_G2_IDVS_SPEC` | 0 | 1 时顶点 shader 的三份统一 IDVS 拷贝各自专门化（常量替换遍历整个 if），进编译器缓存 key 的 flags 位 16。关着时二进制逐字节不变。LOR 上顶点侧变轻、整帧不变（2.40） |
 | `BDAWRITE_PILOT` | — | `vulkan_bdawrite` 的环境变量，不是驱动属性。1 时片元 shader 做 13 种整数测试，和 `BDAWRITE_OUTSIDE` 互斥（2.42 E） |
 
-代码中存在、文档没有记录用途的诊断开关（未核实，这里只列名字，不说明含义）：`PANVK_G2_AFBC_DROP`、`PANVK_G2_FLAGS0_XOR`、`PANVK_G2_RT_XOR0/1/2`、`PANVK_G2_LOG_ALLOC`、`PANVK_G2_LOG_MODS`、`PANVK_G2_LOG_RT`、`PANVK_G2_LOG_SHADERS`、`PANVK_G2_TRACE`、`PAN_G2_TD_DEBUG`。
+代码中存在、文档没有记录用途的诊断开关（未核实，这里只列名字，不说明含义）：`PANVK_G2_AFBC_DROP`、`PANVK_G2_FLAGS0_XOR`、`PANVK_G2_RT_XOR0/1/2`、`PANVK_G2_LOG_ALLOC`、`PANVK_G2_LOG_MODS`（2.43 B 用它打印图像 modifier）、`PANVK_G2_LOG_RT`、`PANVK_G2_LOG_SHADERS`、`PANVK_G2_TRACE`、`PAN_G2_TD_DEBUG`。
 
 ## 6. 迁移到 Windows + adb
 
