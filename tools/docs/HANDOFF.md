@@ -1025,7 +1025,22 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
   | 有栈溢出的 shader | 28 | 5 |
 
   `vs-1` 开了以后：位置拷贝 400 条，点大小拷贝 24 条，varying 拷贝 922 条（原来三份各约 1000 条）。
-- **实机正确性**（exp82，`work/chain-idvs82.sh`）：`fixtures/fsrun_vsflow.vert/.frag`（位置、点大小、16 个 varying 都出自次数随顶点变的循环；片元给每个 varying 不同的权重，alpha 写深度）在 64×64 和 320×200、RGBA16F 和 RGBA8 下，默认、`IDVS_SPEC=1`、开关栈、开关栈加 `IDVS_SPEC`、再加 `ISEL=255`、`GCM_VN=6 UNIFORM_IF=2` 六种配置的 hash 相同；RGBA8 下和原厂相同（RGBA16F 下我们和原厂本来就差末位，和这个开关无关）。这个顶点 shader 的代码从 17936 字节降到 4880。单块的 `fsrun_vary16.vert` 不变。
+- **实机正确性**（exp82，`work/chain-idvs82.sh`）：`fixtures/fsrun_vsflow.vert/.frag`（位置、点大小、16 个 varying 都出自次数随顶点变的循环；片元给每个 varying 不同的权重，alpha 写深度）在 64×64 和 320×200、RGBA16F 和 RGBA8 下，默认、`IDVS_SPEC=1`、开关栈、开关栈加 `IDVS_SPEC`、再加 `ISEL=255`、`GCM_VN=6 UNIFORM_IF=2` 六种配置的 hash 相同；RGBA8 下和原厂相同（RGBA16F 下我们和原厂本来就差末位，和这个开关无关）。这个顶点 shader 的代码从 17936 字节降到 4880。单块的 `fsrun_vary16.vert` 不变。回归单开 `IDVS_SPEC=1` 36/36，开关栈加 `ISEL=255` 加 `IDVS_SPEC=1` 36/36，`vulkan_draw` 五项两种配置都通过，dmesg 0。回归和 `vulkan_draw` 的顶点 shader 都是单块的，只说明开关没有碰坏别的；真正走到改动的是 `fsrun_vsflow` 和 LOR。
+- **LOR 里的对照**（exp82，交替两轮，预热到 `building=0`；a = 开关栈加 `ISEL=255`，i = a 加 `IDVS_SPEC=1`）：
+
+  | 每帧 M | a91 / a92 | i91 / i92 | 原厂 |
+  | --- | ---: | ---: | ---: |
+  | GPU_ACTIVE | 16.59 / 16.55 | 16.81 / 16.52 | 14.33 |
+  | ITER_FRAG_ACTIVE | 14.48 / 14.61 | 14.51 / 14.53 | 12.93 |
+  | ITER_TILER_ACTIVE | 3.20 / 3.21 | 2.84 / 2.84 | 1.59 |
+  | COMPUTE_ACTIVE | 27.8 / 27.9 | 23.9 / 23.9 | 11.7 |
+  | PRIMASSY_POS_SHADER_WAIT | 2.44 / 2.45 | 2.07 / 2.07 | 0.92 |
+  | EXEC_STARVE_ICACHE | 29.6 / 30.2 | 25.0 / 24.6 | 13.3 |
+  | MCU_ACTIVE | 2.15 / 1.99 | 2.35 / 2.03 | 0.74 |
+
+  **顶点侧变轻了（tiler −11%，顶点核心时间 −14%），整帧没有变。** 指令少了一半多而顶点时间只少 14%，说明顶点着色的时间主要不在指令数上；`LS_MEM_WRITE_SHORT` 没变（1.92 对原厂 0.54），那是 17 个输出的 store。原厂 84% 的可见图元走 DVS，被剔除的图元不算 varying 也不写，我们是每个顶点都写。下一步看 `LINK_VARY=1` 加 `VARY_NOFS=1`（2.22 测的时候 varying 那一遍还是整个 shader，现在不是了）：`work/chain-lv82.sh`。
+- **管线统计里顶点 shader 的静态数**（`work/pstats/pipeline-stats.txt`，LOR 的 `diag/pipeline-stats` 分支打出来的，默认开关时抓的；788 对顶点变体）：原厂 23.5 万条算术指令（平均 298），我们 129.6 万（平均 1644），5.5 倍。单块的小 shader 两边一样（20 对 22），所以单位可比。三份拷贝占了 3 倍，剩下约 1.8 倍。原厂另有 `Vertex pilot shader`。
+- 这一节更正 2.22 的“DVS 比例和 varying 大小都不影响帧时间”：那次 DVS 的图元跑的是没专门化的整份 shader，结论要重测。
 
 ## 3. 差距目前的结论
 
