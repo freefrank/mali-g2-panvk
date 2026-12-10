@@ -96,7 +96,13 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
  *      (draws that write depth/stencil or count samples); other draws keep the
  *      conservative flags and emit nothing extra.
  *   2: whenever the flag words differ at all (also coverage-only and HSR differences).
- * Draws of each kind are counted ("zsguard" trace with diagnostics, logcat with PANVK_G2_ZS_LOG). */
+ *   3: like 1, but the chosen variant only takes the pixel kill / ZS update operations of the
+ *      no-discard flags; Shader Modifies Coverage and all of DCD_FLAGS_2 (HSR) stay as in the
+ *      conservative flags, so each branch moves DCD0 only (measurement of the HSR cost).
+ * Draws of each kind are counted ("zsguard" trace with diagnostics, logcat with PANVK_G2_ZS_LOG);
+ * with PANVK_G2_ZS_LOG, command-stream choices are also counted per fragment binary hash with
+ * the depth/stencil write state, and the top 10 of each 20000 guarded draws are logged
+ * ("panvk-zscs"). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard, "PANVK_G2_ZS_GUARD", 0)
 /* PANVK_G2_ZS_LOG=<fs hash> (default 0): after 3000 draws with that fragment binary, log the
  * next 40 draws from the first draw of a frame's group of them, and the zsguard counts every
@@ -3288,6 +3294,72 @@ enum g2_zs_guard_kind {
    G2_ZS_GUARD_COV,  /* level 1: only coverage/HSR differ, conservative flags kept */
 };
 
+/* PANVK_G2_ZS_LOG: guarded draws counted per fragment binary hash and draw state (depth and
+ * stencil writes, conservative and no-discard kill/update); every 20000 guarded draws the 10
+ * keys with the most command-stream choices are logged ("panvk-zscs") and the table cleared. */
+static void
+g2_zs_cs_table(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *fs,
+               const struct panvk_dcd_flags *cons, const struct panvk_dcd_flags *nd,
+               enum g2_zs_guard_kind kind)
+{
+   static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
+   static struct {
+      uint32_t hash, state, cs, other;
+   } tab[256];
+   static uint32_t calls, dropped;
+
+   uint32_t h = 0;
+   if (fs->bin_ptr && fs->bin_size) {
+      struct panvk_shader_variant *w = (struct panvk_shader_variant *)fs;
+      if (w->g2_log_bin != fs->bin_ptr) {
+         w->g2_log_hash = _mesa_hash_data(fs->bin_ptr, fs->bin_size);
+         w->g2_log_bin = fs->bin_ptr;
+      }
+      h = w->g2_log_hash;
+   }
+   const uint32_t state = 1u | writes_depth(cmdbuf) << 1 | writes_stencil(cmdbuf) << 2 |
+                          (cons->earlyzs.kill & 3) << 3 | (cons->earlyzs.update & 3) << 5 |
+                          (nd->earlyzs.kill & 3) << 7 | (nd->earlyzs.update & 3) << 9;
+
+   simple_mtx_lock(&lock);
+   uint32_t i = (h ^ state * 0x9e3779b9u) & 255, n = 0;
+   while (tab[i].state && (tab[i].hash != h || tab[i].state != state) && n++ < 256)
+      i = (i + 1) & 255;
+   if (n > 256) {
+      dropped++;
+   } else {
+      tab[i].hash = h;
+      tab[i].state = state;
+      if (kind == G2_ZS_GUARD_CS)
+         tab[i].cs++;
+      else
+         tab[i].other++;
+   }
+   if (++calls % 20000 == 0) {
+      uint64_t total_cs = 0;
+      for (unsigned k = 0; k < 256; k++)
+         total_cs += tab[k].cs;
+      for (unsigned r = 0; r < 10; r++) {
+         int best = -1;
+         for (unsigned k = 0; k < 256; k++) {
+            if (tab[k].cs && (best < 0 || tab[k].cs > tab[best].cs))
+               best = k;
+         }
+         if (best < 0)
+            break;
+         const uint32_t s = tab[best].state;
+         mesa_logi("panvk-zscs rank=%u fs=%08x cs=%u other=%u zwrite=%u swrite=%u kill=%u "
+                   "upd=%u nd_kill=%u nd_upd=%u total_cs=%" PRIu64 " dropped=%u",
+                   r, tab[best].hash, tab[best].cs, tab[best].other, (s >> 1) & 1,
+                   (s >> 2) & 1, (s >> 3) & 3, (s >> 5) & 3, (s >> 7) & 3, (s >> 9) & 3,
+                   total_cs, dropped);
+         tab[best].cs = 0; /* taken; the table is cleared below */
+      }
+      memset(tab, 0, sizeof(tab));
+   }
+   simple_mtx_unlock(&lock);
+}
+
 static enum g2_zs_guard_kind
 g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                  const struct panvk_shader_variant *fs,
@@ -3298,13 +3370,25 @@ g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
    struct panvk_dcd_flags nd;
    enum g2_zs_guard_kind kind = G2_ZS_GUARD_CONSERVATIVE;
 
+   const uint64_t level = debug_get_option_g2_zs_guard();
    build_dcd_flags(cmdbuf, fs, occlusion_mode, &nd, true);
+   if (level == 3) {
+      /* Only the kill/update operations of the no-discard flags; the rest is conservative. */
+      struct mali_dcd_flags_0_packed ops;
+      pan_pack(&ops, DCD_FLAGS_0, cfg) {
+         cfg.pixel_kill_operation = (enum mali_pixel_kill)3;
+         cfg.zs_update_operation = (enum mali_pixel_kill)3;
+      }
+      nd.flags_0.opaque[0] = (flags->flags_0.opaque[0] & ~ops.opaque[0]) |
+                             (nd.flags_0.opaque[0] & ops.opaque[0]);
+      nd.flags_2 = flags->flags_2;
+   }
    const bool same = nd.flags_0.opaque[0] == flags->flags_0.opaque[0] &&
                      nd.flags_2.opaque[0] == flags->flags_2.opaque[0];
 
    if (same) {
       kind = G2_ZS_GUARD_SAME;
-   } else if (debug_get_option_g2_zs_guard() == 1 &&
+   } else if ((level == 1 || level == 3) &&
               nd.earlyzs.kill == flags->earlyzs.kill &&
               nd.earlyzs.update == flags->earlyzs.update) {
       kind = G2_ZS_GUARD_COV;
@@ -3337,16 +3421,22 @@ g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          cs_update_vt_ctx(b) {
             cs_if(b, MALI_CS_CONDITION_NEQUAL, val) {
                cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), flags->flags_0.opaque[0]);
-               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), flags->flags_2.opaque[0]);
+               if (level != 3)
+                  cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), flags->flags_2.opaque[0]);
             }
             cs_else(b) {
                cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), nd.flags_0.opaque[0]);
-               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), nd.flags_2.opaque[0]);
+               if (level != 3)
+                  cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), nd.flags_2.opaque[0]);
             }
          }
+         /* At level 3 DCD2 is the same in both branches and prepare_dcd() emits it. */
          kind = G2_ZS_GUARD_CS;
       }
    }
+
+   if (debug_get_option_g2_zs_log())
+      g2_zs_cs_table(cmdbuf, fs, flags, &nd, kind);
 
    if (panvk_g2_diagnostics || debug_get_option_g2_zs_log()) {
       p_atomic_inc(&hist[kind]);
@@ -3505,7 +3595,8 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       case G2_ZS_GUARD_CS:
          cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
          dcd0_dirty = false;
-         dcd2_dirty = false;
+         /* Level 3 chose DCD0 only; DCD2 is the conservative word, emitted below if needed. */
+         dcd2_dirty = debug_get_option_g2_zs_guard() == 3 && (dcd2_was_dirty || was_unknown);
          break;
       case G2_ZS_GUARD_CPU:
          /* The registers now hold the no-discard flags, which the dirty tracking does not

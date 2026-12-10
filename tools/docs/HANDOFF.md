@@ -1402,6 +1402,25 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 - 逐 draw 日志：10 个投影 draw 在标志为 0 时是 kill 0 / update 0（否则 0 / 3），ztest 关，模板 NOT_EQUAL / REPLACE、ref 0；夹在中间的是没有 FS 的模板 draw（ALWAYS，zfail INCR_WRAP 的 4 个，ALWAYS / REPLACE ref 1 的 18 个）。
 - exp92 那轮 LOR 在 74 秒退出不是驱动问题：当时有一次上滑手势把桌面切到前台，游戏正常收到退出请求，没有 tombstone。
 
+**tiler 增量的来源和指令缩短开关的游戏内结果**（exp97，`work/lor-zsg92/r97/`；1 档 / 加 `TEX_SIZE_FAU=1` 和 `ISEL=16639`（tb）/ 完整复现那组（fu）/ 3 档交替两轮，8 份计数器都有效；第 1 轮全在约 36 fps，第 2 轮 tb 和 3 档换了帧率档，那两格不可靠）
+
+- 1 档相对基线多出来的 tiler 时间全是等位置着色：`TILER_ACTIVE` +0.52 / +0.52，`PRIMASSY_POS_SHADER_WAIT` +0.51 / +0.52，同时 `COMPUTE_ACTIVE`（16 核合计）+6.67、`L2_EXT_W_STALL` +2.0、`L2_WR_MSG_IN_STALL` +1.2、`FRAG_FPK_ACTIVE` +3.7 / +3.3；三角形、图元、IDVS 任务、warp 数不变。测量开关（只动投影 draw）下这些都不动。
+- **不是 HSR / 覆盖率标志**：3 档（只改 `DCD0` 的 kill / update，`Shader Modifies Coverage` 和 `DCD2` 保持保守）相对 1 档 `ITER_TILER_ACTIVE` +0.005 / +0.012，`GPU_ACTIVE` −0.04 / −0.09，片元收益相同。增量跟着“深度更新从 late 变 early”走。
+- 每帧约 77 次命令流选择是谁（`panvk-zscs`）：投影 `f6a2f615` 10 次（写模板）；其余全是写深度的 alpha test draw，更新 late → early：`b0f33cc2` 约 20、`399c21d9` 约 16、`92197845` 约 7、`83b2cb6d` 约 6、`0c951481` 约 5、`0928c414` 约 4……前 10 个占 97%。这约 66 个 draw 没带来片元收益（1 档和只动投影的测量开关片元差相同），却带来 tiler 的 +0.5 M。
+- 指令缩短开关在游戏里没有收益（相对 1 档，M / 帧，第 1 轮 / 第 2 轮）：
+
+| 计数器 | tb | fu |
+| --- | ---: | ---: |
+| `GPU_ACTIVE` | −0.05 / −0.20 | +0.23 / +0.10 |
+| `ITER_FRAG_ACTIVE` | −0.11 / +0.00 | +0.03 / +0.09 |
+| `EXEC_INSTR_CVT` | −0.29 / +0.05 | −8.62 / −7.79 |
+| `EXEC_INSTR_FMA` | −0.03 / +0.21 | +3.73 / +4.40 |
+| `EXEC_INSTR_SFU` | +0.00 / +0.02 | +1.67 / +1.71 |
+| `LS_MEM_READ_SHORT` | −0.68 / −0.71 | +0.66 / +0.77 |
+
+  `TEX_SIZE_FAU` 只让 4601 个片元 shader 里的 17 个拿到尺寸字。fu 把 CVT 换成了 FMA / SFU，`GPU_ACTIVE` 两轮都略差。tb 对 1 档的 profile 一对：每帧总采样 86.11 对 86.00 M，各行在 ±9% 的轮间波动内。
+- 整帧对照原厂（qv1 / qv2 对 i97 / i98，2.35 的文件）：`FRAG_SHADER_THREADS` 40.5 对 40.5、`FRAG_LZS_TEST` 12.8 对 12.8、`FRAG_LZS_KILL` 11.6 对 11.5，原厂同样 late kill；`PANVK_G2_ZS_GUARD` 少跑的 140 万线程是原厂没有的。剩下的差在每线程的发射量（`EXEC_ISSUE_SLOT_ANY` 379 对 474）、纹理读拍数（`BEATS_RD_TEX` 38.8 对 46.0，`TEX_FILT` 次数相同）和片元迭代器之外的时间（`ITER_TILER_ACTIVE` 1.57 对 2.84）。
+
 **MCU 探针（`work/mcu-probe2.sh`，exp80，64×64、每帧 400 个 pass）**：每个 pass 的周期按 `ITER_TILER_JOB_COMPLETED` 归一（`ITER_FRAG_JOB_COMPLETED` 在我们这边是它的一半，不能用）。
 
 | 每个 pass | 原厂 | 我们 | 我们加 `BDA_PUSH=5` |
@@ -1457,8 +1476,9 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
 | `PANVK_G2_ZS_NODISCARD_HASH` | 0 | 只用于测量：片元二进制哈希等于给定值的 draw 按“shader 不会 discard”算 early-ZS 状态（`ZS Update` 提前、`Shader Modifies Coverage` 关），logcat 打一行 `panvk-zsnd`。shader 真的 discard 时画面会错。见 2.45 |
-| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选。见 2.45 |
+| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）。见 2.45 |
 | `PANVK_G2_ZS_LOG` | 0 | 只用于排查：给片元二进制哈希，logcat 打 `panvk-zslog`（那组 draw 的 early-ZS、覆盖率、模板状态）和 `panvk-zsguard`（各类 draw 的累计数） |
+| `PANVK_G2_TEXSZ_LOG` | 0 | 只用于排查：`TEX_SIZE_FAU` 打开时每编一个片元 shader 在 logcat 打一行 `panvk-texsz`（尺寸字个数） |
 | `PAN_G2_TEX_SIZE_FAU` | 0 | 1：固定 binding、LOD 0 的 `textureSize()` 由驱动在录制 draw 时从描述符的主机副本填进 FAU 字，shader 不再 `LD_PKA` 读描述符和转换。只接受绑定后内容不会变的 set（非 update-after-bind、非 push descriptor、非 descriptor buffer）。见 2.45 |
 | `PAN_G2_ISEL` 位 14 | 0 | 阴影比较 `FCMP + FCMP_AND + CSEL` 写成 `FCMP + CSEL.f32`。见 2.45 |
 | `MALI_G2_REPLAY_GUARD` | 未设 | `replay_nir` 打印每个片元 shader 的 discard 守卫（字、掩码、discard 条数） |

@@ -1255,6 +1255,8 @@ g2_tex_size_accept(void *data, unsigned table, unsigned offset)
              desc_info->g2_host_desc_count[set] * PANVK_DESCRIPTOR_SIZE;
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_texsz_log, "PANVK_G2_TEXSZ_LOG", 0)
+
 static void
 g2_tex_size_hoist(nir_shader *nir, struct panvk_shader_variant *shader,
                   const struct panvk_shader_desc_info *desc_info)
@@ -1276,6 +1278,10 @@ g2_tex_size_hoist(nir_shader *nir, struct panvk_shader_variant *shader,
 
    if (panvk_g2_diagnostics)
       panvk_g2_trace("texsz stage=%u words=%u base=%u", nir->info.stage, words, base_word);
+   /* PANVK_G2_TEXSZ_LOG (debug.mesa.panvk.g2.texsz.log, default 0): the same line to logcat
+    * ("panvk-texsz"), one per compiled fragment shader, for counting in a game. */
+   if (debug_get_option_g2_texsz_log())
+      mesa_logi("panvk-texsz words=%u base=%u", words, base_word);
 }
 
 /* PAN_G2_PILOT: see pan_nir_g2_pilot(). The new words go after the promoted constants. */
