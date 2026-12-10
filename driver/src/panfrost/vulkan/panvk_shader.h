@@ -514,6 +514,11 @@ struct panvk_shader_variant {
    /* PANVK_G2_SKIP_FS_HASH: whether the binary at g2_skip_bin matches. */
    const void *g2_skip_bin;
    bool g2_skip;
+   /* PANVK_G2_ZS_NODISCARD_HASH: whether the binary at g2_nd_bin matches, and the last
+    * early-ZS state logged for it. */
+   const void *g2_nd_bin;
+   bool g2_nd;
+   uint32_t g2_nd_logged;
 
 #if PAN_ARCH < 9
    const void *data_ptr;

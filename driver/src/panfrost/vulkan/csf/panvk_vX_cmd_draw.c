@@ -76,6 +76,16 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs2, "PANVK_G2_SKIP_FS2", 0)
  * PANVK_G2_DUMP_BIN print it (_mesa_hash_data of the code, e.g. 0xd0e6c756). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs_hash, "PANVK_G2_SKIP_FS_HASH", 0)
 DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs_hash2, "PANVK_G2_SKIP_FS_HASH2", 0)
+/* PANVK_G2_ZS_NODISCARD_HASH (debug.mesa.panvk.g2.zs.nodiscard.hash), measurement only,
+ * default 0: for draws whose fragment binary has this hash (as PANVK_G2_SKIP_FS_HASH), the
+ * DCD early-ZS state is computed as if the shader could not discard: ZS update early when the
+ * discard was the only reason for late, shader_modifies_coverage off. The picture is wrong
+ * if the shader really discards. Occlusion queries (also PANVK_G2_FS_PROFILE's) do not block
+ * it: without a discard, counting at the early update is exact. The first draw with each resulting state logs one
+ * "panvk-zsnd" line (logcat) with the state with and without the switch. */
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
+#endif
 
 #if PAN_ARCH >= 13
 
@@ -3008,6 +3018,47 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                                        i & 7, (i >> 3) & 7, (i >> 6) & 1, (i >> 7) & 1,
                                        (i >> 8) & 1, (i >> 9) & 1, n);
                   }
+               }
+            }
+         }
+
+         const uint32_t nd_hash = debug_get_option_g2_zs_nodiscard_hash();
+         if (nd_hash && fs->bin_ptr && fs->bin_size) {
+            struct panvk_shader_variant *w = (struct panvk_shader_variant *)fs;
+            if (w->g2_nd_bin != fs->bin_ptr) {
+               w->g2_nd = _mesa_hash_data(fs->bin_ptr, fs->bin_size) == nd_hash;
+               w->g2_nd_bin = fs->bin_ptr;
+               w->g2_nd_logged = 0;
+            }
+            if (w->g2_nd) {
+               const struct pan_earlyzs_state o = out->earlyzs;
+               const bool smc0 = shader_modifies_coverage;
+               const bool ok = fs->info.fs.can_discard &&
+                               !fs->info.fs.writes_depth &&
+                               !fs->info.fs.writes_stencil &&
+                               !fs->info.fs.writes_coverage &&
+                               !fs->info.writes_global && !alpha_to_coverage &&
+                               zs_read == PAN_EARLYZS_ZS_TILEBUF_NOT_READ &&
+                               !roa_zs;
+               if (ok) {
+                  if (out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE)
+                     out->earlyzs.update = MALI_PIXEL_KILL_FORCE_EARLY;
+                  if (out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE)
+                     out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_EARLY;
+                  shader_modifies_coverage = false;
+               }
+               const uint32_t code =
+                  1u | (o.kill & 3) << 1 | (o.update & 3) << 3 | smc0 << 5 |
+                  (out->earlyzs.kill & 3) << 6 | (out->earlyzs.update & 3) << 8 |
+                  shader_modifies_coverage << 10 | ok << 11 | writes_zs << 12 |
+                  oq << 13 | alpha_to_coverage << 14;
+               if (w->g2_nd_logged != code) {
+                  w->g2_nd_logged = code;
+                  mesa_logi("panvk-zsnd hash=%08x applied=%u kill=%u->%u upd=%u->%u "
+                            "smc=%u->%u pipezs=%u oq=%u a2c=%u zsread=%u",
+                            nd_hash, ok, o.kill, out->earlyzs.kill, o.update,
+                            out->earlyzs.update, smc0, shader_modifies_coverage,
+                            writes_zs, oq, alpha_to_coverage, zs_read);
                }
             }
          }
