@@ -71,6 +71,11 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_hsr_discard, "PANVK_G2_HSR_DISCARD", 0)
  * is wrong; the point is to see how much of a frame's GPU time one shader accounts for. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs, "PANVK_G2_SKIP_FS", 0)
 DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs2, "PANVK_G2_SKIP_FS2", 0)
+/* PANVK_G2_SKIP_FS_HASH / _HASH2 (debug.mesa.panvk.g2.skip.fs.hash, .hash2), measurement only,
+ * default 0: like PANVK_G2_SKIP_FS, but matching the binary's hash as PANVK_G2_FS_PROFILE and
+ * PANVK_G2_DUMP_BIN print it (_mesa_hash_data of the code, e.g. 0xd0e6c756). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs_hash, "PANVK_G2_SKIP_FS_HASH", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs_hash2, "PANVK_G2_SKIP_FS_HASH2", 0)
 
 #if PAN_ARCH >= 13
 
@@ -4068,13 +4073,27 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
    {
       const uint32_t skip_a = debug_get_option_g2_skip_fs();
       const uint32_t skip_b = debug_get_option_g2_skip_fs2();
+      const uint32_t skip_ha = debug_get_option_g2_skip_fs_hash();
+      const uint32_t skip_hb = debug_get_option_g2_skip_fs_hash2();
 
-      if (PAN_ARCH == 15 && (skip_a || skip_b)) {
+      if (PAN_ARCH == 15 && (skip_a || skip_b || skip_ha || skip_hb)) {
          const struct panvk_shader_variant *skip_fs =
             panvk_shader_only_variant(get_fs(cmdbuf));
 
          if (skip_fs && (skip_fs->bin_size == skip_a || skip_fs->bin_size == skip_b))
             return;
+
+         if (skip_fs && (skip_ha || skip_hb) && skip_fs->bin_ptr && skip_fs->bin_size) {
+            /* Hash once per binary, cached in the variant. */
+            struct panvk_shader_variant *w = (struct panvk_shader_variant *)skip_fs;
+            if (w->g2_skip_bin != skip_fs->bin_ptr) {
+               const uint32_t h = _mesa_hash_data(skip_fs->bin_ptr, skip_fs->bin_size);
+               w->g2_skip = (skip_ha && h == skip_ha) || (skip_hb && h == skip_hb);
+               w->g2_skip_bin = skip_fs->bin_ptr;
+            }
+            if (w->g2_skip)
+               return;
+         }
       }
    }
 

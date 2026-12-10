@@ -511,6 +511,9 @@ struct panvk_shader_variant {
    /* PANVK_G2_FS_PROFILE: slot of the binary at g2_prof_bin, 0 until its first draw. */
    uint32_t g2_prof_slot;
    const void *g2_prof_bin;
+   /* PANVK_G2_SKIP_FS_HASH: whether the binary at g2_skip_bin matches. */
+   const void *g2_skip_bin;
+   bool g2_skip;
 
 #if PAN_ARCH < 9
    const void *data_ptr;
