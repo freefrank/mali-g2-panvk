@@ -1040,7 +1040,23 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
 
   **顶点侧变轻了（tiler −11%，顶点核心时间 −14%），整帧没有变。** 指令少了一半多而顶点时间只少 14%，说明顶点着色的时间主要不在指令数上；`LS_MEM_WRITE_SHORT` 没变（1.92 对原厂 0.54），那是 17 个输出的 store。原厂 84% 的可见图元走 DVS，被剔除的图元不算 varying 也不写，我们是每个顶点都写。下一步看 `LINK_VARY=1` 加 `VARY_NOFS=1`（2.22 测的时候 varying 那一遍还是整个 shader，现在不是了）：`work/chain-lv82.sh`。
 - **管线统计里顶点 shader 的静态数**（`work/pstats/pipeline-stats.txt`，LOR 的 `diag/pipeline-stats` 分支打出来的，默认开关时抓的；788 对顶点变体）：原厂 23.5 万条算术指令（平均 298），我们 129.6 万（平均 1644），5.5 倍。单块的小 shader 两边一样（20 对 22），所以单位可比。三份拷贝占了 3 倍，剩下约 1.8 倍。原厂另有 `Vertex pilot shader`。
-- 这一节更正 2.22 的“DVS 比例和 varying 大小都不影响帧时间”：那次 DVS 的图元跑的是没专门化的整份 shader，结论要重测。
+- **延迟 varying 着色重测：顶点侧降到接近原厂，整帧还是不变**（`work/chain-lv82.sh`，exp82，交替两轮，`building=0`；i = 开关栈加 `ISEL=255` 加 `IDVS_SPEC=1`，l = i 加 `LINK_VARY=1`、`VARY_NOFS=1`）。合成闸门：`fsrun_vsflow` 五种配置哈希一致，回归 36/36，`vulkan_draw` 五项通过，dmesg 0。
+
+  | 每帧 M | i93 / i94 | l93 / l94 | 原厂 |
+  | --- | ---: | ---: | ---: |
+  | GPU_ACTIVE | 16.56 / 16.48 | 16.69 / 16.48 | 14.33 |
+  | ITER_FRAG_ACTIVE | 14.59 / 14.53 | 14.67 / 14.61 | 12.93 |
+  | ITER_TILER_ACTIVE | 2.83 / 2.83 | 2.24 / 2.21 | 1.59 |
+  | COMPUTE_ACTIVE | 23.96 / 23.94 | 15.34 / 15.43 | 11.7 |
+  | FRAG_ACTIVE | 215.9 / 215.0 | 213.3 / 212.6 | 185.2 |
+  | LS_MEM_WRITE_SHORT | 1.92 | 0.83 | 0.54 |
+  | EXEC_MSG_STALLED_LSC | 3.46 / 3.43 | 1.12 / 1.14 | 0.67 |
+  | L2_EXT_W_STALL | 7.26 / 7.24 | 4.10 / 4.13 | 2.64 |
+  | EXEC_STARVE_ICACHE | 25.2 / 25.1 | 20.8 / 20.7 | 13.3 |
+  | PRIM_VISIBLE_DVS | 0 | 6.9 万 | 9.9 万 |
+
+  顶点核心时间 −36%，varying 写入、LS 停顿、外部写停顿都大幅下降，tiler −0.6 M。片元 +0.07 M（两轮一样），GPU_ACTIVE 持平或略高。**2.22 的结论成立：顶点侧现在不在整帧的关键路径上。** tiler 和片元是并行的，`GPU_ITER_ACTIVE − ITER_FRAG_ACTIVE` 两边都只有 0.44–0.64 M。要降 GPU_ACTIVE 只有两处：片元迭代器的时间（14.6 对 12.9 M）和没有迭代器在跑的时间（`GPU_ACTIVE − GPU_ITER_ACTIVE`，1.5 对 0.76 M）。`LINK_VARY`、`VARY_NOFS` 维持默认关（没有收益；省下的外部写对整机带宽有没有好处没测）。
+- **exp82 两条链结束时 `am force-stop` 都卡住了**（`cmd activity force-stop` 不返回，游戏进程已经不在）。手工杀掉这条命令后链继续。之后的链脚本用 `timeout 30 am force-stop`。
 
 ## 3. 差距目前的结论
 
