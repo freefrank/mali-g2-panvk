@@ -664,6 +664,8 @@ bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
       NIR_PASS(_, nir, nir_lower_alu_width, bi_vectorize_filter, &arch);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
+      if (arch == 15)
+         NIR_PASS(_, nir, nir_opt_dead_cf);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
    }
