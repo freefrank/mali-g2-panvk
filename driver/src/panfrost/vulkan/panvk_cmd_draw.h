@@ -183,6 +183,10 @@ struct panvk_cmd_graphics_state {
       struct panvk_shader_desc_state desc;
       uint64_t blend_descs[MAX_RTS];
       uint64_t push_uniforms;
+      /* PANVK_G2_ZS_GUARD: CPU copy of the FAU words at push_uniforms, and whether the last
+       * draw left DCD_FLAGS_0/2 to a command-stream test (their value is then unknown). */
+      const uint32_t *g2_fau_cpu;
+      bool g2_dcd_unknown;
       bool required;
 #if PAN_ARCH < 9
       uint64_t rsd;

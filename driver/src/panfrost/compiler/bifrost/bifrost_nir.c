@@ -590,11 +590,79 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_function_temp, NULL);
 }
 
+/* PAN_G2_ISEL bit 14 (16384): b2f32(iand(fneu(b2f32(b), K), feq(K, K))), the "compare result
+ * differs from K" test the Xenia shadow lookups do per tap, becomes
+ * bcsel(b, b2f32(<1.0 differs from K>), b2f32(<0.0 differs from K>)). Both arms only depend on
+ * K and are shared by every tap, so each tap is one select on its own comparison. Exact: b2f32(b)
+ * is 1.0 or 0.0, and the iand with feq(K, K) is evaluated the same way in both arms. */
+static bool
+g2_is_alu(nir_scalar s, nir_op op)
+{
+   return nir_scalar_is_alu(s) && nir_scalar_alu_op(s) == op;
+}
+
+static bool
+g2_fold_b2f_cmp_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+{
+   if (alu->op != nir_op_b2f32 || alu->def.num_components != 1)
+      return false;
+
+   nir_scalar and = nir_scalar_chase_movs(nir_get_scalar(alu->src[0].src.ssa,
+                                                         alu->src[0].swizzle[0]));
+   if (!g2_is_alu(and, nir_op_iand))
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar ne = nir_scalar_chase_movs(nir_scalar_chase_alu_src(and, i));
+      nir_scalar eq = nir_scalar_chase_movs(nir_scalar_chase_alu_src(and, 1 - i));
+      if (!g2_is_alu(ne, nir_op_fneu) || !g2_is_alu(eq, nir_op_feq))
+         continue;
+
+      nir_scalar k = nir_scalar_chase_movs(nir_scalar_chase_alu_src(eq, 0));
+      nir_scalar k1 = nir_scalar_chase_movs(nir_scalar_chase_alu_src(eq, 1));
+      if (!nir_scalar_equal(k, k1))
+         continue;
+
+      for (unsigned j = 0; j < 2; j++) {
+         nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(ne, j));
+         nir_scalar kk = nir_scalar_chase_movs(nir_scalar_chase_alu_src(ne, 1 - j));
+         if (!nir_scalar_equal(kk, k) || !g2_is_alu(x, nir_op_b2f32) ||
+             x.def->bit_size != 32)
+            continue;
+
+         nir_scalar cond = nir_scalar_chase_movs(nir_scalar_chase_alu_src(x, 0));
+
+         b->cursor = nir_before_instr(&alu->instr);
+         /* Keep the NaN/Inf guarantees of the original compares, or feq(K, K) folds to true. */
+         b->fp_math_ctrl = nir_def_as_alu(ne.def)->fp_math_ctrl |
+                           nir_def_as_alu(eq.def)->fp_math_ctrl;
+         nir_def *kd = nir_mov_scalar(b, k);
+         nir_def *ord = nir_feq(b, kd, kd);
+         nir_def *one = nir_b2f32(b, nir_iand(b, nir_fneu_imm(b, kd, 1.0), ord));
+         nir_def *zero = nir_b2f32(b, nir_iand(b, nir_fneu_imm(b, kd, 0.0), ord));
+         nir_def *res = nir_bcsel(b, nir_mov_scalar(b, cond), one, zero);
+         nir_def_replace(&alu->def, res);
+         return true;
+      }
+   }
+
+   return false;
+}
+
+static bool
+g2_fold_b2f_cmp(nir_shader *nir)
+{
+   return nir_shader_alu_pass(nir, g2_fold_b2f_cmp_instr, nir_metadata_control_flow,
+                              NULL);
+}
+
 static void
 bi_optimize_late(nir_shader *nir, unsigned arch,
                 const struct pan_shader_info *info)
 {
    NIR_PASS(_, nir, nir_opt_shrink_stores, false /* shrink_image_store */);
+   if (arch >= 15 && (pan_g2_isel() & 16384))
+      NIR_PASS(_, nir, g2_fold_b2f_cmp);
    if (arch >= 15)
       NIR_PASS(_, nir, pan_nir_hoist_uniform);
    bi_optimize_loop(nir, arch, false /* allow_copies */);

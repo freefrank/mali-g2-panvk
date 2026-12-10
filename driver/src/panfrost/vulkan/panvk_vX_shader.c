@@ -1201,6 +1201,83 @@ g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
    util_dynarray_fini(&loads);
 }
 
+/* PANVK_G2_ZS_GUARD: the early-ZS table of the shader as if it could not discard, used for
+ * draws whose guard word says no discard runs. Everything else (depth/stencil writes,
+ * alpha-to-coverage, ZS reads, side effects, occlusion queries) goes through the same rules. */
+static void
+g2_earlyzs_lut_nd(struct panvk_shader_variant *shader)
+{
+   struct pan_shader_info nd = shader->info;
+   nd.fs.can_discard = false;
+   shader->fs.earlyzs_lut_nd = pan_earlyzs_analyze(&nd, PAN_ARCH);
+}
+
+/* PANVK_G2_ZS_GUARD: find the discard guard once the FAU layout is final, and where the
+ * driver gets the word from when a draw is recorded. Always computed (it does not change the
+ * code), so cached shaders carry it whatever the switch. Pilot and tex-size words are
+ * computed by the driver itself and not accepted. */
+static void
+g2_zs_guard_find(nir_shader *nir, struct panvk_shader_variant *shader)
+{
+   struct pan_g2_discard_guard *g = &shader->fau.zs_guard;
+   shader->fau.zs_guard_src = PANVK_G2_GUARD_NONE;
+   shader->fau.zs_guard_run = 0;
+   if (nir->info.stage != MESA_SHADER_FRAGMENT || !pan_nir_g2_discard_guard(nir, g))
+      return;
+
+   const unsigned cpu_words =
+      (shader->fau.sysval_count + BITSET_COUNT(shader->fau.used_push_consts)) * 2;
+   if (g->word < cpu_words) {
+      shader->fau.zs_guard_src = PANVK_G2_GUARD_CPU;
+      return;
+   }
+   for (unsigned r = 0; r < shader->fau.promo_count; r++) {
+      const struct panvk_g2_promo_run *q = &shader->fau.promo[r];
+      if (g->word >= q->fau_word && g->word < (unsigned)q->fau_word + q->nwords) {
+         shader->fau.zs_guard_src = PANVK_G2_GUARD_PROMOTED;
+         shader->fau.zs_guard_run = r;
+         return;
+      }
+   }
+   g->valid = false;
+}
+
+/* PAN_G2_TEX_SIZE_FAU: see pan_nir_g2_tex_size(). Resource table t is descriptor set t - 1
+ * (table 0 is the driver set). The words go after the pilot's, the CPU fills them in
+ * g2_fill_tex_size() when the draw is recorded. */
+static bool
+g2_tex_size_accept(void *data, unsigned table, unsigned offset)
+{
+   const struct panvk_shader_desc_info *desc_info = data;
+   const unsigned set = table - 1;
+   return table >= 1 && set < MAX_SETS && (desc_info->g2_host_sets & BITFIELD_BIT(set)) &&
+          offset + PANVK_DESCRIPTOR_SIZE <=
+             desc_info->g2_host_desc_count[set] * PANVK_DESCRIPTOR_SIZE;
+}
+
+static void
+g2_tex_size_hoist(nir_shader *nir, struct panvk_shader_variant *shader,
+                  const struct panvk_shader_desc_info *desc_info)
+{
+   memset(&shader->fau.texsz, 0, sizeof(shader->fau.texsz));
+
+   if (!(nir->info.stage == MESA_SHADER_FRAGMENT && pan_g2_tex_size_fau()))
+      return;
+
+   const unsigned base_word = shader->fau.total_count * 2;
+   /* The same budget as the pilot: 8 64-bit FAU slots stay with the compiler. */
+   const int budget = (int)(FAU_WORD_COUNT - 8) * 2 - (int)base_word;
+   const unsigned words =
+      budget > 0 ? pan_nir_g2_tex_size(nir, pan_g2_tex_size_fau(), base_word, budget,
+                                       g2_tex_size_accept, (void *)desc_info,
+                                       &shader->fau.texsz)
+                 : 0;
+   shader->fau.total_count = DIV_ROUND_UP(base_word + words, 2);
+
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("texsz stage=%u words=%u base=%u", nir->info.stage, words, base_word);
+}
+
 /* PAN_G2_PILOT: see pan_nir_g2_pilot(). The new words go after the promoted constants. */
 static void
 g2_pilot_hoist(nir_shader *nir, struct panvk_shader_variant *shader)
@@ -1311,6 +1388,32 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
                                          set_layouts, state, desc_info);
+
+#if PAN_ARCH == 15
+   /* PAN_G2_TEX_SIZE_FAU: see g2_tex_size_hoist(). Without the layout (independent sets,
+    * shader objects with a missing layout), nothing is read from the host. */
+   desc_info->g2_host_sets = 0;
+   for (uint32_t s = 0; pan_g2_tex_size_fau() && s < MIN2(set_layout_count, MAX_SETS); s++) {
+      if (!set_layouts[s])
+         continue;
+      const struct panvk_descriptor_set_layout *l =
+         to_panvk_descriptor_set_layout(set_layouts[s]);
+      if (l->flags & (VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT |
+                      VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT |
+                      VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT))
+         continue;
+      bool ok = true;
+      for (uint32_t i = 0; i < l->binding_count; i++)
+         ok &= !(l->bindings[i].flags &
+                 (VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
+                  VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT |
+                  VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT));
+      if (!ok)
+         continue;
+      desc_info->g2_host_sets |= BITFIELD_BIT(s);
+      desc_info->g2_host_desc_count[s] = l->desc_count;
+   }
+#endif
 
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
@@ -1749,6 +1852,8 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 #if PAN_ARCH == 15
    g2_promote_bda_consts(nir, shader);
    g2_pilot_hoist(nir, shader);
+   g2_tex_size_hoist(nir, shader, desc_info);
+   g2_zs_guard_find(nir, shader);
 #endif
 
    /* Reserve sysvals/push-const, the compiler may fill the remaining space with
@@ -1955,6 +2060,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+#if PAN_ARCH == 15
+      g2_earlyzs_lut_nd(shader);
+#endif
       break;
 
    default:
@@ -3233,6 +3341,9 @@ panvk_deserialize_shader_variant(struct vk_device *vk_dev,
 
    case MESA_SHADER_FRAGMENT:
       shader->fs.earlyzs_lut = pan_earlyzs_analyze(&shader->info, PAN_ARCH);
+#if PAN_ARCH == 15
+      g2_earlyzs_lut_nd(shader);
+#endif
       blob_copy_bytes(blob, &shader->fs.input_attachment_read,
                       sizeof(shader->fs.input_attachment_read));
       blob_copy_bytes(blob, &shader->fs.tile_image_color_read,

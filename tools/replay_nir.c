@@ -143,6 +143,25 @@ static int replay_one(const char *path, const char *output_path)
         if (getenv("MALI_G2_REPLAY_PRINT_NIR"))
             nir_print_shader(nir, stderr);
     }
+    if (stage == MESA_SHADER_FRAGMENT && getenv("MALI_G2_REPLAY_GUARD")) {
+        struct pan_g2_discard_guard g;
+        pan_nir_g2_discard_guard(nir, &g);
+        fprintf(stderr, "GUARD uses_discard=%u discards=%u valid=%u word=%u mask=0x%x\n",
+                nir->info.fs.uses_discard, g.discards, g.valid, g.word, g.mask);
+    }
+    /* PAN_G2_TEX_SIZE_FAU: same pass as panvk's g2_tex_size_hoist(), after the pilot. */
+    if (stage == MESA_SHADER_FRAGMENT && pan_g2_tex_size_fau() && inputs.fau.reserved < 112) {
+        struct pan_g2_texsz texsz;
+        const unsigned words = pan_nir_g2_tex_size(nir, pan_g2_tex_size_fau(),
+                                                   inputs.fau.reserved, 112 - inputs.fau.reserved,
+                                                   NULL, NULL, &texsz);
+        fprintf(stderr, "TEXSZ words=%u base=%u", words, inputs.fau.reserved);
+        for (unsigned i = 0; i < texsz.count; i++)
+            fprintf(stderr, " [w%u t%u o%u f%u k%u]", texsz.w[i].word, texsz.w[i].table,
+                    texsz.w[i].offset, texsz.w[i].field, texsz.w[i].kind);
+        fprintf(stderr, "\n");
+        inputs.fau.reserved = (inputs.fau.reserved + words + 1) & ~1u;
+    }
     fprintf(stderr, "REPLAY_BEGIN file=%s stage=%u fau_reserved=%u\n", path, stage,
             inputs.fau.reserved);
     struct util_dynarray binary = UTIL_DYNARRAY_INIT;

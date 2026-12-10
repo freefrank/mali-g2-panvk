@@ -85,6 +85,24 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_skip_fs_hash2, "PANVK_G2_SKIP_FS_HASH2", 0)
  * "panvk-zsnd" line (logcat) with the state with and without the switch. */
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
+
+/* PANVK_G2_ZS_GUARD (debug.mesa.panvk.g2.zs.guard, default 0): for a fragment shader whose
+ * discards all sit under a flag test of one FAU word (pan_nir_g2_discard_guard(), e.g. the
+ * Xenia alpha test on xeFlags bit 0), draws where (word & mask) == 0 use the early-ZS state
+ * and coverage flag of the shader without discard (earlyzs_lut_nd). A CPU-filled word is
+ * tested when the draw is recorded. A promoted word is not known then: the command stream
+ * loads it from the draw's FAU buffer and picks one of the two DCD_FLAGS_0/2 pairs.
+ *   1: only when the early-ZS kill or update operation differs between the two variants
+ *      (draws that write depth/stencil or count samples); other draws keep the
+ *      conservative flags and emit nothing extra.
+ *   2: whenever the flag words differ at all (also coverage-only and HSR differences).
+ * Draws of each kind are counted ("zsguard" trace with diagnostics, logcat with PANVK_G2_ZS_LOG). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard, "PANVK_G2_ZS_GUARD", 0)
+/* PANVK_G2_ZS_LOG=<fs hash> (default 0): after 3000 draws with that fragment binary, log the
+ * next 40 draws from the first draw of a frame's group of them, and the zsguard counts every
+ * 5000 guarded draws, to logcat ("panvk-zslog" / "panvk-zsguard": shader, early-ZS, coverage
+ * and stencil state of each draw). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_log, "PANVK_G2_ZS_LOG", 0)
 #endif
 
 #if PAN_ARCH >= 13
@@ -2540,6 +2558,34 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
       cs_flush_stores(b);
 }
 
+/* PAN_G2_TEX_SIZE_FAU: the words g2_tex_size_hoist() moved out of the shader, computed from
+ * the bound set's host copy of the descriptor exactly as the shader did: 16-bit field 0 zero
+ * means a null descriptor (size 0), otherwise size = field + 1. The compiler only accepted
+ * sets whose descriptors cannot change after the draw is recorded. */
+static void
+g2_fill_tex_size(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *shader,
+                 struct pan_ptr fau)
+{
+   const struct pan_g2_texsz *t = &shader->fau.texsz;
+   uint32_t *words = fau.cpu;
+
+   for (unsigned i = 0; i < t->count; i++) {
+      const struct pan_g2_texsz_word *w = &t->w[i];
+      const unsigned s = w->table - 1;
+      const struct panvk_descriptor_set *set =
+         s < MAX_SETS ? cmdbuf->state.gfx.desc_state.sets[s] : NULL;
+      uint32_t n = 0;
+
+      if (set && set->descs.host &&
+          w->offset + PANVK_DESCRIPTOR_SIZE <= set->desc_count * PANVK_DESCRIPTOR_SIZE) {
+         uint16_t f[4];
+         memcpy(f, (const uint8_t *)set->descs.host + w->offset, sizeof(f));
+         n = f[0] ? (uint32_t)f[w->field] + 1 : 0;
+      }
+      words[w->word] = w->kind == PAN_G2_TEXSZ_F32 ? fui((float)n) : n;
+   }
+}
+
 /* PAN_G2_PILOT: evaluate the shader's pilot program (g2_pilot_hoist()) and store its
  * results in the FAU buffer. Leaves that are promoted constants are read through the same
  * pointer as the copy above; every other FAU word was filled in when the buffer was
@@ -2679,7 +2725,7 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
 
    if (fs_user_dirty(cmdbuf) || gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS) ||
        (PAN_ARCH == 15 && fs &&
-        (fs->fau.promo_count || fs->fau.pilot.op_count))) {
+        (fs->fau.promo_count || fs->fau.pilot.op_count || fs->fau.texsz.count))) {
       uint64_t fau_ptr = 0;
 
       if (fs) {
@@ -2689,7 +2735,9 @@ prepare_push_uniforms(struct panvk_cmd_buffer *cmdbuf,
          if (result != VK_SUCCESS)
             return result;
          cmdbuf->state.gfx.fs.push_uniforms = push_uniforms.gpu;
+         cmdbuf->state.gfx.fs.g2_fau_cpu = push_uniforms.cpu;
 #if PAN_ARCH == 15
+         g2_fill_tex_size(cmdbuf, fs, push_uniforms);
          g2_copy_promoted_consts(cmdbuf, b, fs, push_uniforms, 1);
          g2_emit_pilot(cmdbuf, b, fs, push_uniforms);
 #endif
@@ -2889,7 +2937,7 @@ static void
 build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_shader_variant *fs,
                 enum mali_occlusion_mode occlusion_mode,
-                struct panvk_dcd_flags *out)
+                struct panvk_dcd_flags *out, bool no_discard)
 {
    memset(out, 0, sizeof(*out));
    const struct vk_dynamic_graphics_state *dyns =
@@ -2910,7 +2958,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
       out->rt_written = color_attachment_written_mask(fs, &dyns->cal);
       out->rt_read = color_attachment_read_mask(fs, &dyns->ial, rt_mask);
       shader_modifies_coverage = fs->info.fs.writes_coverage ||
-                                 fs->info.fs.can_discard || alpha_to_coverage;
+                                 (fs->info.fs.can_discard && !no_discard) ||
+                                 alpha_to_coverage;
    }
 
    bool msaa = dyns->ms.rasterization_samples > 1;
@@ -2964,8 +3013,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
             zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
 
          out->earlyzs =
-            pan_earlyzs_get(fs->fs.earlyzs_lut, writes_zs || oq,
-                            alpha_to_coverage, zs_always_passes, zs_read);
+            pan_earlyzs_get(no_discard ? fs->fs.earlyzs_lut_nd : fs->fs.earlyzs_lut,
+                            writes_zs || oq, alpha_to_coverage, zs_always_passes, zs_read);
 
 #if PAN_ARCH == 15
          bool g2_zs_early = false;
@@ -3227,6 +3276,139 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH == 15
+/* PANVK_G2_ZS_GUARD: pick the no-discard flags for this draw if the guard word is known to be
+ * clear (*flags updated), or emit the command-stream choice (DCD0/DCD2 are then set). The
+ * conservative flags stay when the word cannot be read. */
+enum g2_zs_guard_kind {
+   G2_ZS_GUARD_CONSERVATIVE,
+   G2_ZS_GUARD_CPU,  /* decided when recorded */
+   G2_ZS_GUARD_SAME, /* both variants give the same flags */
+   G2_ZS_GUARD_CS,   /* command-stream test emitted */
+   G2_ZS_GUARD_COV,  /* level 1: only coverage/HSR differ, conservative flags kept */
+};
+
+static enum g2_zs_guard_kind
+g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
+                 const struct panvk_shader_variant *fs,
+                 enum mali_occlusion_mode occlusion_mode, struct panvk_dcd_flags *flags)
+{
+   static uint32_t hist[5], calls;
+   const struct pan_g2_discard_guard *g = &fs->fau.zs_guard;
+   struct panvk_dcd_flags nd;
+   enum g2_zs_guard_kind kind = G2_ZS_GUARD_CONSERVATIVE;
+
+   build_dcd_flags(cmdbuf, fs, occlusion_mode, &nd, true);
+   const bool same = nd.flags_0.opaque[0] == flags->flags_0.opaque[0] &&
+                     nd.flags_2.opaque[0] == flags->flags_2.opaque[0];
+
+   if (same) {
+      kind = G2_ZS_GUARD_SAME;
+   } else if (debug_get_option_g2_zs_guard() == 1 &&
+              nd.earlyzs.kill == flags->earlyzs.kill &&
+              nd.earlyzs.update == flags->earlyzs.update) {
+      kind = G2_ZS_GUARD_COV;
+   } else if (nd.earlyzs.shader_readonly_zs != flags->earlyzs.shader_readonly_zs) {
+      /* The ZS descriptor would differ too: keep the conservative state. */
+   } else if (fs->fau.zs_guard_src == PANVK_G2_GUARD_CPU) {
+      const uint32_t *fau = cmdbuf->state.gfx.fs.g2_fau_cpu;
+      if (fau && !(fau[g->word] & g->mask)) {
+         *flags = nd;
+         kind = G2_ZS_GUARD_CPU;
+      }
+   } else {
+      /* Promoted word: read it from the FAU buffer this draw uses, which is what the shader
+       * reads. prepare_push_uniforms() re-prepares the FS FAU buffer for every draw of a
+       * shader with promoted words (repeat count 1), g2_copy_promoted_consts() and
+       * g2_emit_pilot() flush their stores before returning, and a null source pointer
+       * leaves the word zero-filled on the CPU, so the load sees what the shader sees.
+       * Scratch registers 0-3 are free here: the copy and the pilot are done with theirs
+       * (their stores are flushed) and nothing else holds scratch state across the draw. */
+      const uint64_t fau_gpu = cmdbuf->state.gfx.fs.push_uniforms;
+      if (fau_gpu) {
+         struct cs_index addr = cs_scratch_reg64(b, 0);
+         struct cs_index val = cs_scratch_reg32(b, 2);
+         struct cs_index mask = cs_scratch_reg32(b, 3);
+         cs_move64_to(b, addr, fau_gpu);
+         cs_load32_to(b, val, addr, g->word * 4);
+         cs_move32_to(b, mask, g->mask);
+         cs_flush_loads(b);
+         cs_and32(b, val, val, mask);
+         cs_update_vt_ctx(b) {
+            cs_if(b, MALI_CS_CONDITION_NEQUAL, val) {
+               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), flags->flags_0.opaque[0]);
+               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), flags->flags_2.opaque[0]);
+            }
+            cs_else(b) {
+               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD0), nd.flags_0.opaque[0]);
+               cs_move32_to(b, cs_sr_reg32(b, IDVS, DCD2), nd.flags_2.opaque[0]);
+            }
+         }
+         kind = G2_ZS_GUARD_CS;
+      }
+   }
+
+   if (panvk_g2_diagnostics || debug_get_option_g2_zs_log()) {
+      p_atomic_inc(&hist[kind]);
+      const uint32_t n = p_atomic_inc_return(&calls);
+      if (n <= 16 || (n % 5000) == 0) {
+         if (panvk_g2_diagnostics)
+            panvk_g2_trace("zsguard conservative=%u cpu_nd=%u same=%u cs=%u cov=%u", hist[0],
+                           hist[1], hist[2], hist[3], hist[4]);
+         else
+            mesa_logi("panvk-zsguard conservative=%u cpu_nd=%u same=%u cs=%u cov=%u", hist[0],
+                      hist[1], hist[2], hist[3], hist[4]);
+      }
+   }
+   return kind;
+}
+#endif
+
+#if PAN_ARCH == 15
+static void
+g2_zs_log_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *fs,
+               const struct panvk_dcd_flags *f, int guard_kind)
+{
+   static uint64_t seq, last_hit;
+   static uint32_t hits, logged;
+   const uint32_t want = debug_get_option_g2_zs_log();
+   uint32_t h = 0;
+   seq++;
+   if (fs && fs->bin_ptr && fs->bin_size) {
+      struct panvk_shader_variant *w = (struct panvk_shader_variant *)fs;
+      if (w->g2_log_bin != fs->bin_ptr) {
+         w->g2_log_hash = _mesa_hash_data(fs->bin_ptr, fs->bin_size);
+         w->g2_log_bin = fs->bin_ptr;
+      }
+      h = w->g2_log_hash;
+   }
+   if (h == want) {
+      hits++;
+      if (!logged && hits > 3000 && seq - last_hit > 100)
+         logged = 1;
+      last_hit = seq;
+   }
+   if (!logged || logged > 40)
+      return;
+   logged++;
+   const struct vk_depth_stencil_state *ds = &cmdbuf->vk.dynamic_graphics_state.ds;
+   pan_unpack(&f->flags_0, DCD_FLAGS_0, u0);
+   struct panvk_dcd_flags nd = *f;
+   if (fs && guard_kind == G2_ZS_GUARD_CS)
+      build_dcd_flags(cmdbuf, fs, cmdbuf->state.gfx.occlusion_query.mode, &nd, true);
+   mesa_logi("panvk-zslog n=%u fs=%08x guard=%d nd_kill=%u nd_upd=%u kill=%u upd=%u smc=%u discard=%u "
+                  "ztest=%u zwrite=%u stest=%u cmp=%u pass=%u fail=%u zfail=%u wmask=%x "
+                  "ref=%u rt=%x", logged - 1, h, guard_kind, nd.earlyzs.kill, nd.earlyzs.update,
+                  u0.pixel_kill_operation,
+                  u0.zs_update_operation, u0.shader_modifies_coverage,
+                  fs ? fs->info.fs.can_discard : 0, ds->depth.test_enable,
+                  ds->depth.write_enable, ds->stencil.test_enable, ds->stencil.front.op.compare,
+                  ds->stencil.front.op.pass, ds->stencil.front.op.fail,
+                  ds->stencil.front.op.depth_fail, ds->stencil.front.write_mask,
+                  ds->stencil.front.reference, f->rt_written);
+}
+#endif
+
 static void
 prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_shader_variant *fs,
@@ -3292,11 +3474,59 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                      gfx_state_dirty(cmdbuf, IDVS) ||
                      gfx_state_dirty(cmdbuf, RENDER_STATE);
 
+#if PAN_ARCH == 15
+   /* PANVK_G2_ZS_GUARD: the word can change with every draw, so guarded draws decide every
+    * time; after a command-stream choice the registers hold an unknown value. */
+   const bool guard = fs && debug_get_option_g2_zs_guard() && fs->fau.zs_guard.valid &&
+                      fs->fau.zs_guard_src != PANVK_G2_GUARD_NONE;
+   const bool was_unknown = cmdbuf->state.gfx.fs.g2_dcd_unknown;
+   const bool dcd0_was_dirty = dcd0_dirty, dcd2_was_dirty = dcd2_dirty;
+   const uint32_t g2_zs_log_hash = debug_get_option_g2_zs_log();
+   if (g2_zs_log_hash)
+      dcd0_dirty = dcd2_dirty = true; /* every draw goes through the log below */
+   if (guard || was_unknown) {
+      dcd0_dirty = true;
+      dcd2_dirty = true;
+   }
+#endif
+
    if (!dcd0_dirty && !dcd1_dirty && !dcd2_dirty)
       return;
 
    struct panvk_dcd_flags dcd_flags;
-   build_dcd_flags(cmdbuf, fs, occlusion_mode, &dcd_flags);
+   build_dcd_flags(cmdbuf, fs, occlusion_mode, &dcd_flags, false);
+
+#if PAN_ARCH == 15
+   cmdbuf->state.gfx.fs.g2_dcd_unknown = false;
+   enum g2_zs_guard_kind guard_kind = G2_ZS_GUARD_CONSERVATIVE;
+   if (guard) {
+      guard_kind = g2_zs_guard_emit(cmdbuf, b, fs, occlusion_mode, &dcd_flags);
+      switch (guard_kind) {
+      case G2_ZS_GUARD_CS:
+         cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
+         dcd0_dirty = false;
+         dcd2_dirty = false;
+         break;
+      case G2_ZS_GUARD_CPU:
+         /* The registers now hold the no-discard flags, which the dirty tracking does not
+          * know about: re-emit on the next draw. */
+         cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
+         break;
+      case G2_ZS_GUARD_SAME:
+      case G2_ZS_GUARD_COV:
+         /* The conservative flags, as the dirty tracking assumes: emit only if needed. */
+         if (!was_unknown) {
+            dcd0_dirty = dcd0_was_dirty;
+            dcd2_dirty = dcd2_was_dirty;
+         }
+         break;
+      default:
+         break;
+      }
+   }
+   if (g2_zs_log_hash)
+      g2_zs_log_draw(cmdbuf, fs, &dcd_flags, guard ? (int)guard_kind : -1);
+#endif
    *earlyzs = dcd_flags.earlyzs;
 
    if (dcd0_dirty) {
@@ -5938,7 +6168,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
    prepare_fs(cmdbuf, fs);
 
    build_dcd_flags(cmdbuf, fs, cmdbuf->state.gfx.occlusion_query.mode,
-                   &dcd_flags);
+                   &dcd_flags, false);
 
    if (fixed_func_depth_write) {
       rs.depth_clamp_enable = true;

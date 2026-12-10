@@ -81,6 +81,52 @@ struct nir_shader;
 unsigned pan_nir_g2_pilot(struct nir_shader *nir, unsigned base_word, unsigned max_words,
                           struct pan_g2_pilot *out, unsigned stats[8]);
 
+/* PAN_G2_TEX_SIZE_FAU (experiment, default 0): the size of a texture whose descriptor the
+ * shader reads at a constant table and offset (textureSize() at LOD 0 of a fixed binding and
+ * element, as pan_nir_load_va_tex_size() lowers it) is filled into FAU words by the driver when
+ * the draw is recorded, instead of the shader reading the descriptor and converting the
+ * 16-bit fields (LD_PKA, U16_TO_U32, IADD, U32_TO_F32 for every thread). */
+unsigned pan_g2_tex_size_fau(void);
+
+#define PAN_G2_TEXSZ_MAX 8
+enum pan_g2_texsz_kind {
+   PAN_G2_TEXSZ_U32, /* null ? 0 : field + 1 */
+   PAN_G2_TEXSZ_F32, /* (float)(null ? 0 : field + 1) */
+};
+
+struct pan_g2_texsz_word {
+   uint8_t word;     /* 32-bit FAU word */
+   uint8_t table;    /* resource table of the descriptor (set + 1) */
+   uint8_t field;    /* 16-bit field of the descriptor: 2 = width - 1, 3 = height - 1 */
+   uint8_t kind;     /* enum pan_g2_texsz_kind */
+   uint32_t offset;  /* bytes from the start of the table */
+};
+
+struct pan_g2_texsz {
+   uint8_t count;
+   struct pan_g2_texsz_word w[PAN_G2_TEXSZ_MAX];
+};
+
+/* accept(data, table, offset): whether the driver can read that descriptor when the draw is
+ * recorded (NULL: always). mode is the PAN_G2_TEX_SIZE_FAU value. Returns the words used. */
+unsigned pan_nir_g2_tex_size(struct nir_shader *nir, unsigned mode, unsigned base_word,
+                             unsigned max_words,
+                             bool (*accept)(void *data, unsigned table, unsigned offset),
+                             void *data, struct pan_g2_texsz *out);
+
+/* PANVK_G2_ZS_GUARD: no discard can execute when (FAU word & mask) == 0. */
+struct pan_g2_discard_guard {
+   bool valid;
+   uint8_t word;      /* 32-bit FAU word */
+   uint16_t discards; /* discard instructions seen (also when not valid) */
+   uint32_t mask;
+};
+
+/* Finds the guard of a fragment shader whose FAU layout is final. Conservative: false when a
+ * discard is not under a flag test of one common word, or the shader writes the sample
+ * mask. */
+bool pan_nir_g2_discard_guard(struct nir_shader *nir, struct pan_g2_discard_guard *g);
+
 bool pan_will_dump_shaders(unsigned arch);
 bool pan_want_debug_info(unsigned arch);
 bool pan_use_kraid(unsigned arch, mesa_shader_stage stage, bool internal);

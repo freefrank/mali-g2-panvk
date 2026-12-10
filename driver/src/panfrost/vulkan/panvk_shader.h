@@ -405,6 +405,19 @@ struct panvk_shader_fau_info {
    uint32_t promo_count;
    struct panvk_g2_promo_run promo[PANVK_G2_MAX_PROMO_RUNS];
    struct pan_g2_pilot pilot;
+   /* PAN_G2_TEX_SIZE_FAU: words the CPU fills from the bound sets' host descriptors. */
+   struct pan_g2_texsz texsz;
+   /* PANVK_G2_ZS_GUARD: see pan_nir_g2_discard_guard(); valid only when the word is a
+    * CPU-filled FAU word or a promoted constant (zs_guard_src, enum panvk_g2_guard_src). */
+   struct pan_g2_discard_guard zs_guard;
+   uint8_t zs_guard_src;
+   uint8_t zs_guard_run;
+};
+
+enum panvk_g2_guard_src {
+   PANVK_G2_GUARD_NONE,
+   PANVK_G2_GUARD_CPU,      /* sysval or user push constant, known when recorded */
+   PANVK_G2_GUARD_PROMOTED, /* in promo[zs_guard_run]; the draw reads it from the FAU buffer */
 };
 
 struct panvk_shader_desc_info {
@@ -429,6 +442,11 @@ struct panvk_shader_desc_info {
       uint32_t count;
    } dyn_bufs;
    uint32_t fs_varying_attr_desc_count;
+   /* PAN_G2_TEX_SIZE_FAU: sets whose descriptors can be read from host memory when a draw is
+    * recorded (layout known, no update-after-bind or update-unused-while-pending binding, not
+    * a push-descriptor or descriptor-buffer set), and their descriptor counts. */
+   uint32_t g2_host_sets;
+   uint32_t g2_host_desc_count[MAX_SETS];
 #endif
 };
 
@@ -442,6 +460,8 @@ struct panvk_shader_variant {
 
       struct {
          struct pan_earlyzs_lut earlyzs_lut;
+         /* PANVK_G2_ZS_GUARD: the same analysis as if the shader could not discard */
+         struct pan_earlyzs_lut earlyzs_lut_nd;
          uint32_t input_attachment_read;
          uint32_t tile_image_color_read;
          bool tile_image_z_read;
@@ -519,6 +539,9 @@ struct panvk_shader_variant {
    const void *g2_nd_bin;
    bool g2_nd;
    uint32_t g2_nd_logged;
+   /* PANVK_G2_ZS_LOG: hash of the binary at g2_log_bin */
+   const void *g2_log_bin;
+   uint32_t g2_log_hash;
 
 #if PAN_ARCH < 9
    const void *data_ptr;

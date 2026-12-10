@@ -130,6 +130,16 @@ pan_g2_pilot(void)
    return debug_get_option_g2_pilot();
 }
 
+/* PAN_G2_TEX_SIZE_FAU (experiment, default 0): see pan_nir_g2_tex_size(). 1 = the size and
+ * its float conversion come from FAU words. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_tex_size_fau, "PAN_G2_TEX_SIZE_FAU", 0)
+
+unsigned
+pan_g2_tex_size_fau(void)
+{
+   return debug_get_option_g2_tex_size_fau();
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_link_vary, "PAN_G2_LINK_VARY", 0)
 
 /* Remove vertex outputs the linked fragment shader does not read (panvk). */
@@ -180,8 +190,11 @@ pan_g2_compiler_key(void)
 {
    /* The original CSEL boolean occupies bit 0. Keeping the array length and
     * other bits unchanged preserves cache keys when pair reuse is off. */
+   /* PAN_G2_ISEL bits 14 and up go above the IDVS_SPEC bit, so keys with only bits 0-13
+    * set are unchanged. */
    const uint32_t flags = pan_g2_fuse_csel() | (pan_g2_reuse_tex_pair() << 1) |
-                          (pan_g2_isel() << 2) | (pan_g2_idvs_spec() << 16);
+                          ((pan_g2_isel() & 0x3fff) << 2) | (pan_g2_idvs_spec() << 16) |
+                          ((pan_g2_isel() >> 14) << 17);
 
    /* Every switch that changes generated code goes in here unclamped: the key feeds
     * pipelineCacheUUID and the disk cache, and a switch missing from it makes an A/B run
@@ -190,7 +203,7 @@ pan_g2_compiler_key(void)
       pan_g2_uniform_if_min(), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
-      pan_g2_select_limit(),   pan_g2_pilot(),
+      pan_g2_select_limit(),   pan_g2_pilot() | (pan_g2_tex_size_fau() << 8),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }

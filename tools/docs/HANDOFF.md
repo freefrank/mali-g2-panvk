@@ -1364,6 +1364,26 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 - 只有约 140 万个 late kill 变成 early kill；B 相关的 late test 还剩约 250 万个，原因没查。
 - 这个开关是测量用的：`xeFlags` 位 0 为 1 的 draw 上画面会错。正式做法是编译器报告“discard 只在某个 FAU 字的某一位为 1 时执行”，按 draw 在命令流里选状态。按之前的整块阴影对照，原厂这里线程数和我们一样，这是原厂没有的收益。
 
+**缩短投影 PS 的执行路径**（单独复现 `work/lor-proj88/`，每 pass µs，半影外 / 半影内；各配置输出图像同一哈希，都在 32 寄存器档）
+
+| 配置 | 半影外 | 半影内 | 执行指令 |
+| --- | ---: | ---: | ---: |
+| 原厂 | 175.1 | 360.5 | 105 / 175 |
+| 开关栈 i | 248.9 | 414.1 | 164 / 261 |
+| 加 `ISEL=1535 RA_TIGHT=2 REUSE_TEX_PAIR=1 PRELOAD_DIRECT=1` | 225.1 | 370.0 | 145 / 221 |
+| 再加 `ISEL` 位 14 | 222.0 | 361.2 | 140 / 200 |
+| 再加 `PAN_G2_TEX_SIZE_FAU=1` | 210.6 | 357.4 | 129 / 189 |
+
+- 全库回放（4579 个）全开：0 失败，寄存器档不变，指令总数下降；全关时二进制和 `binmap.txt` 相同。
+- 回归（exp91 / exp96）：tile 夹具各配置同图，`regress` 36/36（开关栈加新开关、默认），`vulkan_draw` 10/10，dmesg 0。
+- 没做的几类：尾段位测试改成直接 `BRANCH` FAU 布尔值、汇合处的 `MOV`、动态 sampler 下标、位置重建的 FMA 折叠。游戏里还没测。
+
+**`PANVK_G2_ZS_GUARD`：按 draw 选早 / 晚模板更新**（exp96）
+
+- 语料库 4579 个片元 shader 里 3108 个有守卫（3104 个是字 10、掩码 1，即 `xeFlags` 位 0）；1459 个没有，基本是开头另有一个不受标志位控制的 discard。热度表里对得上的有守卫二进制每帧 292 个 draw、2585 万个通过采样。
+- 合成测试（`work/lor-zsg92/`）：模板 NOTEQUAL / REPLACE、每 pass 多层全屏，标志为 0、标志为 1 且真的 discard、同一 pass 内标志翻转，开关 0 / 1 / 2 图像相同；把所有 draw 强制成不 discard 的反向对照会让后两种出错。CPU 字的路径用一个 push constant 守卫的 shader 测过，和 lavapipe 逐字节相同。
+- 第一版每个有守卫的 draw 都在命令流里选一次（每帧约 290 次），`ITER_TILER_ACTIVE` +0.63 M；测量开关那两轮是 −0.06 M，所以这是命令流选择的代价。1 档只在 kill / update 不同的 draw 上选。
+
 **MCU 探针（`work/mcu-probe2.sh`，exp80，64×64、每帧 400 个 pass）**：每个 pass 的周期按 `ITER_TILER_JOB_COMPLETED` 归一（`ITER_FRAG_JOB_COMPLETED` 在我们这边是它的一半，不能用）。
 
 | 每个 pass | 原厂 | 我们 | 我们加 `BDA_PUSH=5` |
@@ -1419,6 +1439,11 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
 | `PANVK_G2_ZS_NODISCARD_HASH` | 0 | 只用于测量：片元二进制哈希等于给定值的 draw 按“shader 不会 discard”算 early-ZS 状态（`ZS Update` 提前、`Shader Modifies Coverage` 关），logcat 打一行 `panvk-zsnd`。shader 真的 discard 时画面会错。见 2.45 |
+| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选。见 2.45 |
+| `PANVK_G2_ZS_LOG` | 0 | 只用于排查：给片元二进制哈希，logcat 打 `panvk-zslog`（那组 draw 的 early-ZS、覆盖率、模板状态）和 `panvk-zsguard`（各类 draw 的累计数） |
+| `PAN_G2_TEX_SIZE_FAU` | 0 | 1：固定 binding、LOD 0 的 `textureSize()` 由驱动在录制 draw 时从描述符的主机副本填进 FAU 字，shader 不再 `LD_PKA` 读描述符和转换。只接受绑定后内容不会变的 set（非 update-after-bind、非 push descriptor、非 descriptor buffer）。见 2.45 |
+| `PAN_G2_ISEL` 位 14 | 0 | 阴影比较 `FCMP + FCMP_AND + CSEL` 写成 `FCMP + CSEL.f32`。见 2.45 |
+| `MALI_G2_REPLAY_GUARD` | 未设 | `replay_nir` 打印每个片元 shader 的 discard 守卫（字、掩码、discard 条数） |
 | `PANVK_G2_VT_NO_FRAG_WAIT` | 0 | 屏障处 tiler 不等 fragment。**不安全**，只用来测量 |
 | `PANVK_KBASE_MAX_INFLIGHT` | 1 | 在途数。2 可多约 40%，但安卓界面会卡（第 3 节） |
 | `PANVK_KBASE_GROUP_PRIORITY` | −1 | kbase 组优先级原值：0 高、1 中、2 低；−1 跟随 Vulkan |
