@@ -11,7 +11,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include <inttypes.h>
 #include <stdint.h>
+#include <unistd.h>
 #include "genxml/gen_macros.h"
 
 #include "drm-uapi/panthor_drm.h"
@@ -53,6 +55,9 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_exp, "PANVK_G2_ZS_EXP", 0)
  * Render passes whose render area is W x H get a one-tile fragment bounding box, so their
  * fragment cost drops out of the frame (tiling is unchanged). Output is wrong. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_frag_skip, "PANVK_G2_FRAG_SKIP", 0)
+#endif
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_NUM_OPTION(g2_fs_profile, "PANVK_G2_FS_PROFILE", 0)
 #endif
 /* PANVK_G2_VARY_NOFS (debug.mesa.panvk.g2.vary.nofs), experiment, default off: draws without a
  * fragment shader report VARY_SIZE 0. */
@@ -119,6 +124,8 @@ g2_can_pipeline_zs(const struct pan_fb_layout *fb)
 #include "pan_shader.h"
 
 #include "util/bitscan.h"
+#include "util/os_time.h"
+#include "util/simple_mtx.h"
 #include "vk_android.h"
 #include "vk_format.h"
 #include "vk_meta.h"
@@ -128,6 +135,145 @@ g2_can_pipeline_zs(const struct pan_fb_layout *fb)
 
 #define PANVK_IDVS_SHADING_MODE                                                 \
    (PAN_ARCH >= 15 ? MALI_IDVS_SHADING_MODE_DEFERRED : MALI_IDVS_SHADING_MODE_EARLY)
+
+#if PAN_ARCH == 15
+#define G2_FSPROF_SLOTS 8192
+#define G2_FSPROF_OVERFLOW (G2_FSPROF_SLOTS - 1)
+
+struct g2_fsprof {
+   simple_mtx_t lock;
+   struct panvk_priv_bo *bo;
+   int64_t period;
+   int64_t start_ns, last_ns;
+   uint64_t draws_seen;
+   uint32_t id;
+   uint32_t count;
+   struct {
+      uint32_t hash, bytes;
+      uint64_t draws, verts;
+   } slots[G2_FSPROF_SLOTS];
+};
+
+void
+panvk_per_arch(device_init_fsprof)(struct panvk_device *dev)
+{
+   const int64_t period = debug_get_option_g2_fs_profile();
+   if (!period)
+      return;
+
+   struct g2_fsprof *prof = vk_zalloc(&dev->vk.alloc, sizeof(*prof), 8,
+                                      VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   if (!prof)
+      return;
+
+   const size_t size = G2_FSPROF_SLOTS * sizeof(uint64_t);
+   if (panvk_priv_bo_create(dev, size, 0, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                            &prof->bo) != VK_SUCCESS) {
+      vk_free(&dev->vk.alloc, prof);
+      return;
+   }
+
+   memset(prof->bo->addr.host, 0, size);
+   simple_mtx_init(&prof->lock, mtx_plain);
+   static uint32_t next_id;
+   prof->id = p_atomic_inc_return(&next_id);
+   prof->count = 1;
+   prof->period = period;
+   prof->start_ns = prof->last_ns = os_time_get_nano();
+   dev->g2_fsprof = prof;
+}
+
+static void
+g2_fsprof_dump(const struct g2_fsprof *prof, int64_t now, bool final)
+{
+   char path[96];
+
+   snprintf(path, sizeof(path), "/storage/emulated/0/Download/panvk-fsprof/%d-%u.txt",
+            (int)getpid(), prof->id);
+   FILE *f = fopen(path, "a");
+   if (!f)
+      return;
+
+   const uint64_t *samples = prof->bo->addr.host;
+
+   fprintf(f, "T %" PRId64 " slots %u %s overflow %" PRIu64 "\n",
+           (now - prof->start_ns) / 1000000, prof->count,
+           final ? "final" : "partial", prof->slots[G2_FSPROF_OVERFLOW].draws);
+   for (unsigned i = 0; i < prof->count; i++) {
+      if (!prof->slots[i].draws)
+         continue;
+
+      fprintf(f, "%08x %u %" PRIu64 " %" PRIu64 " %" PRIu64 "\n",
+              prof->slots[i].hash, prof->slots[i].bytes, p_atomic_read(&samples[i]),
+              prof->slots[i].draws, prof->slots[i].verts);
+   }
+   fclose(f);
+}
+
+void
+panvk_per_arch(device_finish_fsprof)(struct panvk_device *dev)
+{
+   struct g2_fsprof *prof = dev->g2_fsprof;
+   if (!prof)
+      return;
+
+   if (prof->draws_seen && !vk_device_is_lost(&dev->vk))
+      g2_fsprof_dump(prof, os_time_get_nano(), true);
+
+   simple_mtx_destroy(&prof->lock);
+   panvk_priv_bo_unref(prof->bo);
+   vk_free(&dev->vk.alloc, prof);
+}
+
+static uint64_t
+g2_fsprof_slot(struct g2_fsprof *prof, const struct panvk_shader_variant *fs,
+               const struct panvk_draw_info *draw)
+{
+   unsigned slot = 0;
+
+   simple_mtx_lock(&prof->lock);
+   if (fs) {
+      struct panvk_shader_variant *w = (struct panvk_shader_variant *)fs;
+
+      if (!w->g2_prof_slot || w->g2_prof_bin != fs->bin_ptr) {
+         unsigned i = G2_FSPROF_OVERFLOW;
+         if (fs->bin_ptr && fs->bin_size) {
+            const uint32_t hash = _mesa_hash_data(fs->bin_ptr, fs->bin_size);
+            for (i = 1; i < prof->count; i++) {
+               if (prof->slots[i].hash == hash && prof->slots[i].bytes == fs->bin_size)
+                  break;
+            }
+            if (i == prof->count && i < G2_FSPROF_OVERFLOW) {
+               prof->slots[i].hash = hash;
+               prof->slots[i].bytes = fs->bin_size;
+               prof->count++;
+            }
+         }
+         w->g2_prof_slot = i;
+         w->g2_prof_bin = fs->bin_ptr;
+      }
+      slot = w->g2_prof_slot;
+   }
+
+   prof->slots[slot].draws++;
+   prof->slots[slot].verts += (uint64_t)draw->vertex.count * MAX2(draw->instance.count, 1);
+   prof->draws_seen++;
+
+   if (prof->period < 0) {
+      const uint64_t interval = 0 - (uint64_t)prof->period;
+      if (!(prof->draws_seen % interval))
+         g2_fsprof_dump(prof, os_time_get_nano(), false);
+   } else if (!(prof->draws_seen & 1023)) {
+      const int64_t now = os_time_get_nano();
+      if ((now - prof->last_ns) / 1000000000 >= prof->period) {
+         prof->last_ns = now;
+         g2_fsprof_dump(prof, now, false);
+      }
+   }
+   simple_mtx_unlock(&prof->lock);
+   return prof->bo->addr.dev + slot * sizeof(uint64_t);
+}
+#endif
 
 static bool
 render_needs_zs_crc_ext(struct panvk_cmd_buffer *cmdbuf)
@@ -2727,6 +2873,7 @@ struct panvk_dcd_flags {
 static void
 build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_shader_variant *fs,
+                enum mali_occlusion_mode occlusion_mode,
                 struct panvk_dcd_flags *out)
 {
    memset(out, 0, sizeof(*out));
@@ -2792,8 +2939,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
 
          bool writes_zs = writes_z || writes_s;
          bool zs_always_passes = ds_test_always_passes(cmdbuf);
-         bool oq = cmdbuf->state.gfx.occlusion_query.mode !=
-                   MALI_OCCLUSION_MODE_DISABLED;
+         bool oq = occlusion_mode != MALI_OCCLUSION_MODE_DISABLED;
 
          bool roa_zs =
             cmdbuf->vk.dynamic_graphics_state.rasterization_order_access &
@@ -2935,7 +3081,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          !non_polygon && (rs->cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
 
       cfg.multisample_enable = msaa;
-      cfg.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
+      cfg.occlusion_query = occlusion_mode;
       cfg.alpha_to_coverage = alpha_to_coverage;
       cfg.scissor_to_bounding_box = true;
 #if PAN_ARCH >= 11
@@ -3028,6 +3174,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
 static void
 prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_shader_variant *fs,
+            enum mali_occlusion_mode occlusion_mode,
             struct pan_earlyzs_state *earlyzs)
 {
    struct cs_builder *b =
@@ -3093,7 +3240,7 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    struct panvk_dcd_flags dcd_flags;
-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
+   build_dcd_flags(cmdbuf, fs, occlusion_mode, &dcd_flags);
    *earlyzs = dcd_flags.earlyzs;
 
    if (dcd0_dirty) {
@@ -3361,7 +3508,15 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
       struct pan_earlyzs_state earlyzs = {0};
 
-      prepare_dcd(cmdbuf, fs, &earlyzs);
+      enum mali_occlusion_mode occlusion_mode = cmdbuf->state.gfx.occlusion_query.mode;
+#if PAN_ARCH == 15
+      struct g2_fsprof *prof =
+         to_panvk_device(cmdbuf->vk.base.device)->g2_fsprof;
+      const bool profile_draw = prof && occlusion_mode == MALI_OCCLUSION_MODE_DISABLED;
+      if (profile_draw)
+         occlusion_mode = MALI_OCCLUSION_MODE_COUNTER;
+#endif
+      prepare_dcd(cmdbuf, fs, occlusion_mode, &earlyzs);
 
       result = prepare_ds(cmdbuf, earlyzs);
       if (result != VK_SUCCESS)
@@ -3370,6 +3525,14 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       result = prepare_oq(cmdbuf);
       if (result != VK_SUCCESS)
          return result;
+
+#if PAN_ARCH == 15
+      if (prof) {
+         const uint64_t addr = profile_draw ? g2_fsprof_slot(prof, fs, draw)
+                                           : cmdbuf->state.gfx.occlusion_query.ptr;
+         cs_move64_to(b, cs_sr_reg64(b, IDVS, OQ), addr);
+      }
+#endif
 
       prepare_vp(cmdbuf);
       prepare_tiler_primitive_size(cmdbuf, draw);
@@ -5704,7 +5867,8 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
 
    prepare_fs(cmdbuf, fs);
 
-   build_dcd_flags(cmdbuf, fs, &dcd_flags);
+   build_dcd_flags(cmdbuf, fs, cmdbuf->state.gfx.occlusion_query.mode,
+                   &dcd_flags);
 
    if (fixed_func_depth_write) {
       rs.depth_clamp_enable = true;

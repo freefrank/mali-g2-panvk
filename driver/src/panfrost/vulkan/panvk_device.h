@@ -141,6 +141,7 @@ struct panvk_device {
    } utrace;
 
    struct panvk_device_draw_context* draw_ctx;
+   struct g2_fsprof *g2_fsprof;
 
    struct {
       bool initialized;

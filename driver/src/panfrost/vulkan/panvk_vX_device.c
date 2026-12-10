@@ -862,6 +862,9 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    panvk_utrace_perfetto_init(device, 2);
 #endif
 
+#if PAN_ARCH == 15
+   panvk_per_arch(device_init_fsprof)(device);
+#endif
    *pDevice = panvk_device_to_handle(device);
    if (PAN_ARCH == 15)
       panvk_g2_trace("device ready");
@@ -928,6 +931,10 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
 
    vk_foreach_queue_safe(queue, &device->vk)
       panvk_queue_destroy(queue);
+
+#if PAN_ARCH == 15
+   panvk_per_arch(device_finish_fsprof)(device);
+#endif
 
 #if PAN_ARCH < 9
    panvk_finish_null_descs(device);

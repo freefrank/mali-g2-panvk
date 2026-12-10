@@ -508,6 +508,9 @@ struct panvk_shader_variant {
    const void *bin_ptr;
    uint32_t bin_size;
    bool own_bin;
+   /* PANVK_G2_FS_PROFILE: slot of the binary at g2_prof_bin, 0 until its first draw. */
+   uint32_t g2_prof_slot;
+   const void *g2_prof_bin;
 
 #if PAN_ARCH < 9
    const void *data_ptr;
