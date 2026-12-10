@@ -20,6 +20,20 @@
 #include "pan_pool.h"
 #include "pan_util.h"
 
+#if PAN_ARCH == 15
+#include "util/u_debug.h"
+/* PAN_G2_TEX_INTERLEAVE (debug.mesa.pan.g2.tex.interleave), experiment, default 0. Bit 0:
+ * textures of AFBC images are described with texel interleave off, as the vendor driver
+ * describes them (the layout itself is in the AFBC plane; the bit is on upstream for every
+ * modifier that is not linear). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_tex_interleave, "PAN_G2_TEX_INTERLEAVE", 0)
+static inline bool
+g2_afbc_no_interleave(void)
+{
+   return debug_get_option_g2_tex_interleave() & 1;
+}
+#endif
+
 #if PAN_ARCH >= 5
 /*
  * Arm Scalable Texture Compression (ASTC) corresponds to just a few formats.
@@ -1347,6 +1361,10 @@ GENX(pan_sampled_texture_emit)(const struct pan_image_view *iview,
       cfg.texel_interleave = (props->modifier != DRM_FORMAT_MOD_LINEAR &&
                              !raw_block_view_is_linear(iview, props)) ||
                              util_format_is_compressed(iview->format);
+#if PAN_ARCH == 15
+      if (g2_afbc_no_interleave() && drm_is_afbc(props->modifier))
+         cfg.texel_interleave = false;
+#endif
 #else
       cfg.texel_ordering = pan_modifier_to_layout(props->modifier);
 #endif
