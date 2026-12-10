@@ -656,6 +656,8 @@ struct panvk_cmd_buffer {
          /* PANVK_G2_QUIET_SKIP deferred vertex/tiler waits, which a render
           * pass has to emit before it starts. */
          bool vt_any;
+         bool owed_frag;
+         uintptr_t compute_pos;
       } g2_lazy;
 
       /* PANVK_G2_IRD. */

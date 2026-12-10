@@ -195,7 +195,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.48）
+## 2. 实验记录（2.1–2.49）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1584,6 +1584,22 @@ levels、LOD、samples、交换顺序、像素格式、过滤、wrap、seamless�
 
 **游戏内对照没做完**（exp100，基线 g1 / `IRD=27` / guard=4 / fpk=3）：第 1 轮四个配置都在高帧率档（45.8 / 43 / 41 / 45 fps）；第 2 轮只有 g1（41 fps）和 `IRD=27`（三次都落在约 37 fps 的低档）。计数器在平板的 `/data/local/tmp/mali-g2/sg100/`，没拉回，没分析。平板回来后的顺序：先拉回并分析第 1 轮；补第 2 轮的 guard=4 和 fpk；跑一对只测量的 `BARRIER_SKIP` 给屏障相关部分定上限；再跑 5 个热 shader 的丢 draw 链（`work/lor-zsg92/chain99.sh`，上次因 `run99.sh` 推送路径写错没跑起来）。
 
+### 2.49 2026-12-11 `PANVK_G2_OWED_COMPUTE`：没录工作的计算子队列不再让片元队列排空（离线完成，未上机）
+
+- **为什么 `QUIET_SKIP` 位 1 没挡住排空**（读代码）：IRD 的放宽判定 `g2_ird_relax_barrier` 在 `emit_barrier` 之前跑，那时 `deps.dst[COMPUTE].wait_subqueue_mask` 里还有片元位，判定直接落到 `KEEP_WAITER`。`QUIET_SKIP` 位 1 只在 `emit_barrier_csf` 里把计算队列自己的 `SYNC_WAIT` 推后，片元这边照样排空、照样 signal。
+- **新开关**（`debug.mesa.panvk.g2.owed.compute`，默认 0；要求 `QUIET_SKIP` 位 1 开、`LAZY_WAITS` 关、主命令缓冲）：
+  - 位 0：屏障本来可以被 IRD 放宽、片元队列外面的等待者只有计算队列、计算队列自上个屏障后没录过东西时，判定不把它算等待者。计算队列对片元的等待记成欠账（`g2_lazy.owed_frag`），片元队列在这个屏障既不排空也不 signal。
+  - 欠账结清的时机：计算队列要录任何东西之前（`panvk_get_cs_builder`）、计算队列要 signal 时、顶点队列等计算队列或遇到条件屏障时（`emit_barrier_csf` 开头）、`EndCommandBuffer`、`CmdExecuteCommands`。结清时先发片元队列自己被推后的等待，再在片元流当前末尾发一个推迟到全部迭代器之后的 `SYNC_ADD`，计算队列等这个点。等的是片元流的当前末尾，比屏障要求的多，不会少。
+  - 位 1：这个屏障上计算队列的只读缓存失效也挪到等待之后。
+  - 位 2（值 4）：**不安全，只做反向对照**，直接丢掉欠的等待。
+  - 诊断计数 `PANVK_G2_REC_OWED_DEFER` / `OWED_EMIT`，`irdstat` 行尾多了 `owed=<推后>/<结清>`（开关全关时为 `owed=0/0`，这是默认路径上唯一的可见差别）。
+- **`IRD=27` 之后剩下的 MCU**（读代码，单条指令的价没量过）：每对屏障片元队列还有一个推迟的 `SYNC_ADD64` 加三条准备指令；计算队列有 `FLUSH_CACHE2` 加 `WAIT`（目的访问含 `TRANSFER_READ`）。探针里 `IRD=27` 到下限（+36 / +435）的差大概就是前者，下限里剩的 +435 MCU 大概是后者。
+- **原厂合成抓包里的两个 `RUN_COMPUTE`**（`work/lor-mcu102/vcomp/`）：一个是测试程序自己的 `vkCmdDispatch`；另一个是 1 个 workgroup 的 pilot 运行器，读三个指针（pilot 代码、下一个作业的 FAU、资源表），跑 4 条指令，把 SSBO 地址写进下一个作业的 FAU。不做清除、不碰图像。LOR 里原厂每帧 83 个 compute 作业很可能是这一类（推断，抓包里每帧只有一个 dispatch，对不上数）。
+- **正确性用例**（`work/lor-mcu102/owed/vulkan_owed.c`，NDK aarch64 和 x86 都编过，**没上过平板**）：便宜 pass → LOR 屏障对 → 慢 pass（1024²，循环 12000 步）→ 屏障对 → `vkCmdCopyImageToBuffer`（在 panvk 里走计算队列），每个 texel 必须等于慢 pass 的值。三种情形：同一命令缓冲、同一次提交里靠后的命令缓冲、另一次提交。回归门要求 `owed=` 计数非零；反向对照 `OWED_COMPUTE=5` 必须读出错值。主机上只在 lavapipe 上跑通过，说明不了我们的驱动。
+- **构建**：exp102（md5 `db20bd70…`），`driver.patch` 与提交的 `vulkan/` 改动逐字节一致。
+- **预期（未验证）**：探针里位 0 应接近下限；游戏里 116 次片元排空中约 100 次只有计算队列一个等待者（exp37 的统计），但放宽之后目标不同的 pass 仍可能自己排空，实际收益可能比探针小得多。上限看平板上 `sg100/` 里 `IRD=27` 那几轮。
+- **平板回来后**：按 `work/lor-mcu102/manifest102.txt` 传文件 → `chain-g102.sh`（回归门）→ `probe102.sh` → 游戏内 `chain102.sh`（g1 / ow1 / ow3）。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -1649,6 +1665,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SHARED_SB` | 1 | VT→FRAG 用共享 scoreboard（SHARED_SB_INC/DEC）代替内存同步（2.3、2.5） |
 | `PANVK_G2_PASS_NOSIG` | 3 | 位 0：FRAG 每个 pass 后不 signal；位 1（要求 SHARED_SB）：VT 每次 tiling 后不 signal |
 | `PANVK_G2_QUIET_SKIP` | 3 | 位 0：屏障里自上次 signal 后没有新工作的源队列不再 signal；位 1：管线屏障的跨队列等待推迟到等待方录新命令、自己 signal 前。LAZY_WAITS 打开时见 2.4 |
+| `PANVK_G2_OWED_COMPUTE` | 0 | 需要 `PANVK_G2_QUIET_SKIP` 位 1、`LAZY_WAITS` 关。位 0：只有没录过工作的计算队列在等片元队列时，IRD 放宽照常进行，计算队列的等待记成欠账，到它要录命令、signal、命令缓冲结束等时机再结清；位 1：计算队列的只读缓存失效一起推后；位 2（值 4）**不安全**，只做反向对照。未上机（2.49） |
 | `PANVK_G2_DISPATCH_NOSIG` | 1 | 应用的派发后不再 signal 计算队列的同步对象（屏障自己会排空再 signal） |
 | `PANVK_G2_FRAG_IMPLICIT_INV` | 0 | 1 时片元队列在屏障处不再显式失效只读缓存，依赖 RUN_FRAGMENT 自带的失效（2.3） |
 | `PANVK_G2_FLUSH_DEDUP` | 0 | 1 时连续屏障之间没有新指令、也没有新的自等时，跳过已经做过的缓存刷新（2.3） |

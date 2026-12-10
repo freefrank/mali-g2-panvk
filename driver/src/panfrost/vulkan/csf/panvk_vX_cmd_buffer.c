@@ -345,6 +345,7 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_lazy_waits, "PANVK_G2_LAZY_WAITS", false)
  * the waiting subqueue records anything or signals, or for the vertex/tiler
  * subqueue a render pass starts. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_quiet_skip, "PANVK_G2_QUIET_SKIP", 3)
+DEBUG_GET_ONCE_NUM_OPTION(g2_owed_compute, "PANVK_G2_OWED_COMPUTE", 0)
 /* Bit 0: fragment jobs list the buffers they write as IRD buffers and use
  * image-region serialisation (FLAGS_3), as the vendor driver does. Bit 1 as
  * well: pipeline barriers that only order fragment work after fragment work
@@ -862,6 +863,33 @@ panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
    struct cs_index tmp_regs = cs_scratch_reg_tuple(b, 0, 4);
    const bool suppress = lazy->suppress;
 
+   if (i == PANVK_SUBQUEUE_COMPUTE && lazy->owed_frag) {
+      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+      const uint32_t frag = PANVK_SUBQUEUE_FRAGMENT;
+      struct cs_builder *fb = &cmdbuf->state.cs[frag].builder;
+      struct cs_index sync_addr = cs_scratch_reg64(fb, 0);
+      struct cs_index add_val = cs_scratch_reg64(fb, 2);
+
+      lazy->owed_frag = false;
+      if (lazy->mask[frag])
+         panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, frag);
+
+      lazy->suppress = true;
+      cs_load64_to(fb, sync_addr, cs_subqueue_ctx_reg(fb),
+                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
+      cs_add_imm64(fb, sync_addr, sync_addr,
+                   sizeof(struct panvk_cs_sync64) * frag);
+      cs_move64_to(fb, add_val, 1);
+      panvk_instr_sync64_add(cmdbuf, frag, true, MALI_CS_SYNC_SCOPE_CSG,
+                             add_val, sync_addr,
+                             cs_defer(dev->csf.sb.all_iters_mask,
+                                      SB_ID(DEFERRED_SYNC)));
+      int32_t point = ++cmdbuf->state.cs[frag].relative_sync_point;
+      lazy->sync_point[i][frag] = MAX2(lazy->sync_point[i][frag], point);
+      memset(&cmdbuf->state.g2_quiet, 0, sizeof(cmdbuf->state.g2_quiet));
+      panvk_g2_rec_stat(PANVK_G2_REC_OWED_EMIT);
+   }
+
    lazy->mask[i] = 0;
    if (i == PANVK_SUBQUEUE_VERTEX_TILER)
       lazy->vt_any = false;
@@ -1122,6 +1150,15 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    uint32_t wait_subqueue_mask = 0;
    uint32_t utrace_subqueue_mask = 0;
 #if PAN_ARCH == 15
+   if (cmdbuf->state.g2_lazy.owed_frag) {
+      bool resolve = deps.dst[PANVK_SUBQUEUE_VERTEX_TILER].wait_subqueue_mask &
+                     BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+
+      for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++)
+         resolve |= deps.dst[i].conditional;
+      if (resolve)
+         panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   }
    const bool g2_suppress = cmdbuf->state.g2_lazy.suppress;
    cmdbuf->state.g2_lazy.suppress = true;
    const bool g2_adjacent = g2_dedup_flushes(cmdbuf, &deps);
@@ -1296,6 +1333,8 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    if (debug_get_option_g2_flush_dedup())
       g2_record_barrier(cmdbuf, &deps, g2_adjacent);
    g2_quiet_record(cmdbuf, &deps, &g2_plan, g2_signaled);
+   cmdbuf->state.g2_lazy.compute_pos =
+      g2_cs_pos(&cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
    cmdbuf->state.g2_lazy.suppress = g2_suppress;
 #endif
 }
@@ -1372,6 +1411,45 @@ g2_barrier_touches_host(const VkDependencyInfo *d)
 #endif
 
 #if PAN_ARCH == 15
+static bool
+g2_owed_compute_ok(struct panvk_cmd_buffer *cmdbuf)
+{
+   if (!(debug_get_option_g2_owed_compute() & 1) ||
+       !(debug_get_option_g2_quiet_skip() & 2) ||
+       debug_get_option_g2_lazy_waits() ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY)
+      return false;
+
+   return g2_cs_pos(&cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].builder) ==
+          cmdbuf->state.g2_lazy.compute_pos;
+}
+
+static void
+g2_owe_compute(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps *deps)
+{
+   __typeof__(cmdbuf->state.g2_lazy) *lazy = &cmdbuf->state.g2_lazy;
+   const uint32_t c = PANVK_SUBQUEUE_COMPUTE;
+   const uint32_t frag = PANVK_SUBQUEUE_FRAGMENT;
+   struct panvk_cache_flush_info *flush = &deps->src[c].cache_flush;
+
+   panvk_g2_rec_stat(PANVK_G2_REC_OWED_DEFER);
+   deps->dst[c].wait_subqueue_mask &= ~BITFIELD_BIT(frag);
+   if (debug_get_option_g2_owed_compute() & 4)
+      return;
+
+   if (!(lazy->mask[c] & BITFIELD_BIT(frag)))
+      lazy->sync_point[c][frag] = 0;
+   lazy->mask[c] |= BITFIELD_BIT(frag);
+   lazy->owed_frag = true;
+
+   if ((debug_get_option_g2_owed_compute() & 2) &&
+       flush->l2 == MALI_CS_FLUSH_MODE_NONE &&
+       flush->lsc == MALI_CS_FLUSH_MODE_NONE) {
+      lazy->flush[c].others |= flush->others;
+      flush->others = MALI_CS_OTHER_FLUSH_MODE_NONE;
+   }
+}
+
 /* PANVK_G2_IRD bit 1. The fragment subqueue may skip draining for a barrier
  * when nothing outside it waits on it, no L2/LSC maintenance is needed, and
  * everything it may still run is ordered by IRD: fragment jobs of this
@@ -1393,8 +1471,13 @@ g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
    enum panvk_g2_rec_stat keep = PANVK_G2_REC_IRD_RELAX;
    if (ird->need_drain)
       keep = PANVK_G2_REC_IRD_KEEP_DRAIN;
+   bool owe = false;
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
-      if (i != frag && (deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(frag)))
+      if (i == frag || !(deps->dst[i].wait_subqueue_mask & BITFIELD_BIT(frag)))
+         continue;
+      if (i == PANVK_SUBQUEUE_COMPUTE && g2_owed_compute_ok(cmdbuf))
+         owe = true;
+      else
          keep = PANVK_G2_REC_IRD_KEEP_WAITER;
    }
    if (cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY || deps->crc.count ||
@@ -1422,6 +1505,8 @@ g2_ird_relax_barrier(struct panvk_cmd_buffer *cmdbuf,
 
    if (defer_signal)
       deps->g2_signal_defer_sb[frag] = deps->src[frag].wait_sb_mask & iters;
+   else if (owe)
+      g2_owe_compute(cmdbuf, deps);
    deps->src[frag].wait_sb_mask &= ~iters;
    deps->src[frag].cache_flush.others = MALI_CS_OTHER_FLUSH_MODE_NONE;
    deps->dst[frag].wait_subqueue_mask &= ~BITFIELD_BIT(frag);
