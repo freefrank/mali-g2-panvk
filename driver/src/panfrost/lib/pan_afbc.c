@@ -7,6 +7,15 @@
 #include "pan_trace.h"
 #include "util/detect_arch.h"
 #include "util/u_cpu_detect.h"
+#include "util/u_debug.h"
+
+DEBUG_GET_ONCE_NUM_OPTION(pan_g2_afbc_r32, "PAN_G2_AFBC_R32", 0)
+
+unsigned
+pan_g2_afbc_r32(void)
+{
+   return debug_get_option_pan_g2_afbc_r32();
+}
 
 #if DETECT_ARCH_AARCH64 || (DETECT_ARCH_ARM && !defined(__SOFTFP__))
 /* armhf builds default to VFP, not NEON, and refuses to compile NEON

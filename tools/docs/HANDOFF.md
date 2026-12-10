@@ -193,7 +193,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.45）
+## 2. 实验记录（2.1–2.46）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1447,6 +1447,67 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 
 屏障对让我们每个 pass 多约 2000 个 MCU 周期，原厂约 120。按每帧约 100 个 pass 算是 0.2 M，解释不了游戏里每个片元 job 约 2 万 MCU 周期。没有屏障、每个 pass 9 个 draw 时，`BDA_PUSH=5` 的中位时间是 3555 µs 对 1890 µs（每帧 400 个 pass），即每个 draw 约 0.46 µs 的拷贝；有屏障时这个差看不到。
 
+### 2.46 2026-12-10 纹理读拍数：R32F / RG32F 改成原厂同款 AFBC（`PAN_G2_AFBC_R32`，默认 0），游戏里片元时间没降
+
+起因是 2.45 的反推：`TEX_FILT` 次数相同而 `BEATS_RD_TEX` 多 18%。这一轮逐字段对比了纹理、plane、sampler 描述符，并在单独复现里按纹理类别量了每次过滤的读拍数。原始文件和脚本在 `work/lor-tex98/`（`vendor-desc.txt`、`ana-*.txt`、`fsrun98.c`、`r98/`、`ig/`）。
+
+**描述符差别**（原厂是运行后快照；我们是 vcap87 解码和 `LOG_MODS`）
+
+| 纹理 | 原厂 | 我们（默认） |
+| --- | --- | --- |
+| R32F | AFBC 16x16，tiled header，YTR 关，压缩模式 R8G8B8A8 | 不压缩，Tiled U-Interleaved，RAW32 |
+| RG32F | AFBC，YTR 关，R16G16B16A16 | 不压缩，U-Interleaved，走 direct path |
+| RGBA8 / RGBA16F | AFBC，YTR 开，tiled，prefetch | 相同（修饰符另带 sparse、SC） |
+| D32F | AFBC，YTR 关，R8G8B8A8，像素格式 Z32 | 相同 |
+| 所有 AFBC 纹理的 texel interleave | false | true（`PAN_G2_TEX_INTERLEAVE=1` 可关，读拍数不变） |
+| sampler 的 compare（比较关闭时） | Always | Never |
+
+levels、LOD、samples、交换顺序、像素格式、过滤、wrap、seamless、各向异性都相同。原厂 256² 的 header 行跨度是 2048（32 位）/ 1024（64 位），和 `pan_afbc_row_stride()` 算出来的一样（16 个超块 × tile 8 或 4 × 16 字节）。
+
+**每次过滤读多少拍**（1920×1280 RGBA8 目标，每像素 nearest 采样一次，979.2 MHz，DDR 最高档；括号里是每 pass µs；m0 平滑加噪声，m3 全零，m4 全噪声）
+
+| 纹理 | 原厂 | 我们默认 | `AFBC_R32=3` | `AFBC_R32=7` |
+| --- | --- | --- | --- | --- |
+| R32F m0 | 0.57–0.58（78–120） | 0.78（96） | 0.69（87） | 0.53–0.58（78） |
+| R32F m3 | 0.14（50） | 0.74（93） | 0.13 | 0.14（47） |
+| R32F m4 | 0.71–0.73（90） | 0.80–0.82（104） | 0.80 | 0.77–0.80（95–100） |
+| RG32F m0 | 0.90–0.92（143） | 1.25（203） | 1.11（171） | 0.91（140–145） |
+| RG32F m4 | 1.08–1.09（171） | 1.23（232） | 1.22 | 1.11–1.13（193–226） |
+| D32F m0 / m4 | 0.57 / 0.72 | 0.60 / 0.78 | – | 0.59–0.62 / 0.79 |
+| RGBA8 m0 / m4 | 0.45–0.47 / 0.78–0.80 | 0.49–0.52 / 0.86–0.91 | – | 不变 |
+| RGBA16F m0 / m4 | 0.95–0.96 / 1.54–1.57（184） | 1.01–1.03 / 1.56（224–294） | – | 不变 |
+| BC1 / BC3 m0 | 0.155 / 0.20 | 0.163 / 0.19 | – | 不受影响 |
+| BC1 / BC3 m4 | 0.16 / 0.195 | 0.175 / 0.226 | – | 不受影响 |
+
+- 只开 AFBC（3）还差一段：R32 / RG32 不能做 YTR，但修饰符列表里第一个带 YTR 的被选中了。位 2 拒绝这种修饰符后（7），m0 / m3 的读拍数和时间追平原厂。
+- `PANVK_G2_TIB_SIZE=65536` 对读拍数没有影响。
+- 没解释的残差：开关碰不到的 AFBC 纹理在噪声内容下每次过滤仍多读 8–14%（RGBA8 0.86–0.91 对 0.78–0.80，D32F 0.78–0.79 对 0.72–0.73），RGBA8 的 starved / op 约 2.3–2.7 对 1.6。描述符里看得到的差别只剩 texel interleave（已测无影响）和 sparse / SC 修饰符。原厂图像内存的映射一读就卡住，压缩后数据大小没比成。
+
+**`PAN_G2_AFBC_R32`**（`pan_afbc.{c,h}`、`pan_mod.c`，只在 arch 15 生效，不改 shader，没有缓存键）：位 0 让 R32 单通道用 AFBC R8G8B8A8；位 1 让 R32G32 用 AFBC R16G16B16A16；位 2 让 `pan_afbc_can_ytr` 为假的格式拒绝带 YTR 的修饰符（也影响 R8、RG8；从修饰符看它们本来就没选 YTR，缺一次开关关闭时的 `LOG_MODS` 确认）。
+
+**正确性和闸门**（exp98 = 3，exp99 = 7，md5 2ebedabd…）
+- `cor98.sh`：4 种目标 × 4 种纹理 × 3 种内容共 48 组，原厂、开关关、开关开三者的输出哈希完全一致，dmesg 0。
+- `chain-g98.sh`：tile fixtures 四种配置每个 fixture 一张图；`regress` 带开关栈 36/36、默认 36/36；`vulkan_draw` 全过；dmesg 0。
+- 没测：整数类型的 R32 / RG32；LOR 实际用的 D32S8（fmt 130）；开关打开时我们自己的描述符快照（表里按修饰符和代码推出）。
+
+**游戏内**（`u11_0_scrw`，开关栈 i 加 `ZS_GUARD=1`，`building=0`，M / SurfaceFlinger 帧；**两对的帧率档都不一致**，基线约 36 fps、开关 42 / 45 fps，按 2.45 的规则不能当收益）
+
+| 计数器 | g11 | r321 | g12 | r322 | 差（1 / 2 轮） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BEATS_RD_TEX` | 42.75 | 42.27 | 42.63 | 42.23 | −0.48 / −0.40 |
+| `BEATS_RD_TEX_EXT` | 24.37 | 22.63 | 24.33 | 22.61 | −1.74 / −1.72 |
+| `TEX_FILT` | 57.77 | 57.52 | 57.70 | 57.58 | −0.26 / −0.12 |
+| direct path | 2.86 | 0 | 2.84 | 0 | 全部消失 |
+| `ITER_FRAG_ACTIVE` | 13.79 | 13.94 | 13.81 | 14.05 | +0.16 / +0.24 |
+| `GPU_ACTIVE` | 15.97 | 15.89 | 16.15 | 16.10 | −0.09 / −0.05 |
+| `ITER_TILER_ACTIVE` | 3.38 | 3.56 | 3.39 | 3.53 | +0.18 / +0.14 |
+
+- LOR 被转换的图像只有 R32F 1920×1280、R32F 1728²（阴影图）和 RG32F 960×640 ×2；采样最多的是 BC1 / BC3，复现里和原厂基本持平。
+- 开关补上了 `BEATS_RD_TEX` 差距（这次基线 42.7 对原厂 38.8）的约十分之一，`BEATS_RD_TEX_EXT` −1.7 M、direct path 2.9 M 次全部消失，片元时间没有下降。投影 PS 复现（`proj98.sh`）里每个 quad 的读拍数 1.18 → 0.98，每 pass 时间不变（半影外 265 → 262 µs，半影内 423 → 429 µs）。
+- 这和 2.45 里“每 M 拍纹理值 0.13–0.165 M 片元时间”的反推不符：外部读少了 1.7 M 拍而片元时间不动。那个价格是相关量反推的，读拍数更像是跟着线程数一起变的量，不能当独立的杠杆。剩下的约 3.4 M 拍差在哪类纹理上没有定位。
+
+**`PANVK_G2_ZS_GUARD=4`**：选法同 1，但只对不写深度的 draw 生效（2.45 里 tiler 增量来自约 66 个写深度的 alpha test draw 提前更新深度，而这些 draw 对片元时间没有贡献）。exp98 / exp99 都带这段代码，编译通过；闸门是在 guard=1 下跑的，4 档本身没有上机验证，也没有游戏内数据。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -1472,7 +1533,7 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 1. **投影 shader 每线程的指令数。** 2.45 已分别计时：投影 10 个 draw 每帧 2.1 M，深度图 34 个 draw 0.1 M。单独复现里原厂每线程 105 条、我们 164 条，半影外每个 pass 174 µs 对 249 µs。按 2.45 的八类原因改编译器和 panvk，验收用复现的每 pass 时间和游戏里丢 B 的差。深度图那组的候选（没有颜色附件时删掉颜色输出）排在后面。
 2. **`PAN_G2_BDA_PUSH`**：旧值和分支外读取已修（2.37）。剩每个 draw 重新拷；默认开不开等用户决定。它是目前最大的一项已测收益（−7.1%）。
 3. **`CRC_BPP=8` 为什么读变多**（2.29）：先离线看 CRC 无效时的 `force_clean_tile_write` 和预载模式，再决定要不要上平板。
-4. **纹理读偏多**：后处理三项我们 7.3 M 拍、原厂 3.1 M；单 shader 测试里外部纹理读多 24–59%；direct path 的触发条件没找到（2.29）。看被采样图像的布局和 mip。
+4. **纹理读偏多**：2.46 查了描述符和每次过滤的读拍数。R32F / RG32F 没用 AFBC 是 direct path 和外部读偏多的来源（`PAN_G2_AFBC_R32=7` 消掉），但游戏里片元时间不动；剩约 3.4 M 拍没有定位，读拍数不再当独立的杠杆。
 5. 等用户决定的几项见 0.6：五个开关默认开不开、ADPF、在途数。若两轮测得的 5.6–10.5 ms 空档持续存在，GPU 成本追平原厂时约为 40–50 fps（2.30）。
 6. 平板检查单（2.18）剩余项：MSAA、多 RT、alpha test；`CSEL.f32` 结果未记录；第 5、6 步未做。
 7. 2.18 和 2.19 中没修的默认路径问题（0.5），以及 blend shader 的 sample ID（r29）是否要修。
@@ -1492,11 +1553,12 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
 | `PANVK_G2_ZS_NODISCARD_HASH` | 0 | 只用于测量：片元二进制哈希等于给定值的 draw 按“shader 不会 discard”算 early-ZS 状态（`ZS Update` 提前、`Shader Modifies Coverage` 关），logcat 打一行 `panvk-zsnd`。shader 真的 discard 时画面会错。见 2.45 |
-| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）。见 2.45 |
+| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）；4：选法同 1，但只对不写深度的 draw 生效（没上机验证）。见 2.45、2.46 |
 | `PANVK_G2_ZS_LOG` | 0 | 只用于排查：给片元二进制哈希，logcat 打 `panvk-zslog`（那组 draw 的 early-ZS、覆盖率、模板状态）和 `panvk-zsguard`（各类 draw 的累计数） |
 | `PANVK_G2_TEXSZ_LOG` | 0 | 只用于排查：`TEX_SIZE_FAU` 打开时每编一个片元 shader 在 logcat 打一行 `panvk-texsz`（尺寸字个数） |
 | `PAN_G2_TEX_SIZE_FAU` | 0 | 1：固定 binding、LOD 0 的 `textureSize()` 由驱动在录制 draw 时从描述符的主机副本填进 FAU 字，shader 不再 `LD_PKA` 读描述符和转换。只接受绑定后内容不会变的 set（非 update-after-bind、非 push descriptor、非 descriptor buffer）。见 2.45 |
 | `PAN_G2_ISEL` 位 14 | 0 | 阴影比较 `FCMP + FCMP_AND + CSEL` 写成 `FCMP + CSEL.f32`。见 2.45 |
+| `PAN_G2_AFBC_R32` | 0 | 位 0：R32 单通道图像用 AFBC R8G8B8A8；位 1：R32G32 用 AFBC R16G16B16A16；位 2：不能做 YTR 的格式拒绝带 YTR 的修饰符。原厂的布局；复现里读拍数追平，游戏里片元时间没降。见 2.46 |
 | `MALI_G2_REPLAY_GUARD` | 未设 | `replay_nir` 打印每个片元 shader 的 discard 守卫（字、掩码、discard 条数） |
 | `PANVK_G2_VT_NO_FRAG_WAIT` | 0 | 屏障处 tiler 不等 fragment。**不安全**，只用来测量 |
 | `PANVK_KBASE_MAX_INFLIGHT` | 1 | 在途数。2 可多约 40%，但安卓界面会卡（第 3 节） |

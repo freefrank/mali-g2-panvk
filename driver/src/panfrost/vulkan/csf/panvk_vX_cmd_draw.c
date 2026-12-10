@@ -99,6 +99,9 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
  *   3: like 1, but the chosen variant only takes the pixel kill / ZS update operations of the
  *      no-discard flags; Shader Modifies Coverage and all of DCD_FLAGS_2 (HSR) stay as in the
  *      conservative flags, so each branch moves DCD0 only (measurement of the HSR cost).
+ *   4: like 1, but only for draws that do not write depth (stencil-only updates, like the
+ *      layered full-screen passes that exclude each other by stencil). An earlier depth update
+ *      on alpha-tested geometry gave no fragment saving in LOR and cost position-shading time.
  * Draws of each kind are counted ("zsguard" trace with diagnostics, logcat with PANVK_G2_ZS_LOG);
  * with PANVK_G2_ZS_LOG, command-stream choices are also counted per fragment binary hash with
  * the depth/stencil write state, and the top 10 of each 20000 guarded draws are logged
@@ -3388,9 +3391,11 @@ g2_zs_guard_emit(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
 
    if (same) {
       kind = G2_ZS_GUARD_SAME;
-   } else if ((level == 1 || level == 3) &&
+   } else if ((level == 1 || level == 3 || level == 4) &&
               nd.earlyzs.kill == flags->earlyzs.kill &&
               nd.earlyzs.update == flags->earlyzs.update) {
+      kind = G2_ZS_GUARD_COV;
+   } else if (level == 4 && writes_depth(cmdbuf)) {
       kind = G2_ZS_GUARD_COV;
    } else if (nd.earlyzs.shader_readonly_zs != flags->earlyzs.shader_readonly_zs) {
       /* The ZS descriptor would differ too: keep the conservative state. */

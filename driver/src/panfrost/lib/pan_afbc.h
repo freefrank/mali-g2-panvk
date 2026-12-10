@@ -502,6 +502,8 @@ pan_afbc_unswizzled_format(unsigned arch, enum pipe_format format)
  * the canonical AFBC internal format if it exists, or NONE if the format
  * cannot be compressed. */
 
+unsigned pan_g2_afbc_r32(void);
+
 static inline enum pan_afbc_mode
 pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
 {
@@ -578,6 +580,14 @@ pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
          break;
    default:
       break;
+   }
+
+   if (arch == 15) {
+      const unsigned g2_raw = pan_g2_afbc_r32();
+      if ((g2_raw & 1) && format == PIPE_FORMAT_R32_UNORM)
+         return PAN_AFBC_MODE_R8G8B8A8;
+      if ((g2_raw & 2) && format == PIPE_FORMAT_R32G32_UNORM)
+         return PAN_AFBC_MODE_R16G16B16A16;
    }
 
    /* We handle swizzling orthogonally to AFBC */
