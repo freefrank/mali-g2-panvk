@@ -74,6 +74,14 @@ DEBUG_GET_ONCE_BOOL_OPTION(g2_log_rt_opt, "PANVK_G2_LOG_RT", false)
 DEBUG_GET_ONCE_NUM_OPTION(g2_flags0_xor_opt, "PANVK_G2_FLAGS0_XOR", 0)
 static inline bool g2_log_rt(void) { return debug_get_option_g2_log_rt_opt(); }
 static inline uint32_t g2_flags0_xor(void) { return (uint32_t)debug_get_option_g2_flags0_xor_opt(); }
+/* PANVK_G2_CRC_INTERSECT (debug.mesa.panvk.g2.crc.intersect), experiment, default 0: a
+ * render target with a CRC table no longer turns the INTERSECT pre-frame modes into ALWAYS.
+ * TSIX-2033 is about clean-tile write, and on v11+ a CRC target does not set it (an invalid
+ * CRC is handled by changing crc_init). The vendor driver pairs CRC read/write with
+ * "Pre Frame 1: Intersect" when no buffer has clean-tile write. Without this, turning CRC on
+ * preloads every tile of every pass that loads, which costs more than the skipped writes save. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_crc_intersect_opt, "PANVK_G2_CRC_INTERSECT", 0)
+static inline bool g2_crc_intersect(void) { return debug_get_option_g2_crc_intersect_opt() != 0; }
 
 static bool
 g2_can_pipeline_zs(const struct pan_fb_layout *fb)
@@ -1542,7 +1550,8 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
    struct pan_fb_crc_rt_info crc_info;
    const bool has_crc = GENX(pan_fb_get_crc_rt_info)(info, &crc_info);
    pan_pack(&fbd_data.flags0, FRAGMENT_FLAGS_0, cfg) {
-      const bool force_clean_tile = ct.rts || ct.zs || ct.s || has_crc;
+      const bool force_clean_tile =
+         ct.rts || ct.zs || ct.s || (has_crc && !g2_crc_intersect());
       cfg.pre_frame_0 = pan_fix_frame_shader_mode(info->frame_shaders.modes[0],
                                                   force_clean_tile);
       cfg.pre_frame_1 = pan_fix_frame_shader_mode(info->frame_shaders.modes[1],
