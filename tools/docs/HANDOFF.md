@@ -989,7 +989,7 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
   位 0–7 一起 78572（−7.2%，CVT 46241 → 40237，4 个 shader 从 64 档降到 48 档）；位 0–8 加位 10 是 77987。每种组合 50 个 shader 都能编，`ISEL=0` 的二进制和不带这些改动的逐字节相同。这批 dump 是 `UNIFORM_IF`、`BDA_PUSH` 之前的 NIR，位 0、3 的效果只能看游戏里的对照。
   - `FCLAMP` 在 IR 里借 `FCMP_OR.f32` 带一个 `fclamp` 标志（布局相同），打包时改两个操作码字段：位 30–32 写 0b010，位 51–52 写 0b11。NaN、`lo > hi` 的行为要靠 `fixtures/tiles_clamp.frag` 在实机上对（位 8 开和关的图必须一样）。
   - 位 7 假设 32 位加法不回绕，和 `BDA_PUSH` 的假设一样。
-- **exp79 实机正确性**（位 0–7，`work/chain-syn79.sh`）：`fixtures/tiles_flagbits.frag`（对 uniform 字和逐像素字的单个位做分支和选择，结果按字节输出）在 64×64 和 320×200 下，原厂、默认、每一位单开、255、开关栈各组合共 18 种配置的图 md5 全部相同；尾段用例彩色和写深度各 9 种配置 PASS；`vulkan_bdawrite` 8 种配置全对；回归默认 36/36、开关栈加 `isel=255` 36/36，`vulkan_draw` 五项通过。位 8–10 在 exp80 里，还没上机。
+- **exp79 实机正确性**（位 0–7，`work/chain-syn79.sh`）：`fixtures/tiles_flagbits.frag`（对 uniform 字和逐像素字的单个位做分支和选择，结果按字节输出）在 64×64 和 320×200 下，原厂、默认、每一位单开、255、开关栈各组合共 18 种配置的图 md5 全部相同；尾段用例彩色和写深度各 9 种配置 PASS；`vulkan_bdawrite` 8 种配置全对；回归默认 36/36、开关栈加 `isel=255` 36/36，`vulkan_draw` 五项通过。位 8–10 在 exp80 里，还没上机。（2.42 A 更正：已在 exp80 上机，见那里。）
 - **exp79 计时**（N=6 的重用例，带尾段，µs，两轮）：原厂 3609 / 3608，开关栈 3940 / 3943，加 `ISEL=15` 3809 / 3820，加 `ISEL=255` 3825 / 3827；不带尾段的主体我们 3366。尾段成本从 574 降到 443–459，原厂 368。位 0–3 拿到了这部分，位 4–7 在这个用例里没有贡献。
 - 回放剩下的差别（开关栈加全部位，flags 全清的路径 23 条对原厂 18 条）：三处 `AND` 加 `BRANCHZ`（原厂直接对 pilot 预先算好的 FAU 字分支）、一处给 CSEL 用的 `AND`、钳位下界的四个常量 0、两条只带流控的 NOP。再往下要像原厂那样把只依赖 uniform 的值在 draw 之前算好。
 - `tiles_xe_h6` 在 `vulkan_tiles` 里对任何驱动（含默认配置）都是 `TILES_FAIL`：重主体改了颜色，和内置的期望值对不上。它只用来计时，exp80 的链改为比各配置的图 md5。
@@ -1073,6 +1073,71 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
 - **原厂的做法**（`work/vendor-snap/totkb-vendor-decoded.txt`，64×64 RGBA8 合成用例）：LOAD 的 FBD 是 `CRC Read/Write Enable: true`、`Empty Tile Read/Write: true`、`Pre Frame 1: Intersect`、`Color clean tile write enable: 0x0`；清屏的 FBD 是 CRC 加 clean tile write 0x1、pre-frame Never；不带 CRC 的 FBD 才用 `Pre Frame 1: Always`。规则是“没有任何缓冲要 clean tile write 时用 INTERSECT”。v11 以上 CRC 无效时靠 `crc_init` 种子（`patch_crc_init`，`cmd_invalidate_crc` 会换种子），不需要为 CRC 强制写干净 tile（`patch_crc_valid` 只在 v10）。
 - **`PANVK_G2_CRC_INTERSECT=1`**（`debug.mesa.panvk.g2.crc.intersect`，默认 0，`0ae2571`，exp83）：`force_clean_tile` 里去掉 `has_crc` 这一项，`ct.rts`、`ct.zs`、`ct.s` 照旧强制 ALWAYS。只有和 `PANVK_G2_AFBC_CRC=1`、`PANVK_G2_CRC_BPP=8` 一起开才有意义。预期上限约 0.45 M（写回省的那部分）。
 - **`tools/vulkan_teseq.c`**（`fixtures/teseq.frag`、`teseq_spv.h`，`fsrun-build.sh` 一起编）：同一个目标上连续 18 步，覆盖清屏后整屏画、LOAD 局部画、同内容重画、A→B→A、不画只 LOAD、`vkCmdClearColorImage` 后 LOAD、renderArea 小于目标、一个 command buffer 三个 pass。每步读回算哈希，自检（应相等的步相等、每轮和第 0 轮一致），格式 37 有 CPU 参考。`TESEQ_ROUNDS` 轮数，`TESEQ_DEPTH=1` 带 D32。用法 `vulkan_teseq <driver.so> <w> <h> [97|37]`。
+
+### 2.42 2026-12-10 `PAN_G2_ISEL` 位 8–10 上机；片元标志位测试移到命令流（`PAN_G2_PILOT`，默认 0）
+
+#### A. exp80：`PAN_G2_ISEL` 位 8–10 的合成回归和计时
+
+- 位 8 = FCLAMP，位 9 = 寄存器偏好，位 10 = AND 掩码取自常量表。
+- 合成回归（`work/chain-syn80.sh`）：
+  - `tiles_xe_epilogue` 在 64×64 和 320×200 下，所有配置的图像 md5 一致（`919c7b719c7a`、`12ea3a578ea3`）。
+  - `TILES_PASS`（颜色和深度）：`ISEL=256`、`ISEL=2047`、开关栈加 `ISEL=2047`。
+  - `vulkan_bdawrite` 三种模式 200 帧 bad=0。
+  - `regress` 默认 36/36，开关栈 36/36。`vulkan_draw` 两种配置各 5/5。`dmesg` 0。
+- 计时（µs，`render_median_us`，1920×1308，979.2 MHz，两轮）。v = 原厂，s = 开关栈，a = 开关栈加 `ISEL=255`，b = 开关栈加 `ISEL=1535`。`1535` 是位 0–8 和位 10，比 a 多位 8 和位 10，不含位 9。
+
+  | 夹具 | 轮 | v | s | a | b |
+  | --- | --- | ---: | ---: | ---: | ---: |
+  | tiles_xe_epilogue | 1 | 1420 | 1424 | 1418 | 1420 |
+  | tiles_xe_epilogue | 2 | 1422 | 1429 | 1427 | 1429 |
+  | tiles_xe_h6 | 1 | 3608 | 3941 | 3828 | 3717 |
+  | tiles_xe_h6 | 2 | 3607 | 3946 | 3826 | 3715 |
+  | tiles_xe_h6p | 1 | 3245 | 3371 | 3335 | 3350 |
+  | tiles_xe_h6p | 2 | 3249 | 3373 | 3340 | 3342 |
+
+- 结论：h6 上比 a 再降 2.9%（3828 → 3717）。h6 上 b 和 v 的差是 109 / 108 µs（两轮），s 和 v 的差是 333 / 339 µs。
+- LOR 里 `ISEL=2047`（或 1535）对 `ISEL=255` 的对照未测。
+
+#### B. 片元核心周期的账
+
+- LOR 同一场景，六个开关加 `ISEL=255` 对原厂：`EXEC_CORE_ACTIVE` 209.5 M 对 178 M（+31.5 M）。
+- 两边（issue 数 + `EXEC_STARVE_ARITH` + `EXEC_STARVE_ICACHE`）/ `EXEC_CORE_ACTIVE` 分别约 3.6 和 3.5。这里不含消息等待，它的计数未列。
+- 三项的增量合计里：`EXEC_ISSUE_SLOT_ANY` 473 M 对 379 M（+94 M，约 75%），`EXEC_STARVE_ARITH` 251 M 对 231 M（+20 M，约 16%），`EXEC_STARVE_ICACHE` 25 M 对 13.3 M（+11.7 M，约 9%）。
+- 分单元：`EXEC_INSTR_CVT` 108.8 M 对 77.2 M（+41%），`EXEC_INSTR_FMA` 72.1 M 对 61.3 M（+18%），`EXEC_INSTR_SFU` 5.8 M 对 5.2 M。`FRAG_SHADER_THREADS`（40.4 M）和 `FRAG_WARPS`（10.1 M）两边相等。每个 quad 约 75 条执行指令对 58 条。
+- 16 个核心里约 14.4 个在忙，所以片元墙钟时间和核心工作量成正比。
+- 原厂有 `ITER_COMP_ACTIVE` 0.364 M（pilot 计算作业），我们是 0。
+
+#### C. CVT 多出来的来源：标志位测试
+
+- LOR 翻译出来的 shader 对每个纹理分量测打包的标志字。NIR 里是 `ieq(iand(ushr(flags,k),3),3)`、`== 2`、`(flags>>8)&7 == 5`、`ult/ilt(x, c)`。中等大小的变体 `fs-122`（4.7 KB，620 字）有 44 个 if。
+- 我们每个测试花 RSHIFT + AND + ICMP + BRANCH（+NOP）。原厂主 shader 直接 `BRANCH u11`，测的是 pilot shader 预先算好的 FAU 字（还有 `CSEL u4,...`、`FCLAMP r, u0, u8`）。
+- 4579 个 LOR 片元变体的静态 CVT 构成（`PANVK_G2_DUMP_FS_MIN` 抓的 NIR，主机回放，4194 个不同的二进制，2.65 M 条指令）：CSEL 32%、BRANCH 20%、MOV_IMM 14%、ICMP 10%、AND 7%、RSHIFT 4%（AND + RSHIFT + ICMP 合计 21%）。只依赖 uniform 的指令占 18.0%。uniform 分支 263769 个，对 uniform 的 select 占 4.8%。
+
+#### D. `PAN_G2_PILOT`（提交 `84d3a5e`，构建 exp84）
+
+- 做法：只依赖 FAU 字的整数/布尔表达式从片元 shader 里摘出来，编成一段直线程序（`struct pan_g2_pilot`，最多 16 个叶子、256 条运算、44 个寄存器）。支持的运算：iand、ior、ixor、iadd、isub、umin、inot、常数移位、ieq/ine、ult/uge、两边上界都不超过 INT32_MAX 时的 ilt/ige、b2i32、bcsel。
+- `prepare_push_uniforms()` 里的 `g2_emit_pilot()` 在每个 draw 把这段程序发成顶点/tiler 命令流指令（`cs_and32/or32/xor32/add32/sub32/umin32/not32`、立即数移位）。结果用 `cs_store32` 写进 FAU 末尾的新字。shader 里原来的表达式换成 `load_push_constant`，布尔值是“字 != 0”或“字 == 0”。求值发生在 GPU 执行到这个 draw 的时候，和 BDA_PUSH 的拷贝一样，不会读到旧值。
+- 叶子是 FAU 字。BDA_PUSH 提升上来的常量经同一个指针用 `cs_load32_to` 读；其余 FAU 字在 CPU 侧已知，直接用立即数。所以标志字要成为叶子，需要同时开 `PAN_G2_BDA_PUSH`。
+- 代码位置：编译器侧 `driver/src/panfrost/compiler/pan_nir_g2_pilot.c`（`pan_nir_g2_pilot()`）；panvk 侧 `panvk_vX_shader.c` 的 `g2_pilot_hoist()`（排在 `g2_promote_bda_consts()` 之后）；命令流侧 `csf/panvk_vX_cmd_draw.c` 的 `g2_emit_pilot()`。开关进编译器缓存 key，位 0 = 片元 shader，默认 0，只对 v15。属性名 `debug.mesa.pan.g2.pilot`。
+- 自检：`PAN_G2_PILOT_CHECK=N`（默认 0）在改写 shader 之前，用 N 组随机 FAU 字在 CPU 上跑一遍 pilot 程序，逐个根对比 NIR 表达式的值（`nir_eval_const_opcode`）。不一致就不改这个 shader，并打 `PILOT_CHECK_FAIL`。
+- 条件根优先。新字从 `fau.total_count*2` 开始，预算是 `(FAU_WORD_COUNT − 8)*2 − 基址` 个 32 位字（`FAU_WORD_COUNT` = 64 个 64 位槽）。
+- 离线结果（`tools/work/isel/pilall.sh`，4579 个变体，开关栈加 `ISEL=255` 加 `BDA_PUSH=5`，`PAN_G2_PILOT_CHECK=32`）：
+  - 回放失败 0，自检失败 0。
+  - 静态指令 2751128 → 2486971（−9.6%）；CVT 1725567 → 1461695（−15.3%）；FMA 993377 和 SFU 33880 不变。
+  - 4566 个变体有候选。候选根 401489 个，放进去 230399 个（223743 个字，716250 条运算，平均每个 shader 约 157 条）。2810 个变体被 FAU 字预算截断，丢掉 171090 个候选（43%）。单个 shader 最多 247 条运算、80 个字。
+- 样本 `fs-122`：616 → 537 条指令，CVT 402 → 323；68 个根、6 个叶子、222 条运算。
+- 真机：`vulkan_bdawrite` 新增 `BDAWRITE_PILOT=1`（片元 shader 对 X 缓冲区最后 4 个字和一个 push constant 字做 13 种整数测试，z/w 通道输出，逐像素对照 CPU 算出的值）。exp84 加 `PAN_G2_BDA_PUSH=5 PAN_G2_PILOT=1` 跑 20 帧 bad=0，trace 行 `pilot stage=4 nodes=80 cand=15 roots=15 words=14 leaves=5 ops=85 base=26`，`dmesg` 0。
+- 未测：完整合成回归和 LOR 对照（chain-pil84）未跑完，结果待补。
+- 已知限制：
+  - v15 上 FAU 字 128 以上能不能用未验证。原厂抓到的 shader 最高到 u65；上游参考编译器 kraid 不支持 v15；我们的编译器按 `PAN_MAX_PUSH=128` 写的。
+  - 每个 draw 的命令流指令数对 `ITER_TILER_ACTIVE` 的影响未测。
+
+#### E. 工具
+
+- `tools/replay_nir.c`：`PAN_G2_PILOT=1` 时对片元 dump 跑同一趟 pilot，打印 `PILOT nodes= cand= roots= check= words= leaves= ops= base=` 和 `PILOT_OPS`（各运算的条数）。
+- `tools/vulkan_bdawrite.c`：`BDAWRITE_PILOT=1`（和 `BDAWRITE_OUTSIDE` 互斥），着色器 `tools/fixtures/bdawrite.frag` 的 `-DPILOT` 变体。
+- `am force-stop` 在链脚本末尾会挂住（`cmd activity force-stop` 不返回）。新脚本用 `timeout 30 am force-stop`。
+- `vulkan_tiles` 拒绝大于 1000 的帧数。mcu-probe 第一版因此全空，mcu-probe2 改成 1000 帧 × 400 passes。
 
 ## 3. 差距目前的结论
 
@@ -1165,6 +1230,10 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_PRELOAD_DIRECT` | 0 | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。LOR 帧率不变（2.18、2.20） |
 | `PAN_G2_FUSE_CSEL` | 0 | 只用一次的比较并进 CSEL，进编译器 key。LOR 帧率不变（2.18、2.20） |
 | `PAN_G2_REUSE_TEX_PAIR` | 0 | 在寄存器容量允许时复用同块 v15 片元纹理句柄的寄存器对，进编译器缓存 key。实机投影管线的静态指令数及像素校验见 2.36。 |
+| `PAN_G2_ISEL` | 0 | 位掩码，进编译器缓存 key，只对 v15。各位含义见 2.39 的表。位 8–10 在 exp80 上机，合成图 md5 一致（2.42 A） |
+| `PAN_G2_PILOT` | 0 | 位 0 = 片元 shader：只依赖 FAU 字的整数/布尔表达式摘出来，每个 draw 在命令流里求值。需要 `PAN_G2_BDA_PUSH`，进编译器缓存 key，只对 v15（2.42 D） |
+| `PAN_G2_PILOT_CHECK` | 0 | N：改写 shader 之前用 N 组随机 FAU 字在 CPU 上比对 pilot 程序和 NIR 表达式，不一致就不改该 shader。只用于调试和回放（2.42 D） |
+| `BDAWRITE_PILOT` | — | `vulkan_bdawrite` 的环境变量，不是驱动属性。1 时片元 shader 做 13 种整数测试，和 `BDAWRITE_OUTSIDE` 互斥（2.42 E） |
 
 代码中存在、文档没有记录用途的诊断开关（未核实，这里只列名字，不说明含义）：`PANVK_G2_AFBC_DROP`、`PANVK_G2_FLAGS0_XOR`、`PANVK_G2_RT_XOR0/1/2`、`PANVK_G2_LOG_ALLOC`、`PANVK_G2_LOG_MODS`、`PANVK_G2_LOG_RT`、`PANVK_G2_LOG_SHADERS`、`PANVK_G2_TRACE`、`PAN_G2_TD_DEBUG`。
 
