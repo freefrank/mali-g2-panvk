@@ -4280,6 +4280,13 @@ bi_pack_clauses(bi_context *ctx, struct util_dynarray *binary, unsigned offset)
 }
 
 static int
+compare_u32_desc(const void *a, const void *b, void *_)
+{
+   const uint32_t va = *(const uint32_t *)a, vb = *(const uint32_t *)b;
+   return va > vb ? -1 : va < vb;
+}
+
+static int
 compare_u32(const void* a, const void* b, void* _)
 {
    const uint32_t va = (uintptr_t)a;
@@ -4335,6 +4342,11 @@ pan_g2_fuse_csel(void)
  *          staging register) all along the chain of instructions that lead to it.
  *   bit 10: AND with a small constant mask takes the mask as a byte or half of a table
  *           constant in its first source, in place of a MOV of the mask.
+ *   bit 11: the constants that get a FAU word are the most used ones. compare_u32() above
+ *           compares the addresses of the counts, so the list stays in hash table order
+ *           and the threshold is the count of whichever constant sits at that index:
+ *           with 34 free words and 24 constants a shader still built the ones used
+ *           less than 52 times with MOV_IMM.
  */
 DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 0)
 
@@ -4558,7 +4570,9 @@ bi_compile_variant_nir(nir_shader *nir,
          sorted[idx++] = (uintptr_t)entry.data;
       }
 
-      util_qsort_r(sorted, const_amount, sizeof(uint32_t), compare_u32, NULL);
+      util_qsort_r(sorted, const_amount, sizeof(uint32_t),
+                   ctx->arch >= 15 && (pan_g2_isel() & 2048) ? compare_u32_desc : compare_u32,
+                   NULL);
       uint32_t max_amount =
          ctx->inputs->fau.promote_immediates
             ? MIN2(const_amount, pan_fau_available(ctx->info.fau))

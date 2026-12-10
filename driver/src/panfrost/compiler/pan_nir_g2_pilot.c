@@ -372,6 +372,7 @@ struct g2_pilot_root {
    struct g2_pilot_val val;
    bool cond;         /* decides an if or a select */
    uint16_t word;     /* destination FAU word */
+   float gain;        /* shader instructions it removes, shared ones split */
 };
 
 static bool
@@ -715,7 +716,7 @@ g2_pilot_check(nir_function_impl *impl, const struct g2_pilot_root *rs, unsigned
 
       /* The expressions read the words the program is about to overwrite only through
        * the roots, so evaluate them first. */
-      uint32_t want[256];
+      uint32_t *want = malloc(MAX2(nroots, 1) * sizeof(uint32_t));
       for (unsigned r = 0; r < nroots; r++)
          want[r] = g2_pilot_eval_scalar(&e, nir_get_scalar(rs[r].def, 0));
 
@@ -732,6 +733,7 @@ g2_pilot_check(nir_function_impl *impl, const struct g2_pilot_root *rs, unsigned
                     v, r, rs[r].word, rs[r].val.is_bool, rs[r].val.inv, want[r], got,
                     rs[r].def->index);
       }
+      free(want);
    }
 
    free(e.val);
@@ -739,9 +741,80 @@ g2_pilot_check(nir_function_impl *impl, const struct g2_pilot_root *rs, unsigned
    return ok;
 }
 
+static bool
+g2_pilot_hoistable(const struct g2_pilot_ctx *c, const nir_def *def)
+{
+   const nir_instr *instr = nir_def_instr((nir_def *)def);
+   return instr->type == nir_instr_type_alu && def->num_components == 1 &&
+          nir_instr_as_alu((nir_instr *)instr)->op != nir_op_mov && c->state[def->index] == 1;
+}
+
+/* The expressions that only root r keeps alive are r itself and what it reaches without
+ * passing another candidate. pass 0 counts, per expression, the roots that reach it;
+ * pass 1 adds up 1/count: an expression two roots share goes away only when both go. */
+struct g2_pilot_cone {
+   const struct g2_pilot_ctx *c;
+   const uint8_t *is_cand;
+   uint16_t *stamp, *reach;
+   uint16_t now;
+   bool sum;
+   float gain;
+};
+
+static void
+g2_pilot_cone_visit(struct g2_pilot_cone *k, nir_def *def)
+{
+   if (k->stamp[def->index] == k->now)
+      return;
+   k->stamp[def->index] = k->now;
+
+   if (k->sum)
+      k->gain += 1.0f / k->reach[def->index];
+   else
+      k->reach[def->index]++;
+
+   nir_alu_instr *alu = nir_def_as_alu(def);
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++) {
+      nir_scalar in =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(nir_get_scalar(def, 0), i));
+      if (g2_pilot_hoistable(k->c, in.def) && !k->is_cand[in.def->index])
+         g2_pilot_cone_visit(k, in.def);
+   }
+}
+
+static int
+g2_pilot_root_cmp(const void *pa, const void *pb)
+{
+   const struct g2_pilot_root *a = pa, *b = pb;
+
+   if (a->gain != b->gain)
+      return a->gain > b->gain ? -1 : 1;
+   if (a->val.node != b->val.node)
+      return a->val.node < b->val.node ? -1 : 1;
+   return a->def->index < b->def->index ? -1 : a->def->index > b->def->index;
+}
+
+/* True when the test is a FAU word against zero: the branch does that on its own. */
+static bool
+g2_pilot_is_plain_test(const struct g2_pilot_ctx *c, nir_def *def)
+{
+   nir_alu_instr *alu = nir_def_as_alu(def);
+
+   if (alu->op != nir_op_ieq && alu->op != nir_op_ine)
+      return false;
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar x = nir_scalar_chase_movs(nir_scalar_chase_alu_src(nir_get_scalar(def, 0), i));
+      nir_scalar y =
+         nir_scalar_chase_movs(nir_scalar_chase_alu_src(nir_get_scalar(def, 0), !i));
+      if (nir_scalar_is_const(x) && nir_scalar_as_uint(x) == 0 && nir_scalar_is_intrinsic(y))
+         return true;
+   }
+   return false;
+}
+
 unsigned
 pan_nir_g2_pilot(nir_shader *nir, unsigned base_word, unsigned max_words,
-                 struct pan_g2_pilot *out, unsigned stats[4])
+                 struct pan_g2_pilot *out, unsigned stats[8])
 {
    memset(out, 0, sizeof(*out));
 
@@ -791,32 +864,87 @@ pan_nir_g2_pilot(nir_shader *nir, unsigned base_word, unsigned max_words,
    }
 
    struct g2_pilot_root *rs = util_dynarray_begin(&roots);
-   unsigned nroots = MIN2(util_dynarray_num_elements(&roots, struct g2_pilot_root), 255);
+   unsigned nroots = util_dynarray_num_elements(&roots, struct g2_pilot_root);
    const unsigned cand = nroots;
-   unsigned nwords = 0, checked = 0;
+   unsigned nwords = 0, checked = 0, cand_cond = 0, kept_cond = 0, dying = 0;
 
-   /* One word per distinct node; a root past the FAU budget ends the list. */
+   /* Rank the candidates by what they remove from the shader. A value read from a FAU
+    * word still costs the shader a move or a compare, a test may be free as it is. */
+   uint8_t *is_cand = calloc(impl->ssa_alloc, 1);
+   uint8_t *dies = calloc(impl->ssa_alloc, 1);
+   int16_t *root_of = malloc(impl->ssa_alloc * sizeof(int16_t));
+   struct g2_pilot_cone cone = {
+      .c = c,
+      .is_cand = is_cand,
+      .stamp = calloc(impl->ssa_alloc, sizeof(uint16_t)),
+      .reach = calloc(impl->ssa_alloc, sizeof(uint16_t)),
+   };
+
+   if (nroots > 4096)
+      nroots = 4096;
    for (unsigned i = 0; i < nroots; i++) {
-      int word = -1;
-      for (unsigned q = 0; q < i && word < 0; q++) {
-         if (rs[q].val.node == rs[i].val.node)
-            word = rs[q].word;
+      is_cand[rs[i].def->index] = 1;
+      cand_cond += rs[i].cond;
+   }
+   for (unsigned pass = 0; pass < 2; pass++) {
+      cone.sum = pass;
+      for (unsigned i = 0; i < nroots; i++) {
+         cone.now++;
+         cone.gain = 0.0f;
+         g2_pilot_cone_visit(&cone, rs[i].def);
+         if (pass)
+            rs[i].gain = cone.gain - (rs[i].cond ? 0.0f : 1.0f);
       }
-      if (word < 0) {
+   }
+
+   /* Roots with the same value share a word (the same test at several places), so the
+    * words are ranked: by what all the roots of a value remove together. */
+   unsigned ranked = 0;
+   {
+      float *node_gain = calloc(c->nnodes, sizeof(float));
+      unsigned n = 0;
+
+      for (unsigned i = 0; i < nroots; i++) {
+         if (rs[i].gain < 0.99f || (rs[i].cond && g2_pilot_is_plain_test(c, rs[i].def)))
+            continue;
+         node_gain[rs[i].val.node] += rs[i].gain;
+         rs[n++] = rs[i];
+      }
+      for (unsigned i = 0; i < n; i++)
+         rs[i].gain = node_gain[rs[i].val.node];
+      free(node_gain);
+      qsort(rs, n, sizeof(*rs), g2_pilot_root_cmp);
+      nroots = ranked = n;
+   }
+
+   struct g2_pilot_root *uniq = malloc(MAX2(nroots, 1) * sizeof(*uniq));
+   for (unsigned i = 0; i < nroots; i++) {
+      if (i == 0 || rs[i].val.node != rs[i - 1].val.node) {
          if (nwords >= max_words || base_word + nwords > UINT8_MAX) {
             nroots = i;
             break;
          }
-         word = base_word + nwords++;
+         uniq[nwords] = rs[i];
+         uniq[nwords].word = base_word + nwords;
+         nwords++;
       }
-      rs[i].word = word;
+      rs[i].word = base_word + nwords - 1;
    }
 
-   while (nroots) {
-      const unsigned fit = g2_pilot_schedule(c, rs, nroots, out);
-      if (fit == nroots)
+   while (nwords) {
+      const unsigned fit = g2_pilot_schedule(c, uniq, nwords, out);
+      if (fit == nwords)
          break;
-      nroots = fit;
+      nwords = fit;
+   }
+   free(uniq);
+   {
+      unsigned n = 0;
+      for (unsigned i = 0; i < nroots; i++) {
+         if (rs[i].word < base_word + nwords)
+            rs[n++] = rs[i];
+      }
+      nroots = n;
    }
 
    const unsigned vectors = debug_get_option_g2_pilot_check();
@@ -832,6 +960,41 @@ pan_nir_g2_pilot(nir_shader *nir, unsigned base_word, unsigned max_words,
 
    unsigned top = base_word;
    if (nroots) {
+      /* With only some of the candidates taken, an expression goes away when every user
+       * of it does; a taken root always does, what still uses it reads the word. */
+      memset(root_of, 0xff, impl->ssa_alloc * sizeof(int16_t));
+      for (unsigned i = 0; i < nroots; i++) {
+         root_of[rs[i].def->index] = i;
+         kept_cond += rs[i].cond;
+      }
+      nir_foreach_block_reverse(block, impl) {
+         nir_foreach_instr_reverse(instr, block) {
+            if (instr->type != nir_instr_type_alu)
+               continue;
+            nir_def *def = &nir_instr_as_alu(instr)->def;
+            if (!g2_pilot_hoistable(c, def))
+               continue;
+
+            bool gone = true;
+            if (root_of[def->index] < 0) {
+               nir_foreach_use_including_if(use, def) {
+                  if (nir_src_is_if(use)) {
+                     gone = false;
+                     break;
+                  }
+                  nir_instr *user = nir_src_use_instr(use);
+                  if (user->type != nir_instr_type_alu ||
+                      !dies[nir_instr_as_alu(user)->def.index]) {
+                     gone = false;
+                     break;
+                  }
+               }
+            }
+            dies[def->index] = gone;
+            dying += gone;
+         }
+      }
+
       nir_builder b = nir_builder_create(impl);
 
       for (unsigned i = 0; i < nroots; i++) {
@@ -844,13 +1007,19 @@ pan_nir_g2_pilot(nir_shader *nir, unsigned base_word, unsigned max_words,
             repl = rs[i].val.inv ? nir_ieq_imm(&b, repl, 0) : nir_ine_imm(&b, repl, 0);
 
          nir_foreach_use_including_if_safe(use, rs[i].def) {
-            bool cond;
-            if (g2_pilot_use_is_outside(c, use, &cond))
-               nir_src_rewrite(use, repl);
+            if (!nir_src_is_if(use)) {
+               nir_instr *user = nir_src_use_instr(use);
+               if (user == nir_def_instr(repl) || user->type == nir_instr_type_load_const)
+                  continue;
+               if (user->type == nir_instr_type_alu &&
+                   dies[nir_instr_as_alu(user)->def.index])
+                  continue;
+            }
+            nir_src_rewrite(use, repl);
          }
       }
 
-      out->root_count = nroots;
+      out->root_count = MIN2(nroots, UINT8_MAX);
       nir_progress(true, impl, nir_metadata_control_flow);
       NIR_PASS(_, nir, nir_opt_dce);
    } else {
@@ -862,7 +1031,17 @@ pan_nir_g2_pilot(nir_shader *nir, unsigned base_word, unsigned max_words,
       stats[1] = cand;
       stats[2] = nroots;
       stats[3] = checked;
+      stats[4] = cand_cond;
+      stats[5] = kept_cond;
+      stats[6] = ranked;
+      stats[7] = dying;
    }
+
+   free(is_cand);
+   free(dies);
+   free(root_of);
+   free(cone.stamp);
+   free(cone.reach);
 
    util_dynarray_fini(&roots);
    free(c->state);

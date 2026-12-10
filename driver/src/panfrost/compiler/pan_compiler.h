@@ -76,9 +76,10 @@ struct nir_shader;
 
 /* Hoists what fits into max_words FAU words starting at 32-bit word base_word and
  * rewrites the shader to read them. Returns the number of words used (0: nothing changed,
- * *out is empty). stats: nodes, candidates, roots, self-check vectors run. */
+ * *out is empty). stats: nodes, candidates, roots, self-check vectors run, candidate
+ * conditions, conditions kept, candidates worth a word, shader instructions removed. */
 unsigned pan_nir_g2_pilot(struct nir_shader *nir, unsigned base_word, unsigned max_words,
-                          struct pan_g2_pilot *out, unsigned stats[4]);
+                          struct pan_g2_pilot *out, unsigned stats[8]);
 
 bool pan_will_dump_shaders(unsigned arch);
 bool pan_want_debug_info(unsigned arch);

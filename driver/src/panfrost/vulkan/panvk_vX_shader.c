@@ -1213,7 +1213,7 @@ g2_pilot_hoist(nir_shader *nir, struct panvk_shader_variant *shader)
    const unsigned base_word = shader->fau.total_count * 2;
    /* Leave 8 64-bit FAU slots to the compiler's promoted immediates. */
    const int budget = (int)(FAU_WORD_COUNT - 8) * 2 - (int)base_word;
-   unsigned stats[4] = {0};
+   unsigned stats[8] = {0};
    const unsigned words =
       budget > 0 ? pan_nir_g2_pilot(nir, base_word, budget, &shader->fau.pilot, stats) : 0;
 
@@ -1221,9 +1221,10 @@ g2_pilot_hoist(nir_shader *nir, struct panvk_shader_variant *shader)
 
    if (panvk_g2_diagnostics)
       panvk_g2_trace("pilot stage=%u nodes=%u cand=%u roots=%u check=%u words=%u "
-                     "leaves=%u ops=%u base=%u",
+                     "leaves=%u ops=%u base=%u conds=%u/%u ranked=%u gone=%u",
                      nir->info.stage, stats[0], stats[1], stats[2], stats[3], words,
-                     shader->fau.pilot.leaf_count, shader->fau.pilot.op_count, base_word);
+                     shader->fau.pilot.leaf_count, shader->fau.pilot.op_count, base_word,
+                     stats[5], stats[4], stats[6], stats[7]);
 }
 #endif
 
