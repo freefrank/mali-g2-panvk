@@ -1342,6 +1342,28 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
   7. 位置重建的 FMA 折叠 −5。
   8. 阴影比较 `FCMP + FCMP_AND + CSEL` 改 `FCMP + CSEL.f32` −2（半影内约 −15）。
 
+**投影 draw 提前做模板更新的测量**（exp89，`PANVK_G2_ZS_NODISCARD_HASH=0xf6a2f615`；开关栈 i，同一存档，`building=0`，979 MHz，DDR 9600，按 SurfaceFlinger 帧数归一，M / 帧，第 1 轮 / 第 2 轮）
+
+- 原因：这个 PS 静态含一个 `DISCARD`（`xeFlags` 位 0 的 alpha test，`(u10 & 1) != 0` 才会走到），所以 `can_discard` 让这批写模板的 draw 用 `ZS Update = FORCE_LATE`。10 层几乎全屏的 draw 靠模板 NOTEQUAL / REPLACE 互斥，后面的层要等前面的层在 late 阶段写回模板，先把整条 shader 跑完再被杀。
+- 开关把匹配的 draw 当作不会 discard 来算状态。logcat 每轮确认：`kill=0->0 upd=3->0 smc=1->0 pipezs=1 oq=0 a2c=0 zsread=0`。
+
+| 计数器 | 差（开 − 关） | 基线 |
+| --- | ---: | ---: |
+| `GPU_ACTIVE` | −0.573 / −0.983 | 16.57 / 17.00 |
+| `ITER_FRAG_ACTIVE` | −0.727 / −0.880 | |
+| `FRAG_SHADER_THREADS` | −1.427 / −1.628 | 40.64 / 40.86 |
+| `FRAG_LZS_TEST` | −1.897 / −1.932 | 12.82 |
+| `FRAG_LZS_KILL` | −1.400 / −1.433 | 11.53 |
+| `FRAG_QUADS_EZS_KILL` | +1.405 / +1.337 | 14.09 |
+| `EXEC_INSTR_CVT` | −8.16 / −8.93 | 108.8 |
+| `EXEC_ISSUE_SLOT_ANY` | −33.7 / −37.2 | 475 |
+| `BEATS_RD_TEX` | −3.43 / −3.56 | 46.2 |
+
+- 第 2 轮基线的 `GPU_ACTIVE` 偏高约 0.4 M，以 `ITER_FRAG_ACTIVE` 和杀掉的 quad 数为准。少跑的线程每个约 91 条 cvt，和完整路径的 95 条吻合。
+- 画面核对：`f6a2f615` 通过的采样数 1.966 M 对 1.961 M / 帧，其余二进制在轮间噪声内。
+- 只有约 140 万个 late kill 变成 early kill；B 相关的 late test 还剩约 250 万个，原因没查。
+- 这个开关是测量用的：`xeFlags` 位 0 为 1 的 draw 上画面会错。正式做法是编译器报告“discard 只在某个 FAU 字的某一位为 1 时执行”，按 draw 在命令流里选状态。按之前的整块阴影对照，原厂这里线程数和我们一样，这是原厂没有的收益。
+
 **MCU 探针（`work/mcu-probe2.sh`，exp80，64×64、每帧 400 个 pass）**：每个 pass 的周期按 `ITER_TILER_JOB_COMPLETED` 归一（`ITER_FRAG_JOB_COMPLETED` 在我们这边是它的一半，不能用）。
 
 | 每个 pass | 原厂 | 我们 | 我们加 `BDA_PUSH=5` |
