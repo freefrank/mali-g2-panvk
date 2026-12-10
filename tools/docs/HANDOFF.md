@@ -193,7 +193,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.47）
+## 2. 实验记录（2.1–2.48）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1547,6 +1547,41 @@ levels、LOD、samples、交换顺序、像素格式、过滤、wrap、seamless�
 
 **Codex 第二次只读分析**（`work/lor-issue99/astra2-report.md`）的候选，都是推断，未验证：输出 phi 与 `BLEND` 前颜色拷贝合并（投影路径上入口、汇合、出口合计 12 条 CVT）；`build_dcd_flags(no_discard)` 仍用静态 `can_fpk`，guard 清零的 draw 没有成为 FPK 遮挡者；`xeFlags` 常见掩码的短尾段；单用的 `RSHIFT → AND` 选成 `RSHIFT_AND.i32`；相邻 draw 复用 BDA→FAU 快照。979.2 MHz 下 120 fps 的预算是 8.16 M 周期 / 帧，比原厂的 14.36 M 还低 43%。
 
+### 2.48 2026-12-11 无迭代器时间：合成探针的单价；LOR 屏障对让片元队列每个 pass 排空一次；exp100 回归门
+
+原始文件和脚本在 `work/lor-mcu99/`（`notes.txt`、`probe99.sh`、`r99/`、`gap.py`、`fe.py`、`fpk/`、`t100.log`）。
+
+**更正**：2.45 末尾说我们的 `ITER_FRAG_JOB_COMPLETED` 少计一半，在 LOR 里不成立。旧诊断日志 `lor-pass37.log`（exp37，场景没确认是同一存档）每秒 60.2 次提交（每帧 2 次）、3411 个 pass，即每帧 113 个 pass，和计数器的 112 相符。原厂同一帧跑 179 个片元作业，多出的 66 个是什么没查。
+
+**读代码（当前默认值）**
+- 每个 tiled pass，片元队列：`SET_EXCEPTION_HANDLER` ×2、`SHARED_SB_DEC`、FBD 状态、`RUN_FRAGMENT2`、`FINISH_FRAGMENT`（defer）；没有 `SYNC_ADD`（`PASS_NOSIG` 位 0）。VT 队列：每个 draw 一条 `RUN_IDVS2` 加状态；pass 末尾 `FINISH_TILING`、`SHARED_SB_INC`。
+- 屏障（`emit_barrier_csf`）：自等是 WAIT 全部迭代器；缓存刷新是 `FLUSH_CACHE2` 加 WAIT；signal 是 csg 范围 `SYNC_ADD64`；跨队列等待是 `SYNC_WAIT64`（`QUIET_SKIP` 位 1 推迟）。
+- 每次提交每个队列（`kbase_kmod.c`）：全量 `FLUSH_CACHE2`、WAIT 全部、`ERROR_BARRIER`、system 范围 `SYNC_ADD64`。LOR 每帧 2 次提交。
+- **LOR 1.2 屏障对的目标阶段含 TRANSFER，panvk 把它也映射到计算子队列。** LOR 的计算子队列一个作业都不跑，却成了片元队列的等待者，IRD 走 `KEEP_WAITER`，片元队列每个 pass 排空一次：上一个片元作业结束、signal 之后才开始准备下一个 `RUN_FRAGMENT`。旧日志的 `recstat` / `irdstat`：每帧 197 个屏障，片元自等 116 次，计算等片元 100 次，`keep=waiter` 196。
+- 原厂（`work/vendor-snap/tiles-vendor-late-decoded.txt`，合成用例）：`RUN_FRAGMENT2` 之后是 defer 的 `FINISH_FRAGMENT` 和 `SHARED_SB_INC`，不等迭代器；队列之间没有 `SYNC_WAIT`；每次提交只在环里做一次 `SYNC_ADD32`；每帧 2 个 `RUN_COMPUTE`。
+
+**探针 `probe99.sh`**（exp100，64×64、每帧 400 个 pass，979.2 MHz，两轮相差 5% 以内；相对普通 pass 每个 pass 多出的周期，无迭代器 / MCU）
+
+| 用例 | 原厂 | 我们 |
+| --- | ---: | ---: |
+| LOR 1.2 屏障对 | +460 / +270 | +2925 / +2115 |
+| 屏障对 + `PANVK_G2_IRD=27` | – | +620 / +1450 |
+| 屏障对 + `BARRIER_SKIP_PAIRS=128`（只测量，画面错，排空还在） | – | +2020 / +1280 |
+| 屏障对 + 上面两个（下限，画面错） | – | +36 / +435 |
+| 每多一个 draw（屏障对加每 pass 5 个 draw） | +270 / +570 | +720 / +930 |
+| 每次提交（每帧 20 对 400 个 pass） | +206 k / +232 k | +206 k / +229 k |
+
+- 屏障对按每帧约 100 次算，是无迭代器 0.25–0.29 M、MCU 0.18–0.19 M。这是差距（无迭代器 0.6–0.9 M，MCU 1.1–1.4 M）里目前唯一落在串行路径上、定位了的一项。
+- **每 draw 的单价不能直接搬进游戏。** 探针里没有别的东西在跑，VT 队列的每一条指令都算无迭代器时间；游戏里 VT 队列和片元作业并行。游戏内的反证：`BDA_PUSH` 在探针里每 draw 约 450 周期，游戏里无迭代器时间不带它 1.44（p01/p02）、带它 1.50–1.52（同帧率档）；guard 2 档每帧 413 次命令流选择，`MCU_ACTIVE` 在噪声内；2.40 的 tiler 侧削减进不了 `GPU_ACTIVE`。所以“draw 1063 × 450 = 0.48 M”不算已解释的部分。
+- 每次提交的固定开销两边相同，不是差距来源。
+- 剩下约 0.3–0.6 M 无迭代器时间没有定位。
+
+**exp100 回归门**（`PANVK_G2_ZS_GUARD_FPK`、guard 4 档；`work/lor-mcu99/t100.log`、`chain-g100.sh`）
+- tile fixtures 各配置同图；`regress` 在开关栈 + guard=1 + fpk=3、guard=4、默认配置下都是 36/36；`vulkan_draw` 5/5；guard 模板用例（one / a / b / b2 / c）和 `guardpc.frag` 在 fpk=3、guard=4、两者同开时与关闭逐字节一致，CPU 字用例与 lavapipe 逐字节一致；dmesg 0。
+- 新用例 `fpk.frag`（慢的全屏层之后画一个不 discard 的三角形和一个真 discard 的三角形，5 种顺序）：关 / g1 / g1+fpk3 / g4+fpk3 各 3 次同图，逐层对 lavapipe 0 个像素不同（整帧字节只差 fp16 的 1 ulp）。反向对照 exp101（任何 draw 都能当 FPK 遮挡者，只测量，没入库，补丁在 `work/builds/exp101/`）在 guard 打开时打坏 5 例中的 4 例（每例 1.8 k–14 k 像素，每次运行不同）。
+
+**游戏内对照没做完**（exp100，基线 g1 / `IRD=27` / guard=4 / fpk=3）：第 1 轮四个配置都在高帧率档（45.8 / 43 / 41 / 45 fps）；第 2 轮只有 g1（41 fps）和 `IRD=27`（三次都落在约 37 fps 的低档）。计数器在平板的 `/data/local/tmp/mali-g2/sg100/`，没拉回，没分析。平板回来后的顺序：先拉回并分析第 1 轮；补第 2 轮的 guard=4 和 fpk；跑一对只测量的 `BARRIER_SKIP` 给屏障相关部分定上限；再跑 5 个热 shader 的丢 draw 链（`work/lor-zsg92/chain99.sh`，上次因 `run99.sh` 推送路径写错没跑起来）。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -1592,8 +1627,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
 | `PANVK_G2_ZS_NODISCARD_HASH` | 0 | 只用于测量：片元二进制哈希等于给定值的 draw 按“shader 不会 discard”算 early-ZS 状态（`ZS Update` 提前、`Shader Modifies Coverage` 关），logcat 打一行 `panvk-zsnd`。shader 真的 discard 时画面会错。见 2.45 |
-| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）；4：选法同 1，但只对不写深度的 draw 生效（没上机验证）。见 2.45、2.46 |
-| `PANVK_G2_ZS_GUARD_FPK` | 0 | 需要 `PANVK_G2_ZS_GUARD`。位 0：guard 判定不会 discard 的那份状态重新算 `Allow forward pixel to kill`（静态 `can_fpk` 只要 shader 能 discard 就是假）；位 1：1、4 档里两份状态只差这一位的 draw 也做选择。exp100 编译通过，没上机，没有回归和游戏内数据。见 2.47 |
+| `PANVK_G2_ZS_GUARD` | 0 | 片元 shader 的所有 discard 都在同一个 FAU 字的标志位测试之下时（`pan_nir_g2_discard_guard()`，LOR 是 `xeFlags` 位 0），标志位为 0 的 draw 用“不会 discard”的 early-ZS 状态（第二张表 `earlyzs_lut_nd`）。CPU 填的字在录制时判断；BDA 提升的字在命令流里从 FAU 拷贝读出来判断。1：只在 kill / update 不同的 draw 上选；2：只有覆盖率标志不同的 draw 也选；3：选法同 1，但只换 `DCD0` 的 kill / update 位（测量用，结果和 1 相同）；4：选法同 1，但只对不写深度的 draw 生效（exp100 回归门通过，游戏内对照没做完）。见 2.45、2.46、2.48 |
+| `PANVK_G2_ZS_GUARD_FPK` | 0 | 需要 `PANVK_G2_ZS_GUARD`。位 0：guard 判定不会 discard 的那份状态重新算 `Allow forward pixel to kill`（静态 `can_fpk` 只要 shader 能 discard 就是假）；位 1：1、4 档里两份状态只差这一位的 draw 也做选择。exp100 回归门通过（2.48），游戏内对照没做完。见 2.47、2.48 |
 | `PANVK_G2_ZS_LOG` | 0 | 只用于排查：给片元二进制哈希，logcat 打 `panvk-zslog`（那组 draw 的 early-ZS、覆盖率、模板状态）和 `panvk-zsguard`（各类 draw 的累计数） |
 | `PANVK_G2_TEXSZ_LOG` | 0 | 只用于排查：`TEX_SIZE_FAU` 打开时每编一个片元 shader 在 logcat 打一行 `panvk-texsz`（尺寸字个数） |
 | `PAN_G2_TEX_SIZE_FAU` | 0 | 1：固定 binding、LOD 0 的 `textureSize()` 由驱动在录制 draw 时从描述符的主机副本填进 FAU 字，shader 不再 `LD_PKA` 读描述符和转换。只接受绑定后内容不会变的 set（非 update-after-bind、非 push descriptor、非 descriptor buffer）。见 2.45 |
