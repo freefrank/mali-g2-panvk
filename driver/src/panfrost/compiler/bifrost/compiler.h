@@ -709,6 +709,9 @@ typedef struct {
       struct {
          enum bi_result_type result_type; /* FCMP, ICMP */
          enum bi_cmpf cmpf;               /* CSEL, FCMP, ICMP, BRANCH */
+         /* FCMP_OR.f32 on v15 only: the instruction is FCLAMP(x, lo, hi), which
+          * has the compare's layout (see va_fuse_fclamp()) */
+         bool fclamp;
       };
 
       struct {
@@ -1271,6 +1274,7 @@ bi_preload_reg_v14_layout(enum bi_preload val, unsigned arch)
 
 /* PAN_G2_PRELOAD_DIRECT (bifrost_compile.c) */
 bool pan_g2_preload_direct(void);
+unsigned pan_g2_isel(void);
 
 static inline unsigned
 bi_preload_reg(enum bi_preload val, unsigned arch)

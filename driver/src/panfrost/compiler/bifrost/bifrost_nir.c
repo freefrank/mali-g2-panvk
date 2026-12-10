@@ -296,8 +296,20 @@ pan_nir_keep_uniform_ifs(nir_shader *nir)
              nif->condition.ssa->divergent)
             continue;
 
-         if (g2_cf_list_size(&nif->then_list) +
-             g2_cf_list_size(&nif->else_list) >= min)
+         unsigned size = g2_cf_list_size(&nif->then_list) +
+                         g2_cf_list_size(&nif->else_list);
+
+         /* PAN_G2_ISEL bit 3: flattened, every value the if selects is a select that all
+          * warps run; as a branch, the side that keeps the old values costs nothing. */
+         if (pan_g2_isel() & 8) {
+            nir_block *after =
+               nir_cf_node_as_block(nir_cf_node_next(&nif->cf_node));
+
+            nir_foreach_phi(phi, after)
+               size += 2 * phi->def.num_components;
+         }
+
+         if (size >= min)
             nif->control = nir_selection_control_dont_flatten;
       }
    }

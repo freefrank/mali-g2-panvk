@@ -241,6 +241,7 @@ bool pan_g2_resched(void);
 unsigned pan_g2_ssa_slack(void);
 bool pan_g2_fuse_csel(void);
 bool pan_g2_reuse_tex_pair(void);
+unsigned pan_g2_isel(void);
 bool pan_g2_preload_direct(void);
 unsigned pan_g2_link_vary(void);
 unsigned pan_g2_gcm_vn(void);

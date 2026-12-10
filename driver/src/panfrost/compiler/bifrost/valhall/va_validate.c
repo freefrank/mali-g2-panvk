@@ -78,7 +78,10 @@ fau_state_uniform(struct fau_state *fau, bi_index idx, enum bi_opcode op)
    if (fau->uniform_slot < 0)
       fau->uniform_slot = slot;
 
-   if (fau->uniform_slot != slot)
+   /* PAN_G2_ISEL bit 5: the two words may come from different slots of one page (the
+    * vendor compiler emits FCLAMP r, u0, u8; the page and the 64 bits in total are still
+    * checked by the caller). */
+   if (fau->uniform_slot != slot && !(pan_g2_isel() & 32))
       return false;
 
    if (!can_use_two_fau_indices(op)) {
@@ -122,6 +125,11 @@ valid_src(struct fau_state *fau, unsigned fau_page, bi_index src,
    if (src.value & BIR_FAU_IMMEDIATE) {
       /* There are no small constant restrictions in message instructions */
       if (can_use_two_fau_indices(op))
+         return true;
+      /* PAN_G2_ISEL bit 4: the constant zero does not count against the 64 bits (the
+       * vendor compiler emits AND r, k, 0, u0 and CSEL r, u4, 0, k, r). */
+      if ((pan_g2_isel() & 16) && src.value == (BIR_FAU_IMMEDIATE | 0) &&
+          src.offset == 0)
          return true;
       /* Otherwise we just need to ensure that we don't access more than a
        * total of 64 bits of distinct FAU+small constant values */
@@ -187,6 +195,131 @@ va_repair_fau(bi_builder *b, bi_instr *I)
           * state, there is no need to call valid_src again.
           */
          fau = push;
+      }
+   }
+}
+
+/* PAN_G2_ISEL bit 2. va_repair_fau() puts a move in front of every instruction that reads
+ * two uniform slots. A shader that tests one flag word against several masks then pays a
+ * move per test. Count, for each uniform word, the instructions it clashes in; a word with
+ * two or more is moved to a register once, at the end of the entry block, and those
+ * instructions read the register. Run after constants are lowered and before the repair,
+ * which still handles what is left. */
+#define VA_SHARE_MAX 4
+
+struct va_shared_word {
+   bi_index fau;
+   bi_index reg;
+   unsigned clashes;
+};
+
+static bool
+va_can_share_src(const bi_instr *I, unsigned s)
+{
+   bi_index src = I->src[s];
+
+   return src.type == BI_INDEX_FAU && (src.value & BIR_FAU_UNIFORM) &&
+          !(src.value & BIR_FAU_IMMEDIATE) &&
+          s >= valhall_opcodes[I->op].nr_staging_srcs &&
+          s < valhall_opcodes[I->op].nr_srcs &&
+          va_src_info(I->op, s).size == VA_SIZE_32;
+}
+
+/* The top of the entry block, below the instructions that read the registers the shader
+ * starts with: those must stay first. */
+static bi_cursor
+va_after_preloads(bi_block *entry)
+{
+   bi_instr *last = NULL;
+
+   bi_foreach_instr_in_block(entry, I) {
+      bool preload = false;
+
+      bi_foreach_src(I, s)
+         preload |= I->src[s].type == BI_INDEX_REGISTER;
+      if (!preload)
+         break;
+      last = I;
+   }
+
+   return last ? bi_after_instr(last) : bi_before_block(entry);
+}
+
+void
+va_share_fau(bi_context *ctx)
+{
+   struct va_shared_word words[32];
+   unsigned nr_words = 0;
+
+   bi_foreach_instr_global(ctx, I) {
+      if (I->op == BI_OPCODE_PHI || va_validate_fau(I))
+         continue;
+
+      bi_foreach_src(I, s) {
+         if (!va_can_share_src(I, s))
+            continue;
+
+         /* Once per instruction */
+         bool seen = false;
+         for (unsigned t = 0; t < s; t++)
+            seen |= va_can_share_src(I, t) &&
+                    bi_is_word_equiv(I->src[t], I->src[s]);
+         if (seen)
+            continue;
+
+         unsigned w;
+         for (w = 0; w < nr_words; w++) {
+            if (bi_is_word_equiv(words[w].fau, I->src[s]))
+               break;
+         }
+         if (w == ARRAY_SIZE(words))
+            continue;
+         if (w == nr_words)
+            words[nr_words++] = (struct va_shared_word){
+               .fau = bi_strip_index(I->src[s]), .reg = bi_null()};
+         words[w].clashes++;
+      }
+   }
+
+   /* The most shared words first, a few at most: each one holds a register for the whole
+    * shader. */
+   unsigned picked[VA_SHARE_MAX], nr_picked = 0;
+   while (nr_picked < VA_SHARE_MAX) {
+      int best = -1;
+      for (unsigned w = 0; w < nr_words; w++) {
+         if (words[w].clashes >= 2 &&
+             (best < 0 || words[w].clashes > words[best].clashes))
+            best = w;
+      }
+      if (best < 0)
+         break;
+      picked[nr_picked++] = best;
+      words[best].clashes = 0;
+   }
+   if (!nr_picked)
+      return;
+
+   bi_block *entry = bi_entry_block(ctx);
+
+   bi_foreach_instr_global_safe(ctx, I) {
+      if (I->op == BI_OPCODE_PHI)
+         continue;
+
+      /* One word at a time, the most shared first, until the instruction is fine */
+      for (unsigned p = 0; p < nr_picked && !va_validate_fau(I); p++) {
+         struct va_shared_word *word = &words[picked[p]];
+
+         bi_foreach_src(I, s) {
+            if (!va_can_share_src(I, s) ||
+                !bi_is_word_equiv(I->src[s], word->fau))
+               continue;
+
+            if (bi_is_null(word->reg)) {
+               bi_builder b = bi_init_builder(ctx, va_after_preloads(entry));
+               word->reg = bi_mov_i32(&b, word->fau);
+            }
+            bi_replace_src(I, s, word->reg);
+         }
       }
    }
 }

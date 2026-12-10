@@ -1371,6 +1371,14 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
             if (!va_v15_encode_from_valhall(hex, &encoded))
                invalid_instruction(I, "v15 encoding stage=%u word=%016" PRIx64,
                                    ctx->stage, hex);
+            /* FCLAMP.f32 is the three-source compare with other opcode fields: data type
+             * (bit 30) f32 and opcode2 (bits 31-32) FCLAMP in place of the compare's data
+             * type, opcode1 (bits 51-52) MINMAX3. The compare was built with eq and i1,
+             * which leave sem, neg2, abs2 and widen2 at their defaults. */
+            if (I->op == BI_OPCODE_FCMP_OR_F32 && I->fclamp) {
+               encoded &= ~(UINT64_C(7) << 30);
+               encoded |= (UINT64_C(2) << 30) | (UINT64_C(3) << 51);
+            }
             hex = encoded;
          }
          util_dynarray_append(emission, hex);

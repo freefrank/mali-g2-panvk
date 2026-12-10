@@ -367,6 +367,28 @@ va_lower_constants(bi_context *ctx, bi_instr *I, struct hash_table_u64 *counts, 
 
    va_pair_constants(ctx, I, counts, min_fau_count, pair_budget);
 
+   /* PAN_G2_ISEL bit 10. Only the first source of AND can be widened from a byte or a half
+    * of a table constant, which is how the vendor compiler writes a small mask
+    * (AND r, #3.b3, #0, x). Put the mask there when it is in the table that way and not
+    * as a whole word. Values with the top bit of the byte or half set are left alone: the
+    * extension is not known to be unsigned. */
+   if (ctx->arch >= 15 && (pan_g2_isel() & 1024) &&
+       I->op == BI_OPCODE_LSHIFT_AND_I32 && I->src[1].type == BI_INDEX_CONSTANT &&
+       I->src[0].type != BI_INDEX_CONSTANT && I->src[0].type != BI_INDEX_FAU &&
+       I->src[0].swizzle == BI_SWIZZLE_H01 && !I->src[0].neg && !I->src[1].neg &&
+       I->src[1].swizzle == BI_SWIZZLE_H01 && I->src[2].type == BI_INDEX_CONSTANT &&
+       va_resolve_swizzles(ctx, I, 2) == 0) {
+      uint32_t mask = I->src[1].value;
+      bool small = mask < 0x80 || (mask >= 0x100 && mask < 0x8000);
+
+      if (small && bi_is_null(va_lookup_constant(mask, va_src_info(I->op, 1), false)) &&
+          !bi_is_null(va_lookup_constant(mask, va_src_info(I->op, 0), false))) {
+         bi_index x = I->src[0];
+         I->src[0] = I->src[1];
+         I->src[1] = x;
+      }
+   }
+
    bi_foreach_src(I, s) {
       if (I->src[s].type == BI_INDEX_CONSTANT) {
          /* abs(#c) is pointless, but -#c occurs in transcendental sequences */

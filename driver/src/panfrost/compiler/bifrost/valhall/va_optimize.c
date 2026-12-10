@@ -297,8 +297,32 @@ va_fuse_cmp(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
  * The compare result is nonzero when the comparison holds, whatever its result type, so the
  * select can do the comparison itself. Only when nothing else reads m. */
 static bool
+va_is_zero_test_csel(const bi_instr *I)
+{
+   return (I->op == BI_OPCODE_CSEL_U32 || I->op == BI_OPCODE_CSEL_I32) &&
+          (I->cmpf == BI_CMPF_EQ || I->cmpf == BI_CMPF_NE) &&
+          bi_is_ssa(I->src[0]) && I->src[0].swizzle == BI_SWIZZLE_H01 &&
+          bi_is_zero(I->src[1]) && !bi_is_equiv(I->src[2], I->src[0]) &&
+          !bi_is_equiv(I->src[3], I->src[0]);
+}
+
+/* PAN_G2_ISEL bit 1: the values read by anything but a select testing them against zero. */
+static void
+va_mark_other_uses(bi_context *ctx, BITSET_WORD *other)
+{
+   bi_foreach_instr_global(ctx, I) {
+      bool sel = va_is_zero_test_csel(I);
+
+      bi_foreach_ssa_src(I, s) {
+         if (!sel || s != 0)
+            BITSET_SET(other, I->src[s].value);
+      }
+   }
+}
+
+static bool
 va_fuse_cmp_csel(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
-                 bi_instr *I)
+                 const BITSET_WORD *other, bi_instr *I)
 {
    if (!pan_g2_fuse_csel())
       return false;
@@ -312,8 +336,24 @@ va_fuse_cmp_csel(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
       return false;
 
    bi_instr *cmp = lut[I->src[0].value];
-   if (!cmp || cmp == I || BITSET_TEST(multiple, I->src[0].value))
+   if (!cmp || cmp == I)
       return false;
+
+   /* A compare with several uses is folded into each of them when they all are such selects
+    * (PAN_G2_ISEL bit 1) and it reads only registers and zero: every select then reads the
+    * compare's sources, and a uniform among them would cost each select a move. The compare
+    * goes away with the last of them, in DCE. */
+   const bool shared = BITSET_TEST(multiple, I->src[0].value);
+   if (shared) {
+      if (!(pan_g2_isel() & 2) || ctx->arch < 15 ||
+          BITSET_TEST(other, I->src[0].value))
+         return false;
+
+      for (unsigned s = 0; s < 2; s++) {
+         if (!bi_is_ssa(cmp->src[s]) && !bi_is_zero(cmp->src[s]))
+            return false;
+      }
+   }
    if (bi_is_equiv(I->src[2], I->src[0]) || bi_is_equiv(I->src[3], I->src[0]))
       return false;
 
@@ -353,9 +393,11 @@ va_fuse_cmp_csel(bi_context *ctx, bi_instr **lut, const BITSET_WORD *multiple,
                                    if_true, if_false, cmp->cmpf);
    bi_set_opcode(csel, op);
 
-   lut[cmp->dest[0].value] = NULL;
    lut[csel->dest[0].value] = csel;
-   bi_remove_instruction(cmp);
+   if (!shared) {
+      lut[cmp->dest[0].value] = NULL;
+      bi_remove_instruction(cmp);
+   }
    bi_remove_instruction(I);
    return true;
 }
@@ -432,9 +474,12 @@ va_optimize_forward(bi_context *ctx)
       bi_instr **lut = rzalloc_array(ctx, bi_instr *, count);
       bi_instr **uses = rzalloc_array(ctx, bi_instr *, count);
       BITSET_WORD *multiple = BITSET_RZALLOC(ctx, count);
+      BITSET_WORD *other = BITSET_RZALLOC(ctx, count);
 
-      if (!lut || !uses || !multiple)
+      if (!lut || !uses || !multiple || !other)
          goto out;
+
+      va_mark_other_uses(ctx, other);
 
       /* Record usage across blocks */
       bi_foreach_block(ctx, block) {
@@ -451,7 +496,7 @@ va_optimize_forward(bi_context *ctx)
 
       bi_foreach_instr_global_safe(ctx, I) {
          progress |= va_propagate_replicate_wide(ctx, lut, I);
-         if (va_fuse_cmp_csel(ctx, lut, multiple, I)) {
+         if (va_fuse_cmp_csel(ctx, lut, multiple, other, I)) {
             progress = true;
             continue;
          }
@@ -462,7 +507,98 @@ va_optimize_forward(bi_context *ctx)
       ralloc_free(uses);
       ralloc_free(lut);
       ralloc_free(multiple);
+      ralloc_free(other);
    } while (progress);
+}
+
+/* PAN_G2_ISEL bit 8. v15 has FCLAMP(x, lo, hi), which the vendor compiler uses for clamp():
+ * fuse FMIN(FMAX(x, lo), hi) into it. The IR has no opcode for it; it is carried as an
+ * FCMP_OR.f32 with the fclamp flag (same sources, same unit, same encoding layout) and
+ * va_pack_instr()'s caller rewrites the two opcode fields. Runs after every pass that looks
+ * at what a compare computes. */
+static void
+va_fuse_fclamp(bi_context *ctx)
+{
+   unsigned count = ctx->ssa_alloc;
+   bi_instr **lut = rzalloc_array(ctx, bi_instr *, count);
+   bi_instr **uses = rzalloc_array(ctx, bi_instr *, count);
+   BITSET_WORD *multiple = BITSET_RZALLOC(ctx, count);
+   const struct va_opcode_info info = valhall_opcodes[BI_OPCODE_FCMP_OR_F32];
+
+   if (!lut || !uses || !multiple)
+      goto out;
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_dest(I, d)
+         lut[I->dest[d].value] = I;
+      bi_foreach_ssa_src(I, s)
+         bi_record_use(uses, multiple, I, s);
+   }
+
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block_safe(block, I) {
+         if (I->op != BI_OPCODE_FMIN_F32 || I->sem != BI_SEM_NAN_SUPPRESS ||
+             I->dest_mod)
+            continue;
+
+         for (unsigned s = 0; s < 2; s++) {
+            bi_index t = I->src[s], hi = I->src[1 - s];
+
+            if (!bi_is_ssa(t) || t.swizzle != BI_SWIZZLE_H01 || t.abs || t.neg ||
+                hi.swizzle != BI_SWIZZLE_H01 || hi.abs || hi.neg ||
+                BITSET_TEST(multiple, t.value))
+               continue;
+
+            bi_instr *max = lut[t.value];
+            if (!max || max->op != BI_OPCODE_FMAX_F32 ||
+                max->sem != BI_SEM_NAN_SUPPRESS || max->dest_mod)
+               continue;
+
+            /* Same block: the sources of the FMAX are then live here anyway */
+            bool local = false;
+            bi_foreach_instr_in_block(block, J) {
+               if (J == I)
+                  break;
+               local |= J == max;
+            }
+            if (!local)
+               continue;
+
+            /* The value being clamped first, as the vendor compiler has it */
+            bi_index x = max->src[0], lo = max->src[1];
+            if (!bi_is_ssa(x) && bi_is_ssa(lo)) {
+               x = max->src[1];
+               lo = max->src[0];
+            }
+
+            bool ok = true;
+            bi_index srcs[2] = {x, lo};
+            for (unsigned i = 0; i < 2; i++) {
+               if ((srcs[i].abs || srcs[i].neg) && !info.srcs[i].absneg)
+                  ok = false;
+               if (srcs[i].swizzle != BI_SWIZZLE_H01 && !info.srcs[i].widen)
+                  ok = false;
+            }
+            if (!ok)
+               continue;
+
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+            bi_instr *clamp = bi_fcmp_or_f32_to(&b, I->dest[0], x, lo, hi,
+                                                BI_CMPF_EQ, BI_RESULT_TYPE_I1);
+            clamp->fclamp = true;
+            lut[I->dest[0].value] = clamp;
+            lut[t.value] = NULL;
+            bi_remove_instruction(max);
+            bi_remove_instruction(I);
+            break;
+         }
+      }
+   }
+
+out:
+   ralloc_free(uses);
+   ralloc_free(lut);
+   ralloc_free(multiple);
 }
 
 void
@@ -473,4 +609,7 @@ va_optimize(bi_context *ctx)
    }
 
    va_optimize_forward(ctx);
+
+   if (ctx->arch >= 15 && (pan_g2_isel() & 256))
+      va_fuse_fclamp(ctx);
 }

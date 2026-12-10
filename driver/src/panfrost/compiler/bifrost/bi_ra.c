@@ -38,6 +38,11 @@ struct lcra_state {
     * delta, so that the move between them becomes a self-move. NULL when
     * there are none. */
    unsigned *hint_start;
+   bool hint_affinity;
+
+   /* PAN_G2_ISEL bit 9: the register each node should get so that the value it feeds, down
+    * to a fixed register, never has to be moved; -1 for none. */
+   int8_t *pref;
    struct lcra_hint {
       unsigned partner;
       signed delta;
@@ -77,6 +82,7 @@ lcra_free(struct lcra_state *l)
    free(l->solutions);
    free(l->hint_start);
    free(l->hints);
+   free(l->pref);
    free(l);
 }
 
@@ -201,6 +207,27 @@ lcra_solve_hinted(struct lcra_state *l, unsigned node)
       }
    }
 
+   /* PAN_G2_ISEL bit 6: nothing around this node has a register yet. Take the first
+    * register its partner could follow: the low word of an address pair then starts on an
+    * even register, and the pair (allocated later, it must be aligned) lands on it instead
+    * of needing a move. */
+   if (l->hint_affinity) {
+      for (unsigned h = l->hint_start[node]; h < l->hint_start[node + 1]; ++h) {
+         unsigned p = l->hints[h].partner;
+         if (l->solutions[p] != ~0 || l->affinity[p] == l->affinity[node])
+            continue;
+
+         u_foreach_bit64(r, l->affinity[node]) {
+            signed preg = (signed)r - l->hints[h].delta;
+            if (preg < 0 || preg >= 64 ||
+                !(l->affinity[p] & BITFIELD64_BIT(preg)))
+               continue;
+            if (lcra_try_hint(l, node, r))
+               return true;
+         }
+      }
+   }
+
    return false;
 }
 
@@ -211,6 +238,10 @@ lcra_solve(struct lcra_state *l, bool hinted)
       if (l->solutions[step] != ~0)
          continue;
       if (l->affinity[step] == 0)
+         continue;
+
+      if (hinted && l->pref && l->pref[step] >= 0 &&
+          lcra_try_hint(l, step, l->pref[step]))
          continue;
 
       if (hinted && l->hint_start && lcra_solve_hinted(l, step))
@@ -653,6 +684,8 @@ bi_allocate_registers(bi_context *ctx, bool *success, unsigned reg_limit)
       }
    }
 
+   l->hint_affinity = ctx->arch >= 15 && (pan_g2_isel() & 64);
+
    if (hint_count) {
       for (unsigned i = 2; i < l->node_count + 2; ++i)
          l->hint_start[i] += l->hint_start[i - 1];
@@ -678,16 +711,73 @@ bi_allocate_registers(bi_context *ctx, bool *success, unsigned reg_limit)
       l->hint_start = NULL;
    }
 
+   /* PAN_G2_ISEL bit 9. A value that ends in a fixed register (the colour a BLEND reads,
+    * a staging register) usually gets there through a chain of instructions that each
+    * replace it: FCLAMP, CSEL, a copy into the vector. Walk backwards from the fixed
+    * register and ask for the same register all along the chain, so that it is free when
+    * the next link is written and the final copy is a self-move. */
+   if (hinted && ctx->arch >= 15 && (pan_g2_isel() & 512)) {
+      l->pref = malloc(l->node_count);
+      memset(l->pref, -1, l->node_count);
+
+      for (unsigned i = 0; i < l->node_count; ++i) {
+         if (l->solutions[i] != ~0)
+            l->pref[i] = l->solutions[i];
+      }
+
+      bi_foreach_instr_global_rev(ctx, I) {
+         if (I->nr_dests < 1 || bi_is_null(I->dest[0]))
+            continue;
+
+         bi_index d = I->dest[0];
+         int p = l->pref[d.value];
+         if (p < 0)
+            continue;
+
+         if (I->op == BI_OPCODE_MOV_I32) {
+            bi_index src = I->src[0];
+            int q = p + (int)d.offset - (int)src.offset;
+
+            if (bi_is_ssa(src) && l->pref[src.value] < 0 && q >= 0 && q < 64)
+               l->pref[src.value] = q;
+            continue;
+         }
+
+         if (I->nr_dests != 1 || d.offset || bi_count_write_registers(I, 0) != 1)
+            continue;
+
+         /* Prefer a source that dies here: its register is free for the result */
+         for (unsigned pass = 0; pass < 2; pass++) {
+            bool done = false;
+
+            bi_foreach_ssa_src(I, s) {
+               bi_index src = I->src[s];
+
+               if (bi_is_staging_src(I, s) || src.offset ||
+                   bi_count_read_registers(I, s) != 1 ||
+                   l->pref[src.value] >= 0 || (pass == 0 && !src.kill_ssa))
+                  continue;
+
+               l->pref[src.value] = p;
+               done = true;
+               break;
+            }
+            if (done)
+               break;
+         }
+      }
+   }
+
    /* The hints only reorder the registers tried, but a different choice
     * can still pack worse. Never let them cost a register class or a spill:
     * fall back to the plain first-fit solve on failure. */
    unsigned *initial = NULL;
-   if (l->hint_start) {
+   if (l->hint_start || l->pref) {
       initial = malloc(l->node_count * sizeof(unsigned));
       memcpy(initial, l->solutions, l->node_count * sizeof(unsigned));
    }
 
-   *success = lcra_solve(l, l->hint_start != NULL);
+   *success = lcra_solve(l, l->hint_start != NULL || l->pref != NULL);
 
    if (!*success && initial) {
       memcpy(l->solutions, initial, l->node_count * sizeof(unsigned));

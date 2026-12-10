@@ -172,7 +172,8 @@ pan_g2_compiler_key(void)
 {
    /* The original CSEL boolean occupies bit 0. Keeping the array length and
     * other bits unchanged preserves cache keys when pair reuse is off. */
-   const uint32_t flags = pan_g2_fuse_csel() | (pan_g2_reuse_tex_pair() << 1);
+   const uint32_t flags = pan_g2_fuse_csel() | (pan_g2_reuse_tex_pair() << 1) |
+                          (pan_g2_isel() << 2);
 
    /* Every switch that changes generated code goes in here unclamped: the key feeds
     * pipelineCacheUUID and the disk cache, and a switch missing from it makes an A/B run

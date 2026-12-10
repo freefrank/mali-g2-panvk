@@ -978,6 +978,39 @@ bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
    bi_index addr_lo, addr_hi;
    bi_addr_split(b, &instr->src[0], &addr_lo, &addr_hi);
 
+   /* PAN_G2_ISEL bit 7: a pointer put together from two 32-bit words with a small constant
+    * added to the low one (Xenia/DXC RawBufferLoad(ptr + imm)) is read with the constant as
+    * the load's own offset. The two words are then usually a uniform pair the load reads
+    * directly, without an add and two moves. Like PAN_G2_BDA_PUSH this takes the add as not
+    * wrapping: the load adds the offset to all 64 bits. */
+   if (b->shader->arch >= 15 && (pan_g2_isel() & 128) && seg == BI_SEG_NONE &&
+       nir_src_bit_size(instr->src[0]) == 64) {
+      nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(instr->src[0].ssa, 0));
+
+      if (nir_scalar_is_alu(addr) &&
+          nir_scalar_alu_op(addr) == nir_op_pack_64_2x32_split) {
+         nir_scalar lo = nir_scalar_chase_alu_src(addr, 0);
+
+         if (nir_scalar_is_alu(lo) && nir_scalar_alu_op(lo) == nir_op_iadd) {
+            for (unsigned i = 0; i < 2; i++) {
+               nir_scalar c = nir_scalar_chase_alu_src(lo, i);
+               nir_scalar x = nir_scalar_chase_alu_src(lo, 1 - i);
+
+               bi_index xi = bi_get_index(x.def->index);
+
+               if (nir_scalar_is_const(c) && nir_scalar_as_uint(c) < 0x8000 &&
+                   (x.def->num_components == 1 ||
+                    _mesa_hash_table_u64_search(b->shader->allocated_vec,
+                                                bi_index_to_key(xi)))) {
+                  offset = nir_scalar_as_uint(c);
+                  addr_lo = bi_extract(b, xi, x.comp);
+                  break;
+               }
+            }
+         }
+      }
+   }
+
    bi_handle_segment(b, &addr_lo, &addr_hi, seg, &offset);
 
    bi_instr *I = bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
@@ -3638,9 +3671,32 @@ emit_if(bi_context *ctx, nir_if *nif)
 
    /* Speculatively emit the branch, but we can't fill it in until later */
    bi_builder _b = bi_init_builder(ctx, bi_after_block(ctx->current_block));
-   bi_instr *then_branch =
-      bi_branchz_i16(&_b, bi_half(bi_src_index(&nif->condition), false),
-                     bi_zero(), BI_CMPF_EQ);
+   bi_index cond = bi_half(bi_src_index(&nif->condition), false);
+   enum bi_cmpf cmpf = BI_CMPF_EQ;
+
+   /* PAN_G2_ISEL bit 0: the branch can test all 32 bits of a word, so a condition that only
+    * compares a word with zero needs no compare. The compare is left for DCE. */
+   nir_instr *def = nir_def_instr(nif->condition.ssa);
+   if (ctx->arch >= 15 && (pan_g2_isel() & 1) &&
+       def->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(def);
+
+      if ((alu->op == nir_op_ine_pan || alu->op == nir_op_ieq_pan) &&
+          alu->def.num_components == 1 &&
+          nir_src_bit_size(alu->src[0].src) == 32) {
+         for (unsigned s = 0; s < 2; s++) {
+            if (nir_src_is_const(alu->src[s].src) &&
+                nir_src_comp_as_uint(alu->src[s].src,
+                                     alu->src[s].swizzle[0]) == 0) {
+               cond = bi_alu_src_index(&_b, alu->src[1 - s], 1);
+               cmpf = alu->op == nir_op_ine_pan ? BI_CMPF_EQ : BI_CMPF_NE;
+               break;
+            }
+         }
+      }
+   }
+
+   bi_instr *then_branch = bi_branchz_i16(&_b, cond, bi_zero(), cmpf);
 
    /* Emit the two subblocks. */
    bi_block *then_block = emit_cf_list(ctx, &nif->then_list);
@@ -4257,6 +4313,37 @@ pan_g2_fuse_csel(void)
    return debug_get_option_g2_fuse_csel();
 }
 
+/* PAN_G2_ISEL (default 0), v15 instruction selection around tests of uniform flag words, which
+ * end every shader Lost Odyssey translates:
+ *   bit 0: an if on (x != 0) or (x == 0) branches on x itself, without the compare.
+ *   bit 1: a compare read only by selects is folded into each of them (PAN_G2_FUSE_CSEL only
+ *          does it for a compare with one use).
+ *   bit 2: a uniform word that clashes with another uniform in two or more instructions is
+ *          moved to a register once, at the top, instead of a move in front of each of them.
+ *   bit 3: PAN_G2_UNIFORM_IF counts each value an if selects as two instructions, so an if
+ *          that only picks between four values stays a branch.
+ *   bit 4: the constant zero does not count against the 64 bits of uniforms and constants
+ *          an instruction may read.
+ *   bit 5: the two uniform words of an instruction may come from different 64-bit slots of
+ *          one page. Both are what the vendor compiler emits; each saves a move.
+ *   bit 6: register allocation puts a value that is only copied into an aligned register
+ *          pair (the low word of an address) where the pair can start, saving the copy.
+ *   bit 7: a load through a pointer whose low word has a constant added uses the constant
+ *          as the load's offset.
+ *   bit 8: FMIN(FMAX(x, lo), hi) becomes one FCLAMP.
+ *   bit 9: register allocation asks for the final register (the colour of a BLEND, a
+ *          staging register) all along the chain of instructions that lead to it.
+ *   bit 10: AND with a small constant mask takes the mask as a byte or half of a table
+ *           constant in its first source, in place of a MOV of the mask.
+ */
+DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 0)
+
+unsigned
+pan_g2_isel(void)
+{
+   return debug_get_option_g2_isel();
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(g2_reuse_tex_pair, "PAN_G2_REUSE_TEX_PAIR", false)
 
 bool
@@ -4489,6 +4576,9 @@ bi_compile_variant_nir(nir_shader *nir,
             ? pan_fau_available(ctx->info.fau) - const_amount
             : 0;
 
+      /* PAN_G2_ISEL bit 2 needs every instruction lowered before the first repair */
+      const bool share_fau = ctx->arch >= 15 && (pan_g2_isel() & 4);
+
       bi_foreach_instr_global_safe(ctx, I) {
          /* Phis become single moves so shouldn't be affected */
          if (I->op == BI_OPCODE_PHI)
@@ -4496,8 +4586,22 @@ bi_compile_variant_nir(nir_shader *nir,
 
          va_lower_constants(ctx, I, const_hist, min_count_for_fau, &pair_budget);
 
-         bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
-         va_repair_fau(&b, I);
+         if (!share_fau) {
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+            va_repair_fau(&b, I);
+         }
+      }
+
+      if (share_fau) {
+         va_share_fau(ctx);
+
+         bi_foreach_instr_global_safe(ctx, I) {
+            if (I->op == BI_OPCODE_PHI)
+               continue;
+
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+            va_repair_fau(&b, I);
+         }
       }
 
       _mesa_hash_table_u64_destroy(const_hist);
