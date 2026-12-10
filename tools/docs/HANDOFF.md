@@ -1384,6 +1384,24 @@ exp84，交替两轮，预热到 `building=0`；i = 开关栈加 `ISEL=255` 加 
 - 合成测试（`work/lor-zsg92/`）：模板 NOTEQUAL / REPLACE、每 pass 多层全屏，标志为 0、标志为 1 且真的 discard、同一 pass 内标志翻转，开关 0 / 1 / 2 图像相同；把所有 draw 强制成不 discard 的反向对照会让后两种出错。CPU 字的路径用一个 push constant 守卫的 shader 测过，和 lavapipe 逐字节相同。
 - 第一版每个有守卫的 draw 都在命令流里选一次（每帧约 290 次），`ITER_TILER_ACTIVE` +0.63 M；测量开关那两轮是 −0.06 M，所以这是命令流选择的代价。1 档只在 kill / update 不同的 draw 上选。
 
+**`PANVK_G2_ZS_GUARD` 游戏内对照**（exp96，开关栈 i，同一存档，基线 / 1 档 / 2 档交替两轮，6 份计数器都有效，`building=0`，979 MHz，DDR 9600；按 SurfaceFlinger 帧数归一，M / 帧，第 1 轮 / 第 2 轮；原始文件 `work/lor-zsg92/r96/`）
+
+| 计数器 | 1 档 − 基线 | 2 档 − 基线 |
+| --- | ---: | ---: |
+| `GPU_ACTIVE` | −0.792 / −0.797 | −0.566 / −0.938 |
+| `ITER_FRAG_ACTIVE` | −0.809 / −0.813 | −0.821 / −0.813 |
+| `ITER_TILER_ACTIVE` | +0.539 / +0.512 | +0.674 / +0.682 |
+| `MCU_ACTIVE` | +0.010 / +0.005 | +0.218 / −0.165 |
+| `CSHWIF0_WAIT_BLOCKED` | −2.004 / −1.057 | −0.827 / −0.866 |
+| `FRAG_SHADER_THREADS` | −1.366 / −1.401 | −1.323 / −1.474 |
+
+- 2 档的两对帧率档位不同（35.8 对 41.0、42.3 对 35.6 fps），它的 `GPU_ACTIVE` 和 MCU 两行不可靠；1 档两对帧率一致。
+- 每帧命令流选择次数（logcat 直方图）：1 档约 76 次（有守卫 draw 的 19%），其余约 316 个只有覆盖率标志不同、不发指令；2 档约 413 次。CPU 判定的那条路径在 LOR 里从不出现，守卫字都是 BDA 提升的字。
+- 1 档比 2 档少 5–6 倍选择，tiler 的增量却还剩约 75%，所以它不随选择次数走；测量开关（只动 10 个投影 draw）是 −0.06 M。原因没定，待测的猜想：不 discard 的那套状态同时把 `DCD2` 的 `hsr_update_operation` 从 LATE 变成 EARLY，1 档下每帧另有约 66 个写深度的 draw 走了这套状态。这约 66 个 draw 是哪些 shader 还没查。
+- profile（每个配置一对）：各二进制每 draw 的通过采样数相对基线在 ±3.4% 内、1 档和 2 档符号相反，`f6a2f615` +0.15% / +0.18%，每帧总数 86.00 / 86.00 / 85.95 M。前一轮看到的 −2% 到 −3.6% 没有重现。
+- 逐 draw 日志：10 个投影 draw 在标志为 0 时是 kill 0 / update 0（否则 0 / 3），ztest 关，模板 NOT_EQUAL / REPLACE、ref 0；夹在中间的是没有 FS 的模板 draw（ALWAYS，zfail INCR_WRAP 的 4 个，ALWAYS / REPLACE ref 1 的 18 个）。
+- exp92 那轮 LOR 在 74 秒退出不是驱动问题：当时有一次上滑手势把桌面切到前台，游戏正常收到退出请求，没有 tombstone。
+
 **MCU 探针（`work/mcu-probe2.sh`，exp80，64×64、每帧 400 个 pass）**：每个 pass 的周期按 `ITER_TILER_JOB_COMPLETED` 归一（`ITER_FRAG_JOB_COMPLETED` 在我们这边是它的一半，不能用）。
 
 | 每个 pass | 原厂 | 我们 | 我们加 `BDA_PUSH=5` |
