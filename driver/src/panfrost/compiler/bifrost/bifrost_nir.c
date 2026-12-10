@@ -1563,6 +1563,19 @@ bifrost_nir_lower_vs_atomics(nir_shader *shader)
  *
  * It needs to be followed by other passes for cleaning up.
  */
+/* PAN_G2_IDVS_SPEC=1 (default 0): specialise every block of the three copies of a unified IDVS
+ * shader, not just the first one. The loop below only visited the first block of each copy, so in
+ * a vertex shader with control flow the load_shader_output_pan that guards the output stores (it
+ * sits in the last block) stayed a run-time test and each copy kept the whole shader alive: the
+ * position copy also computed every varying, the varying copy also the position. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_idvs_spec, "PAN_G2_IDVS_SPEC", 0)
+
+unsigned
+pan_g2_idvs_spec(void)
+{
+   return debug_get_option_g2_idvs_spec();
+}
+
 static bool
 bifrost_make_unified_idvs_shader(nir_shader *nir)
 {
@@ -1580,6 +1593,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
    nir_def *shader_output = nir_load_shader_output_pan(b);
 
    nir_block *out_blocks[VA_SHADER_OUTPUT_COUNT] = {NULL};
+   nir_if *out_ifs[VA_SHADER_OUTPUT_COUNT] = {NULL};
 
    for (enum va_shader_output out = 0; out < VA_SHADER_OUTPUT_COUNT; ++out) {
       nir_def *cond =
@@ -1590,6 +1604,7 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
       nir_pop_if(b, NULL);
 
       out_blocks[out] = nir_if_first_then_block(nif);
+      out_ifs[out] = nif;
    }
 
    /* After messing around with the CFG, reindex blocks. */
@@ -1603,7 +1618,12 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
       nir_block *out_block = out_blocks[out];
       assert(out_block);
 
-      nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node) {
+      /* A block node only spans itself; the copy is the whole then-list of its if (the else
+       * side is empty). */
+      nir_cf_node *copy = pan_g2_idvs_spec() ? &out_ifs[out]->cf_node
+                                              : &out_block->cf_node;
+
+      nir_foreach_block_in_cf_node_safe(block, copy) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type != nir_instr_type_intrinsic)
                continue;

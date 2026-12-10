@@ -1008,6 +1008,25 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
   `ISEL=255` 是 GPU_ACTIVE −1.4%（−0.23 M），发射 −36 M 次。同样六个开关，exp79 比 exp77（17.31–17.40）低约 0.47 M，就是上面屏障加宽收窄拿回来的。按这个斜率，剩下的 100 M 次发射差最多值 0.8 M，而差距还有 2.3 M，所以后面不再单独追片元尾段。
 - 链脚本里又写了一次 `grep "a\|b"`（toybox 不认，见 2.29），`chain-isel79.sh` 第 17 行那道检查无效，这次靠人工看日志补上。以后一律 `grep -E`。
 
+### 2.40 2026-12-10 顶点 shader 的三份 IDVS 拷贝没有被专门化；`PAN_G2_IDVS_SPEC`（默认 0）
+
+- **现象**：DDR 锁频下顶点侧 `COMPUTE_ACTIVE` 我们 28–31 M、原厂 11.7 M（2.4–2.7 倍），`LS_MEM_WRITE_SHORT` 1.92 对 0.54 M，`LSU_ACTIVE` 1.5 对 0.43 M，`PRIMASSY_POS_SHADER_WAIT` 2.7 对 0.9 M。`EXEC_CORE_ACTIVE` 的差（211 对 178 M）里有一半量级是它。顶点 warp 只有片元的 0.3%，但 `work/lorbin25u` 里 376 个顶点二进制平均 3400 条指令。
+- **原因**（`bifrost_nir.c` 的 `bifrost_make_unified_idvs_shader`）：v12 以上把顶点 shader 做成一份“统一 IDVS”程序，整个 shader 克隆三份，分别套在 `shader_output & POSITION / ATTRIB / VARY` 的 if 里，再把每份里的 `load_shader_output_pan` 换成对应的常量，让常量折叠删掉别的输出。换常量的循环写的是 `nir_foreach_block_in_cf_node_safe(block, &out_block->cf_node)`，`out_block` 是 then 分支的第一个基本块，块节点只包含它自己，所以**只有第一个块里的读取被替换**。`pan_nir_lower_vs_outputs` 把这次读取和输出的 store 放在函数末尾；shader 只要有控制流（LOR 的顶点 shader 都有，`UNIFORM_IF` 留下的分支、循环），末尾就不在第一个块里，三份拷贝全都保留整个 shader，输出的 store 变成运行时判断。结果是位置那一遍把所有 varying 也算一遍，点大小那份再算一遍，varying 那一遍把位置也算一遍。单块的顶点 shader（`vulkan_tiles`、回归用例）不受影响，所以合成用例一直看不出来。
+  - 证据：`lorbin25u/0-9ed77ae3.bin` 里三份拷贝各 451–475 条，每份都有全部 `LOAD` 和全部 17 个 `STORE`，位置拷贝里还留着 `AND u232`（shader output 字）加 `BRANCH`。
+- **`PAN_G2_IDVS_SPEC=1`**（`debug.mesa.pan.g2.idvs.spec`，默认 0，进编译器缓存 key 的 flags 位 16）：替换改成遍历整个 if。关着时二进制逐字节不变。
+- **主机回放**（`work/isel/vs.sh`，`work/vsdump` 的 64 个 LOR 顶点 NIR dump，都是原来会溢出到栈的，开关栈加 `ISEL=255`）：
+
+  | | 关 | 开 |
+  | --- | ---: | ---: |
+  | 指令数 | 152654 | 66242（−57%） |
+  | CVT | 76851 | 31048 |
+  | LOAD / STORE 消息 | 23476 | 8120 |
+  | 代码字节 | 2455296 | 1071872 |
+  | 有栈溢出的 shader | 28 | 5 |
+
+  `vs-1` 开了以后：位置拷贝 400 条，点大小拷贝 24 条，varying 拷贝 922 条（原来三份各约 1000 条）。
+- **实机正确性**（exp82，`work/chain-idvs82.sh`）：`fixtures/fsrun_vsflow.vert/.frag`（位置、点大小、16 个 varying 都出自次数随顶点变的循环；片元给每个 varying 不同的权重，alpha 写深度）在 64×64 和 320×200、RGBA16F 和 RGBA8 下，默认、`IDVS_SPEC=1`、开关栈、开关栈加 `IDVS_SPEC`、再加 `ISEL=255`、`GCM_VN=6 UNIFORM_IF=2` 六种配置的 hash 相同；RGBA8 下和原厂相同（RGBA16F 下我们和原厂本来就差末位，和这个开关无关）。这个顶点 shader 的代码从 17936 字节降到 4880。单块的 `fsrun_vary16.vert` 不变。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
