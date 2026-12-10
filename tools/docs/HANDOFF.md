@@ -1058,6 +1058,22 @@ LOR 每个翻译出来的片元 shader 结尾都是同一段：按 uniform 选�
   顶点核心时间 −36%，varying 写入、LS 停顿、外部写停顿都大幅下降，tiler −0.6 M。片元 +0.07 M（两轮一样），GPU_ACTIVE 持平或略高。**2.22 的结论成立：顶点侧现在不在整帧的关键路径上。** tiler 和片元是并行的，`GPU_ITER_ACTIVE − ITER_FRAG_ACTIVE` 两边都只有 0.44–0.64 M。要降 GPU_ACTIVE 只有两处：片元迭代器的时间（14.6 对 12.9 M）和没有迭代器在跑的时间（`GPU_ACTIVE − GPU_ITER_ACTIVE`，1.5 对 0.76 M）。`LINK_VARY`、`VARY_NOFS` 维持默认关（没有收益；省下的外部写对整机带宽有没有好处没测）。
 - **exp82 两条链结束时 `am force-stop` 都卡住了**（`cmd activity force-stop` 不返回，游戏进程已经不在）。手工杀掉这条命令后链继续。之后的链脚本用 `timeout 30 am force-stop`。
 
+### 2.41 2026-12-10 CRC 目标把预载改成了每个 tile 都跑；`PANVK_G2_CRC_INTERSECT`（默认 0）；帧时间的三块
+
+- **GPU_ACTIVE 拆成三块**（exp82，开关栈加 `ISEL=255`，每帧 M，a92 / i92 对原厂 qv1）：
+
+  | 部分 | 算法 | 我们 | 原厂 | 差 |
+  | --- | --- | ---: | ---: | ---: |
+  | 片元迭代器在跑 | `ITER_FRAG_ACTIVE` | 14.5–14.6 | 12.93 | 1.6 |
+  | 只有 tiler 在跑 | `GPU_ITER_ACTIVE − ITER_FRAG_ACTIVE` | 0.44 | 0.64 | −0.2 |
+  | 没有迭代器在跑 | `GPU_ACTIVE − GPU_ITER_ACTIVE` | 1.5 | 0.76 | 0.75 |
+
+  以后判断一个改动看 `ITER_FRAG_ACTIVE` 和 `GPU_ITER_ACTIVE`，`MCU_ACTIVE` 每轮自己会摆 ±0.2 M。tiler 侧的改动（`IDVS_SPEC`、延迟 varying）进不了 GPU_ACTIVE，见 2.40。
+- **2.29 里“CRC 打开后读变多”的原因找到了**。`panvk_vX_cmd_draw.c` 的 `init_layer_fragment_state` 里 `force_clean_tile = ct.rts || ct.zs || ct.s || has_crc`，传给 `pan_fix_frame_shader_mode` 以后 INTERSECT 变成 ALWAYS、PREPASS_INTERSECT 变成 PREPASS_ALWAYS（TSIX-2033 的规避，针对的是 clean tile write）。也就是说只要目标带 CRC，`ZS_PRELOAD=1` 换来的 INTERSECT 就被改回去，颜色预载也在每个 tile 上跑。exp72 的计数器对得上（x01/x02 关 CRC，x11/x12 开，每帧 M）：`FRAG_QUADS_RAST` 54.7 → 63.7，`FRAG_LZS_TEST` 12.76 → 16.16，纹理过滤 60.9 → 67.0，`BEATS_RD_TEX` 45.4 → 49.3，L2 外部读 7.21 → 8.2；同时 L2 外部写 4.33 → 3.48、`BEATS_WR_TIB` 14.67 → 11.44（原厂 12.1）、`FRAG_TRANS_ELIM` 2.1 万 → 8.4 万（原厂 7.4 万）。写省下来了，读回去多花的更多。
+- **原厂的做法**（`work/vendor-snap/totkb-vendor-decoded.txt`，64×64 RGBA8 合成用例）：LOAD 的 FBD 是 `CRC Read/Write Enable: true`、`Empty Tile Read/Write: true`、`Pre Frame 1: Intersect`、`Color clean tile write enable: 0x0`；清屏的 FBD 是 CRC 加 clean tile write 0x1、pre-frame Never；不带 CRC 的 FBD 才用 `Pre Frame 1: Always`。规则是“没有任何缓冲要 clean tile write 时用 INTERSECT”。v11 以上 CRC 无效时靠 `crc_init` 种子（`patch_crc_init`，`cmd_invalidate_crc` 会换种子），不需要为 CRC 强制写干净 tile（`patch_crc_valid` 只在 v10）。
+- **`PANVK_G2_CRC_INTERSECT=1`**（`debug.mesa.panvk.g2.crc.intersect`，默认 0，`0ae2571`，exp83）：`force_clean_tile` 里去掉 `has_crc` 这一项，`ct.rts`、`ct.zs`、`ct.s` 照旧强制 ALWAYS。只有和 `PANVK_G2_AFBC_CRC=1`、`PANVK_G2_CRC_BPP=8` 一起开才有意义。预期上限约 0.45 M（写回省的那部分）。
+- **`tools/vulkan_teseq.c`**（`fixtures/teseq.frag`、`teseq_spv.h`，`fsrun-build.sh` 一起编）：同一个目标上连续 18 步，覆盖清屏后整屏画、LOAD 局部画、同内容重画、A→B→A、不画只 LOAD、`vkCmdClearColorImage` 后 LOAD、renderArea 小于目标、一个 command buffer 三个 pass。每步读回算哈希，自检（应相等的步相等、每轮和第 0 轮一致），格式 37 有 CPU 参考。`TESEQ_ROUNDS` 轮数，`TESEQ_DEPTH=1` 带 D32。用法 `vulkan_teseq <driver.so> <w> <h> [97|37]`。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
