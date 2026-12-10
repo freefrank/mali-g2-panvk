@@ -193,7 +193,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.30）
+## 2. 实验记录（2.1–2.31）
 
 每节先给结论。细节和原始数字见快照中同编号的章节。
 
@@ -816,7 +816,20 @@ GPU 979.2 MHz、DDR 锁最高档，以同场景每帧 31.6 万个三角形折算
 
 **与骁龙 8 Gen 3 的对照。** 用户提供的 3DMark Wild Life Extreme 分数约为 O3 12000、8 Gen 3 4600。按分数等于平均 fps 乘以 167 换算，约为 71.9 和 27.5 fps。2.61 倍描述的是这一 4K 测试场景，两台设备的驱动版本和测试模式仍待核实。[UL 计分公式](https://support.benchmarks.ul.com/support/solutions/articles/44002201775-how-is-the-3dmark-wild-life-extreme-score-calculated-)
 
-TOTK 提供了一个可直接验证的差异。上游代码注释记载，Adreno 750 在 720p 空岛场景关闭 GPU heap 约 15 fps，打开后为 27.6–30 fps。O3 已测路径每帧由 CPU 拷贝约 34 MB（2.4）。O3 的现有帧率来自标题或过场，跨平台游戏差距仍需同场对照。用相同游戏构建、存档位置、内部分辨率和输出分辨率，对比 8 Gen 3 实际使用的驱动、O3 原厂和 O3 PanVK，记录每帧 GPU 毫秒数、呈现间隔、CPU 拷贝量与耗时。[TOTK 上游 GPU heap 记录](https://github.com/mamcjr/TOTKDroid/blob/727915858666f3381a2cc244c5b077a0de4b86e9/runtime/nvn/vulkan/device.c#L2164-L2169)
+用户确认骁龙 8 Gen 3 的 TOTK 1080p 60 fps 使用 Turnip，同机高通原厂驱动达不到该帧率。另一组上游记录采用不同条件，Adreno 750 在 720p 空岛场景关闭 GPU heap 约 15 fps，打开后为 27.6–30 fps。O3 已测路径每帧由 CPU 拷贝约 34 MB（2.4）。O3 的现有帧率来自标题或过场，跨平台游戏差距仍需同场对照。用相同游戏构建、存档位置、内部分辨率和输出分辨率，在 8 Gen 3 同机比较高通原厂与 Turnip，在 O3 同机比较原厂与 PanVK，记录每帧 GPU 毫秒数、呈现间隔、CPU 拷贝量与耗时。[TOTK 上游 GPU heap 记录](https://github.com/mamcjr/TOTKDroid/blob/727915858666f3381a2cc244c5b077a0de4b86e9/runtime/nvn/vulkan/device.c#L2164-L2169)
+
+### 2.31 v15 BDA 常量预载合并相邻写入
+
+同一批 BDA 常量写向连续的 FAU 目标字时，用一条 `STORE_MULTIPLE` 合并写入，源地址和读取数量保持不变。`PAN_G2_BDA_PUSH` 仍默认关闭。2.19 记载的跨阶段可见性、条件分支提前读取和每个 draw 重复拷贝问题仍需处理。
+
+[离散 BDA 测试 shader](../fixtures/tiles_bda_sparse.frag) 从 12 个间距 32 字节的源地址读取 vec4，逐分量核对预填值。日志为 `globals=12 cand=12 promoted=12 words=48 runs=12`。测试在 64×64 目标上每帧绘制 1 个全屏 draw 和 256 个单像素 draw，GPU 锁 979.2 MHz，DDR 锁 9600 MHz。每轮取 61 帧的 GPU 时间戳中位数。
+
+| GPU 时间（µs） | 旧版 exp72（第 1、4、5、8 轮） | 仅含合并写入的候选版（第 2、3、6、7 轮） |
+| --- | --- | --- |
+| 各轮中位数 | 572.192、568.032、568.576、573.856 | 454.112、461.728、460.064、459.744 |
+| 四轮中位数 | 570.384 | 459.904 |
+
+八轮均为 `render_bad=0`，故意跳过数据填充时检出 8192 个像素不匹配。ASan/UBSan 模型另测了 1.5 万个场景。此次合并令该合成负载的 GPU 时间下降 19.4%。LOR 的 7.1%（2.28）来自旧版 BDA 开关对比，合并写入的游戏收益仍待实测。
 
 ## 3. 差距目前的结论
 

@@ -2321,13 +2321,24 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          /* Flush the batch: one wait for its loads, then the stores. */
          if (!run || reg + run->nwords > data_regs) {
             unsigned breg = 0;
-            for (uint32_t j = first; j < i; j++) {
-               const struct panvk_g2_promo_run *q = &shader->fau.promo[j];
+            for (uint32_t j = first; j < i;) {
+               const struct panvk_g2_promo_run *q = &shader->fau.promo[j++];
                if (!push[q->ptr_word])
                   continue;
-               cs_store(b, cs_scratch_reg_tuple(b, breg, q->nwords), dst,
-                        BITFIELD_MASK(q->nwords), q->fau_word * 4);
-               breg += q->nwords;
+
+               unsigned end_word = q->fau_word + q->nwords;
+               while (j < i && shader->fau.promo[j].fau_word == end_word &&
+                      push[shader->fau.promo[j].ptr_word])
+                  end_word += shader->fau.promo[j++].nwords;
+
+               for (unsigned word = q->fau_word; word < end_word;) {
+                  const unsigned count =
+                     MIN2(end_word - word, CS_MAX_REG_TUPLE_SIZE);
+                  cs_store(b, cs_scratch_reg_tuple(b, breg, count), dst,
+                           BITFIELD_MASK(count), word * 4);
+                  breg += count;
+                  word += count;
+               }
             }
             first = i;
             reg = 0;
