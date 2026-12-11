@@ -1777,6 +1777,28 @@ exp105 只改了 `PANVK_KBASE_MAX_INFLIGHT` 的默认值（1 → 2），md5 `647
 - 系统不对 TOTK 做逐帧调频：原厂驱动下 `user_freq` 也是 0，`gpufreq_top` 238 MHz。所以标志对它没有作用，也没有副作用：标志 0 是 14.51 / 14.66 fps，标志 1 是 14.55 / 14.59 fps，`skipped` 1–2，`dmesg` 0。
 - **新发现的差距**：同样不锁频，原厂 22.0–22.2 fps，我们 14.5–14.7 fps。普通调频器看到约 70% 的占用，把 GPU 留在 330–470 MHz。按三角形归一，我们的 `GPU_ACTIVE` 是原厂的 2.1 倍（20.0–20.7 对 9.3–9.5），`GPU_ITER_ACTIVE` 约 1.9 倍，`MCU_ACTIVE` 92 对 54–58 M/s。以前 TOTK 只在锁 979 MHz 下比过自己的两个版本（都顶在游戏约 30 fps 的上限上），没和原厂比过，所以一直没看到。这是下一个目标。
 
+- 按日志帧率换算成每帧（`sgtotk/ff-*-cnt.json`，我们四轮平均对原厂两轮平均，单位千）：
+
+  | 计数器 | 我们 | 原厂 | 比值 |
+  |---|---|---|---|
+  | `FRAG_QUADS_RAST` | 23 831 | 23 467 | 1.02（像素量相同） |
+  | `GPU_ACTIVE` | 18 444 | 10 248 | 1.80 |
+  | `ITER_FRAG_ACTIVE` | 10 641 | 6 422 | 1.66 |
+  | `ITER_TILER_ACTIVE` | 2 076 | 1 384 | 1.50 |
+  | `MCU_ACTIVE` | 6 362 | 2 541 | 2.50 |
+  | `EXEC_ISSUE_SLOT_ANY` | 182 869 | 112 953 | 1.62 |
+  | `EXEC_INSTR_CVT` | 30 555 | 12 807 | 2.39 |
+  | `EXEC_STARVE_ICACHE` | 12 959 | 6 024 | 2.15 |
+  | `ATTR_ISSUE` | 12 262 | 1 328 | 9.24 |
+  | `LS_MEM_READ_SHORT` | 12 258 | 1 983 | 6.18 |
+  | `BEATS_RD_LSC` / `BEATS_WR_LSC` | 4 026 / 4 206 | 1 316 / 1 163 | 3.06 / 3.62 |
+  | `BEATS_WR_TIB` | 8 517 | 5 197 | 1.64 |
+  | `CSHWIF0_WAIT_BLOCKED` | 10 923 | 412 | 26.5 |
+  | `FRAG_PRIM_RAST` | 79 | 166 | 0.47（原厂另有 `FRAG_PRIMITIVES_OUT_PRE_PASS` 62.5，我们是 0） |
+  | `FRAG_TRANS_ELIM` | 0 | 19 | — |
+
+  起点：属性单元消息多 9 倍、load/store 读多 6 倍、CVT 多 2.4 倍，都在片元侧；`CSHWIF0_WAIT_BLOCKED` 和 `MCU_ACTIVE` 是命令流里的等待。这些开关此前都是按 LOR 的 shader 调的，TOTK 的 shader 没有离线对过。注意这组数是在 330–470 MHz 下采的，锁 979 MHz 下原厂的每帧周期还没有。
+
 **决定：默认值改成 1**（exp110，我自己定的）。依据是上面同一驱动的通知栏对照、190 秒长跑、内核追踪，以及 TOTK 上没有变化。改回去：`setprop debug.mesa.panvk.kbase.frame.fence 0`。
 
 exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
