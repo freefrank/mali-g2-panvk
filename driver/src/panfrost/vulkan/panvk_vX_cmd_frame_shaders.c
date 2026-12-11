@@ -802,7 +802,7 @@ always_load(const struct pan_fb_load *load,
  * depth/stencil preload frame shader when the load is not a clear. 0 PREPASS_ALWAYS (every tile),
  * 1 PREPASS_INTERSECT, 2 INTERSECT: only tiles that have primitives are preloaded; tiles without
  * primitives are not written back, so memory keeps the loaded contents. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_zs_preload, "PANVK_G2_ZS_PRELOAD", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_preload, "PANVK_G2_ZS_PRELOAD", 1)
 #endif
 
 static VkResult

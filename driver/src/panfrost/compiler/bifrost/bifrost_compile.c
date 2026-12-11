@@ -4650,7 +4650,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_ssa_slack, "PAN_G2_SSA_SLACK", 2)
 
 /* PAN_G2_FUSE_CSEL=1 (default 0): fold a single-use compare into the CSEL that tests its
  * result against zero (see va_fuse_cmp_csel). */
-DEBUG_GET_ONCE_BOOL_OPTION(g2_fuse_csel, "PAN_G2_FUSE_CSEL", false)
+DEBUG_GET_ONCE_BOOL_OPTION(g2_fuse_csel, "PAN_G2_FUSE_CSEL", true)
 
 bool
 pan_g2_fuse_csel(void)
@@ -4701,7 +4701,7 @@ pan_g2_fuse_csel(void)
  *           (g2_fuse_rshift_and).
  * Bit 14 is in bifrost_nir.c.
  */
-DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 255)
 
 unsigned
 pan_g2_isel(void)

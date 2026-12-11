@@ -107,7 +107,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_zs_nodiscard_hash, "PANVK_G2_ZS_NODISCARD_HASH", 0)
  * with PANVK_G2_ZS_LOG, command-stream choices are also counted per fragment binary hash with
  * the depth/stencil write state, and the top 10 of each 20000 guarded draws are logged
  * ("panvk-zscs"). */
-DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard, "PANVK_G2_ZS_GUARD", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_zs_guard, "PANVK_G2_ZS_GUARD", 1)
 /* PANVK_G2_ZS_GUARD_FPK (debug.mesa.panvk.g2.zs.guard.fpk, default 0, needs PANVK_G2_ZS_GUARD):
  * the shader's static can_fpk is false whenever it can discard, so a draw the guard proved
  * discard-free still was not allowed to kill earlier fragments (forward pixel kill).

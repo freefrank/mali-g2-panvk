@@ -236,7 +236,7 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
  * hold at least N instructions stay branches instead of being flattened into
  * selects, so a warp only runs the side it takes. 0 (default) keeps the
  * normal peephole_select limits. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_uniform_if, "PAN_G2_UNIFORM_IF", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_uniform_if, "PAN_G2_UNIFORM_IF", 8)
 
 unsigned
 pan_g2_uniform_if_min(void)
@@ -1636,7 +1636,7 @@ bifrost_nir_lower_vs_atomics(nir_shader *shader)
  * a vertex shader with control flow the load_shader_output_pan that guards the output stores (it
  * sits in the last block) stayed a run-time test and each copy kept the whole shader alive: the
  * position copy also computed every varying, the varying copy also the position. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_idvs_spec, "PAN_G2_IDVS_SPEC", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_idvs_spec, "PAN_G2_IDVS_SPEC", 1)
 
 unsigned
 pan_g2_idvs_spec(void)

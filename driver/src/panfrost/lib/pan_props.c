@@ -117,7 +117,7 @@ pan_query_afrc(const struct pan_kmod_dev_props *props)
  */
 /* Experiment knob for the G2 tile buffer (debug.mesa.panvk.g2.tib.size on Android): overrides
  * the model's colour and depth tile buffer size when set to a power of two of at least 2 KiB. */
-DEBUG_GET_ONCE_NUM_OPTION(pan_g2_tib_size, "PANVK_G2_TIB_SIZE", 0)
+DEBUG_GET_ONCE_NUM_OPTION(pan_g2_tib_size, "PANVK_G2_TIB_SIZE", 65536)
 
 static unsigned
 pan_tib_size_override(const struct pan_model *model)

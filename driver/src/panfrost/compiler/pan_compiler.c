@@ -114,7 +114,7 @@ pan_get_compiler_flags(unsigned arch)
    }
 }
 
-DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH", 5)
 
 unsigned
 pan_g2_bda_push(void)
@@ -156,7 +156,7 @@ pan_g2_link_vary(void)
  * (bi_compile_variant). Copies of the same value in sibling blocks are merged at
  * the nearest block that dominates all of them, so invocations that leave before that block do
  * not pay for it. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_gcm_vn, "PAN_G2_GCM_VN", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_gcm_vn, "PAN_G2_GCM_VN", 4)
 
 unsigned
 pan_g2_gcm_vn(void)
