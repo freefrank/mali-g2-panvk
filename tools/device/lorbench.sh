@@ -165,7 +165,7 @@ while [ $t -lt $((300 + warm + samp)) ]; do
         lastkey=$lt
         # Only while LOR is the resumed activity; a crash dialog, the browser or the user's own
         # app in front must not get the key.
-        if ! dumpsys activity activities | grep -m1 topResumedActivity | grep -q $P; then
+        if ! dumpsys activity activities 2>/dev/null | grep -m1 topResumedActivity | grep -q $P; then
           nofg=$((nofg + 1))
         else
           k=$((k + 1))
