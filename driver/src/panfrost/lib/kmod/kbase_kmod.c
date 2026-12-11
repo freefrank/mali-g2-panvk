@@ -3134,10 +3134,12 @@ pan_kmod_kbase_sync_frame_fence_fd(const uint32_t *handles, unsigned count)
    pthread_mutex_lock(&ks_lock);
    for (unsigned i = 0; i < count; i++) {
       const struct ks_obj *o = ks_get(handles[i]);
-      if (!o || o->state != KS_SUBMITTED || !o->csf_group)
+      if (o && o->state == KS_SIGNALED)
          continue;
-      if (g && o->csf_group != g) {
-         /* Work of two groups: no one fence stands for the frame. */
+      if (!o || o->state != KS_SUBMITTED || !o->csf_group || (g && o->csf_group != g)) {
+         /* Pending on something a fence of one group's submission does not stand for (an
+          * imported sync file, another group, not submitted yet): the caller keeps the sync
+          * file that waits for all of it. */
          seq = 0;
          break;
       }

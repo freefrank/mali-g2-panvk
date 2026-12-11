@@ -181,7 +181,8 @@ bool pan_kmod_kbase_csf_wait(struct pan_kmod_kbase_csf_group *group, uint64_t se
 int pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *group, uint64_t seq);
 /* For a present waiting on handles: a sync file of its own signaling when the latest CSF
  * submission they are pending on is done, flagged for the system frame governor. -1 when there
- * is none to make (all done, not CSF work, or PANVK_KBASE_FRAME_FENCE is not 1). */
+ * is none to make: all done, one of them pending on anything but a submission of the one group,
+ * or PANVK_KBASE_FRAME_FENCE is not 1. */
 int pan_kmod_kbase_sync_frame_fence_fd(const uint32_t *handles, unsigned count);
 bool pan_kmod_kbase_csf_group_faulted(const struct pan_kmod_kbase_csf_group *group);
 

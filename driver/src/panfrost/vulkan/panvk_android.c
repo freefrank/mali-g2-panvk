@@ -807,10 +807,13 @@ panvk_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
       for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
          VK_FROM_HANDLE(vk_semaphore, sem, pWaitSemaphores[i]);
          struct vk_drm_syncobj *so = vk_sync_as_drm_syncobj(vk_semaphore_get_active_sync(sem));
-         if (so)
-            handles[nr_handles++] = so->syncobj;
+         if (!so)
+            break;
+         handles[nr_handles++] = so->syncobj;
       }
-      frame_fd = pan_kmod_kbase_sync_frame_fence_fd(handles, nr_handles);
+      /* Every wait must be one the fence can stand for, or the frame keeps its own. */
+      if (nr_handles == waitSemaphoreCount)
+         frame_fd = pan_kmod_kbase_sync_frame_fence_fd(handles, nr_handles);
    }
 
    const VkResult result = vk_common_QueueSignalReleaseImageANDROID(
