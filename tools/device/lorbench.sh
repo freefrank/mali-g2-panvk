@@ -50,9 +50,11 @@ tpin_on=; [ -n "$LOR_TOP_HZ" ] && tpin_on=1
 pin=; tpin=; cleaned=
 kill_pins() { for q in $(ps -A -o PID,ARGS | grep -E '^ *[0-9]+ sh [^ ]*pinfreq' | awk '{print $1}'); do kill $q; done; }
 restore_xml() { if [ -s $BAK ]; then cat $BAK > $GP; rm -f $BAK; fi; }
+# A killed pinfreq only dies when its "sleep 5" returns: wait for it, or the next lorbench finds it
+# still alive (and it could write its pin once more after the limits were restored).
 restore_freq() {
-  [ -n "$pin" ] && kill $pin 2>/dev/null; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
-  [ -n "$tpin_on" ] && { [ -n "$tpin" ] && kill $tpin 2>/dev/null; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
+  [ -n "$pin" ] && { kill $pin 2>/dev/null; wait $pin 2>/dev/null; }; echo $omax > $GD/max_freq; echo $omin > $GD/min_freq
+  [ -n "$tpin_on" ] && { [ -n "$tpin" ] && { kill $tpin 2>/dev/null; wait $tpin 2>/dev/null; }; echo $tmax > $TD/max_freq; echo $tmin > $TD/min_freq; }
   [ -n "$dmin" ] && echo $dmin > $DD/min_freq
   for q in $props; do setprop $q ""; done
 }
@@ -76,6 +78,7 @@ if [ -s $ST ]; then
   props=; for p in "$@"; do props="$props ${p%%=*}"; done
   tpin_on=; [ -n "$LOR_TOP_HZ" ] && tpin_on=1
 else
+  w=0; while [ $w -lt 8 ] && [ -n "$(ps -A -o PID,ARGS | grep -E '^ *[0-9]+ sh [^ ]*pinfreq')" ]; do sleep 1; w=$((w + 1)); done
   if [ -n "$(ps -A -o PID,ARGS | grep -E '^ *[0-9]+ sh [^ ]*pinfreq')" ]; then
     echo "lorbench: a pinfreq from an earlier run is still active and no state file exists; run lorstop.sh first" >&2
     exit 1
