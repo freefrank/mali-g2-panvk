@@ -199,7 +199,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，2026-12-11 起为 34765，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.55）
+## 2. 实验记录（2.1–2.56）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1720,6 +1720,27 @@ exp105 只改了 `PANVK_KBASE_MAX_INFLIGHT` 的默认值（1 → 2），md5 `647
   - 能在驱动里做的只有继续降每帧成本，给被压住的最高频率留余量。
 - **不锁频时有两种状态**：GPU 1392 MHz / 60 fps 和 GPU 1593 MHz / 51 fps。在途数 2 下队列里一直有提交，调频器看到的“忙”不代表迭代器真的满载。原因没查。
 - 每帧成本还比原厂多 8.6%（15.6 对 14.36 M）。锁 979 MHz 时利用率约 95%，原厂约 86%。
+
+### 2.56 2026-12-11 系统的逐帧调频没有接管我们的驱动：内核要求 fence 带一个私有标志（`PANVK_KBASE_FRAME_FENCE`）
+
+**现象**（`work/lor-if104/` 的 `chain-diag.sh`、`chain-long.sh`、`chain-hotcold.sh`，LOR `u11_0_scrw`，不锁频）
+- 原厂驱动下游戏一启动，`gpufreq_core/dynamic/user_freq` 就被写成 854–979 MHz，`gpufreq_top` 跟着核心频率走，DDR 投票通道 3 的下限在 4200–9600 之间逐帧变，SoC 温度 67–70 °C，59.0 fps。
+- 我们的驱动下 `user_freq` 一直是 0，`gpufreq_top` 停在 238 MHz，DDR 自己浮动。GPU 被普通调频器顶到 1392 MHz（60 fps）或 1593 MHz（51 fps，2.55 里“两种状态”的那一种），SoC 80–83 °C。冷启动、热启动都一样（`chain-hotcold.sh`），所以和启动时的系统状态无关。
+
+**是谁在调**（`perfprobe.sh`、`chain-log.sh`、`chain-tr.sh`）
+- `vendor.xring.hardware.schedgenius.service`（logcat 标签 `SchedGenius`）握着 `user_freq`、`gpufreq_top/userspace/set_freq`、`l3_devfreq/min_freq`、`/dev/ddr_vote_dev`。原厂驱动下它打印 `schedGovernor: pid …, addLayer … regulator resume`，之后一个线程每秒投票约 75 次。我们的驱动下只有 `gpu collection add layerId`，过约 30 秒 `layer … destroyed`，从不 `addLayer`。
+- 小米的 `com.xiaomi.joyose` 每 10 秒给游戏开或关 `SpMode:AnonymousMode2`。这个模式和接管无关：原厂在模式为 0 时就被接管，我们在模式为 1 时也没被接管。
+- 每帧的账由 `libgui` 通过 `/dev/xr_fbt`（内核模块 `perf_actuator`）记：`queueBuffer` 的 ioctl 带着这一帧的 fence fd，内核用进程号和 sync file 地址做键登记（`insert_fence_addr`）。两个驱动下这些 ioctl 一样。
+
+**差在哪**（把平板的 `mali_kbase.ko` 拉回来反汇编，`work/lor-if104/ko/`）
+- 这个内核的 `struct base_fence` 是 12 字节：上游的 `fd`、`stream_fd` 之后多一个字节标志。`kbasep_kcpu_fence_signal_init` 把它存进命令（`info + 0x29`），`kbasep_kcpu_fence_signal_process` 在 `dma_fence_signal` 之后检查它，为 1 才调用 `on_gpu_fence_signal(tgid, tid, sync_file, seqno)`。`tid` 是最近一次往这个 KCPU 队列入队的线程。
+- 原厂驱动每帧入队一组 `CQS_WAIT`、`FENCE_SIGNAL`（带标志）、`CQS_SET`，4 秒里回调 261 次、每次都配上登记（`fetch_fence_id` 返回 1）。
+- 我们每个带信号量的提交都建一个 fence（LOR 每帧 2 个），标志是 0，回调 0 次。`perf_actuator` 里登记的条目没人取走，同一地址再来时就不再登记（4 秒里 226 次只登记了 41 次）。`kbase_kmod.c` 里的 `struct base_fence` 早就有 `fence_signal` 这个字段，一直填的是 0。
+
+**改法**：`PANVK_KBASE_FRAME_FENCE`
+- `1`：`panvk_QueueSignalReleaseImageANDROID` 在公共代码消费信号量之前，找出这些信号量挂在哪次 CSF 提交上（`pan_kmod_kbase_sync_frame_fence_fd`），另建一个带标志的 fence 等同一次提交，把它交给合成器。每帧一个，和原厂一样。它和被换掉的 fence 等的是同一个条件，所以上屏时机不变。信号量都已完成、不是 CSF 提交、或跨了两个组时不建，沿用原来的 fd。
+- `2`：每个提交 fence 都带标志（第一版试验，exp107）。系统也接管，但没上屏的那个 fence 回调时配不上登记，`perf_actuator` 会把它当“先完成后登记”的条目插进表里（4 秒 194 条），留下脏条目。只留作对照。
+- `0`：不带。
 
 ## 3. 差距目前的结论
 

@@ -67,6 +67,13 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_mem_group, "PANVK_G2_MEM_GROUP", 10)
 /* Memory group requested for dma-buf imports (swapchain images, exportable memory). 0 leaves
  * them in group 0; if kbase refuses the group, the import is retried without it. */
 DEBUG_GET_ONCE_NUM_OPTION(kbase_import_group, "PANVK_G2_IMPORT_GROUP", 0)
+/* This kernel reports a fence to the system frame governor (perf_actuator on_gpu_fence_signal,
+ * which pairs it with the sync file the compositor got with the frame) only when the fence
+ * command sets a private flag byte. Without that report the governor never takes the game over.
+ * 1: a present gets a fence of its own with the flag set, as the vendor driver does (one per
+ * frame). 2: every submission fence carries the flag (the governor then also sees fences no
+ * frame was queued with). 0: none. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_frame_fence, "PANVK_KBASE_FRAME_FENCE", 0)
 
 /* ---- kbase UAPI, recovered by measurement ------------------------------------------------- */
 
@@ -3035,8 +3042,8 @@ pan_kmod_kbase_csf_wait_idle(struct pan_kmod_dev *dev)
    pthread_mutex_unlock(&c->lock);
 }
 
-int
-pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
+static int
+kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq, bool frame)
 {
    struct kbase_kmod_dev *kdev = g->kdev;
    struct kbase_csf_dev *c = kdev->csfq;
@@ -3076,7 +3083,7 @@ pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
       return -1; /* done already */
    }
 
-   struct base_fence fence = {.basep = {.fd = -1, .stream_fd = -1}};
+   struct base_fence fence = {.basep = {.fd = -1, .stream_fd = -1, .fence_signal = frame}};
    struct base_kcpu_command cmds[2] = {
       {.type = BASE_KCPU_COMMAND_TYPE_CQS_WAIT_OPERATION,
        .info.cqs_wait_operation = {.objs = (uintptr_t)objs, .nr_objs = nr_objs}},
@@ -3109,6 +3116,36 @@ pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
    if (attached)
       kbase_csf_wake(c);
    return fence.basep.fd;
+}
+
+int
+pan_kmod_kbase_csf_fence_fd(struct pan_kmod_kbase_csf_group *g, uint64_t seq)
+{
+   return kbase_csf_fence_fd(g, seq, debug_get_option_kbase_frame_fence() == 2);
+}
+
+int
+pan_kmod_kbase_sync_frame_fence_fd(const uint32_t *handles, unsigned count)
+{
+   if (debug_get_option_kbase_frame_fence() != 1)
+      return -1;
+   struct pan_kmod_kbase_csf_group *g = NULL;
+   uint64_t seq = 0;
+   pthread_mutex_lock(&ks_lock);
+   for (unsigned i = 0; i < count; i++) {
+      const struct ks_obj *o = ks_get(handles[i]);
+      if (!o || o->state != KS_SUBMITTED || !o->csf_group)
+         continue;
+      if (g && o->csf_group != g) {
+         /* Work of two groups: no one fence stands for the frame. */
+         seq = 0;
+         break;
+      }
+      g = (struct pan_kmod_kbase_csf_group *)o->csf_group;
+      seq = MAX2(seq, o->csf_seq);
+   }
+   pthread_mutex_unlock(&ks_lock);
+   return seq ? kbase_csf_fence_fd(g, seq, true) : -1;
 }
 
 bool

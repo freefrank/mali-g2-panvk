@@ -38,6 +38,8 @@
 #include "vk_android.h"
 #include "vk_common_entrypoints.h"
 #include "vk_device_memory.h"
+#include "vk_drm_syncobj.h"
+#include "vk_semaphore.h"
 #include "vk_util.h"
 
 bool
@@ -795,8 +797,33 @@ panvk_QueueSignalReleaseImageANDROID(VkQueue queue, uint32_t waitSemaphoreCount,
                                      int *pNativeFenceFd)
 {
    panvk_g2_adpf_frame();
+
+   /* The frame's own fence for the system frame governor, taken before the common code
+    * consumes the semaphores. It signals with the same GPU work as the one it replaces. */
+   int frame_fd = -1;
+   if (waitSemaphoreCount && waitSemaphoreCount <= 8) {
+      uint32_t handles[8];
+      unsigned nr_handles = 0;
+      for (uint32_t i = 0; i < waitSemaphoreCount; i++) {
+         VK_FROM_HANDLE(vk_semaphore, sem, pWaitSemaphores[i]);
+         struct vk_drm_syncobj *so = vk_sync_as_drm_syncobj(vk_semaphore_get_active_sync(sem));
+         if (so)
+            handles[nr_handles++] = so->syncobj;
+      }
+      frame_fd = pan_kmod_kbase_sync_frame_fence_fd(handles, nr_handles);
+   }
+
    const VkResult result = vk_common_QueueSignalReleaseImageANDROID(
       queue, waitSemaphoreCount, pWaitSemaphores, image, pNativeFenceFd);
+   if (frame_fd >= 0) {
+      if (result == VK_SUCCESS) {
+         if (*pNativeFenceFd >= 0)
+            close(*pNativeFenceFd);
+         *pNativeFenceFd = frame_fd;
+      } else {
+         close(frame_fd);
+      }
+   }
    if (panvk_g2_diagnostics)
       g2_release_ns = os_time_get_nano();
    return result;
