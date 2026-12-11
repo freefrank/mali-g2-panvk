@@ -73,7 +73,7 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_import_group, "PANVK_G2_IMPORT_GROUP", 0)
  * 1: a present gets a fence of its own with the flag set, as the vendor driver does (one per
  * frame). 2: every submission fence carries the flag (the governor then also sees fences no
  * frame was queued with). 0: none. */
-DEBUG_GET_ONCE_NUM_OPTION(kbase_frame_fence, "PANVK_KBASE_FRAME_FENCE", 0)
+DEBUG_GET_ONCE_NUM_OPTION(kbase_frame_fence, "PANVK_KBASE_FRAME_FENCE", 1)
 
 /* ---- kbase UAPI, recovered by measurement ------------------------------------------------- */
 
