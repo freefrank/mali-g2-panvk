@@ -1546,7 +1546,13 @@ panvk_kbase_csf_done(void *data, bool ok)
  * and a wait that only saw the signal submitted could let this submission's subqueues run
  * alongside the producer's remaining ones.
  */
-DEBUG_GET_ONCE_NUM_OPTION(kbase_max_inflight, "PANVK_KBASE_MAX_INFLIGHT", 1)
+/* Submissions of this queue the GPU may still be running when vkQueueSubmit returns. 1 makes
+ * every submission wait for the one before it: an application that submits twice per frame
+ * (Lost Odyssey: scene, then present) then records and renders strictly in turn, and the GPU
+ * idles while the CPU records (36 fps against 60 at 979 MHz). 2 lets one frame of such an
+ * application overlap with the recording of the next. -2: a signalling submission waits for the
+ * previous signalling one. Negative otherwise: no limit. */
+DEBUG_GET_ONCE_NUM_OPTION(kbase_max_inflight, "PANVK_KBASE_MAX_INFLIGHT", 2)
 
 /* Diagnostics: where the submitting thread's time goes. blocked = waiting for an earlier
  * submission under the in-flight limit, inside = the whole submit call, between = time the

@@ -16,7 +16,7 @@ Policy marker: biblioklept
 | --- | --- |
 | 代码 HEAD | 以 `git log -- driver` 为准。最近的驱动改动是 `PANVK_G2_CRC_BPP`（`f3fcb6b`，2.28，构建 exp72） |
 | 日常包 | 文档里没有写 HEAD 对应的推荐包。test74（`cbb43fc`，`tools/artifacts/test74/`）的默认行为等同 test68 `flagsonly`（`647ee73`）。**2.5 和 2.11 之后多项默认已经改变（见 0.3），test68 和 test74 都不代表当前 HEAD 的默认行为。当前日常包待用户指定。** |
-| 设备属性 | `debug.mesa.panvk.g2.diagnostics=0`、`kbase.max.inflight=1`、`kbase.group.priority=-1`、`g2.vt.no.frag.wait=0`。残留的 `debug.mesa.panvk.debug=sync` 只在诊断开启时才生效 |
+| 设备属性 | `debug.mesa.panvk.g2.diagnostics=0`、`kbase.max.inflight` 不设（默认 2，2.54）、`kbase.group.priority=-1`、`g2.vt.no.frag.wait=0`。残留的 `debug.mesa.panvk.debug=sync` 只在诊断开启时才生效 |
 | 当前 A/B 状态 | 文档中没有记录进行中的 A/B。平板回来的检查单见 2.18，第 1、4 步已完成（2.20），其余见第 4 节 |
 
 ### 0.2 关键数字
@@ -87,7 +87,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | 晚期 GCM 打开值编号 | `PAN_G2_GCM_VN`（0，位 0 片元、位 1 其它、位 2 片元两种都编择优） | 位 0：LOR 每帧 GPU_ACTIVE −8.3%（27.19 → 24.93 M，三轮交替）。位 2（=4）：LOR −8.4%（同状态 27.07 → 24.80 M），指令发射 −12.3%；TOTK 的 7 个片元 shader 离线全部不采用，二进制和关时一样。合成回归 36/36。TOTK 游戏内未测 | 2.25、2.26 |
 | 片元 shader 的 if 拍平上限 | `PAN_G2_SELECT_LIMIT`（0 = 沿用 64） | LOR（DDR 锁频）设 8：每帧 GPU_ACTIVE −3.8%，指令发射 −10.4%（2.26）。叠在 `UNIFORM_IF=8` 上没有额外收益，两者是同一件事（2.27） | 2.26、2.27 |
 | ADPF 性能提示会话 | `PANVK_G2_ADPF`（0）、`PANVK_G2_ADPF_THREADS`（0） | 979 MHz 锁频 +19%（exp57，32.96 对 27.68）。不锁频 19.7 → 36.5 fps。TOTK 无收益。**默认待用户决定** | 2.20 |
-| 在途数 2 | `PANVK_KBASE_MAX_INFLIGHT`（1） | 约 +40%，但安卓界面会卡 | 3 |
+| 在途数 2 | `PANVK_KBASE_MAX_INFLIGHT`（**2026-12-11 起默认 2**） | LOR 锁频 36 → 60 fps（栈 i + guard），默认配置 30 → 43；拉通知栏时界面比原厂差一档 | 2.53、2.54 |
 | 降低组优先级、缩短调度周期 | `PANVK_KBASE_GROUP_PRIORITY`（−1） | 没有收益 | 3 |
 | BO 内存标志、提交结束刷新方式 | `PANVK_KBASE_MEM_SET/CLR`、`PANVK_KBASE_FLUSH_MODE`（0） | 合成测试 4% 以内。**`FLUSH_MODE=1` 在 LOR 里第 8 次提交卡死，内核软复位 GPU，游戏里不要再用** | 3、2.26 |
 | 跳过 clear / copy（只测量） | `PANVK_G2_SKIP_OPS`（0） | 不能分账，游戏内容会变 | 2.12 |
@@ -171,7 +171,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 
 - **只修驱动。** 目标只有 Mali-G2-Ultra-NX（Valhall v15，XRing O3）。上游 `src/panfrost` 对 AI 的限制不适用于这个 fork。
 - **随时 commit push** 到 `origin/main`（`https://github.com/freefrank/mali-g2-panvk.git`）。不要 force-push，不要重写已推送的历史，不要向 Mesa/GitLab 提交或评论。提交标题优先用用户原话，正文带 `Generated-by: LLM` 和 `Policy-marker: biblioklept`。
-- **性能是主线。不要再调在途数、组优先级、按帧限流这类参数**，直接攻 3 倍差距。
+- **性能是主线。** 原来这里写着“不要再调在途数、组优先级、按帧限流这类参数，直接攻 3 倍差距”。2026-12-10 用户同意重测在途数，随后说“不需要询问我，你自己独立决定”；2026-12-11 重测后在途数默认值改成了 2（2.53、2.54），这是 Claude 自己的判断，改回去设 `debug.mesa.panvk.kbase.max.inflight=1`。组优先级重测过，没用（2.53）；按帧限流（`-2`）对 LOR 等同于 1，没再动。
 - 用户在玩游戏或反馈整机卡时，不要并行跑合成 GPU 测试。
 - 诊断默认关闭，排查完要恢复。
 - LOR 诊断 APK 不要卸载重装，否则会丢私有数据和存档。
@@ -199,7 +199,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，2026-12-11 起为 34765，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.53）
+## 2. 实验记录（2.1–2.54）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1678,6 +1678,27 @@ levels、LOD、samples、交换顺序、像素格式、过滤、wrap、seamless�
 
 第一段有 4 次运行被 `lorbench` 新加的检查误拒：上一轮的 `pinfreq` 被 kill 后要等它的 `sleep 5` 返回才退出。已改成还原频率前先 `wait`（`75ecc82`）。改过的 `lorbench` / `lorstop` 三条路径（锁频被 `lorstop` 停、不锁频加钩子、原厂驱动被 TERM）上机演练过，还原点全部核对。exp104 默认配置 `regress` 36/36。
 
+### 2.54 2026-12-11 在途数默认值改成 2（exp105）
+
+exp105 只改了 `PANVK_KBASE_MAX_INFLIGHT` 的默认值（1 → 2），md5 `6470bf93…`。改回去：`setprop debug.mesa.panvk.kbase.max.inflight 1`。
+
+**改之前核对的**（`work/lor-if104/gate-if2.sh`、`chain105.sh`）
+- exp104 在在途数 1 和 2 下各跑一遍：`regress` 36/36，`vulkan_draw` 五种模式全过，`vulkan_owed` 的顺序用例（不开实验开关，S / L / E）全对，`dmesg` 0。
+- LOR 结束帧截图（裁剪后）：在途数 1、在途数 2、栈 i + 在途数 2 三张画面一致，看过后已删。
+- 10 分钟不锁频长跑（不设属性）：第 1 分钟 47.8 fps，之后稳定在 40.5–41.6；GPU 1497 MHz，最热的温区 85 °C 左右不再升，显存不涨，`dmesg` 0。
+
+**不设任何属性时的数（这才是装上 exp105 实际得到的）**
+
+| 配置 | 锁 979.2 MHz | `GPU_ACTIVE` / 帧 | 日常 | 日常 + 拉通知栏 |
+| --- | --- | --- | --- | --- |
+| exp105 默认（在途数 2） | 42.8 / 42.9 | 22.68 M | 42.4 / 45.7（GPU 1400–1560 MHz） | 26.0 / 26.1，界面中位 36 ms，掉帧 14–16% |
+| exp105 + 在途数 1 | 29.6 / 31.2 | 22.9–23.0 M | – | – |
+| exp105 + 栈 i + guard 1 | 60.0 / 60.0 | 15.59 M | 51–60（2.53） | 45–50，界面中位 14–15 ms（2.53） |
+
+- **默认配置每帧 22.7 M 周期，栈 i + guard 是 15.6 M（少 31%）。** 在途数放开以后，这些默认关的开关直接决定帧率：默认配置 GPU 一直满载，43 fps；开了才到 60。
+- **2.53 的“慢档”就是 GPU 满载**：默认配置下拉通知栏每次都是慢档（游戏 26 fps，界面掉帧 14–16%）。栈 i 在更高频率下有余量，所以只偶尔掉进去。
+- 所以下一步是把栈 i + guard 的开关做成默认开（单独的提交，先过回归门），不然在途数 2 的好处只拿到一半，界面还更卡。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -1733,7 +1754,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_AFBC_R32` | 0 | 位 0：R32 单通道图像用 AFBC R8G8B8A8；位 1：R32G32 用 AFBC R16G16B16A16；位 2：不能做 YTR 的格式拒绝带 YTR 的修饰符。原厂的布局；复现里读拍数追平，游戏里没测出片元时间变化，游戏内画面没核对。见 2.46 |
 | `MALI_G2_REPLAY_GUARD` | 未设 | `replay_nir` 打印每个片元 shader 的 discard 守卫（字、掩码、discard 条数） |
 | `PANVK_G2_VT_NO_FRAG_WAIT` | 0 | 屏障处 tiler 不等 fragment。**不安全**，只用来测量 |
-| `PANVK_KBASE_MAX_INFLIGHT` | 1 | 在途数。2 可多约 40%，但安卓界面会卡（第 3 节） |
+| `PANVK_KBASE_MAX_INFLIGHT` | 2 | 在途数：`vkQueueSubmit` 返回时这个队列还允许几次提交在跑。2026-12-11 从 1 改成 2（2.53、2.54）。1：每次提交等上一次跑完，界面完全不受游戏影响，LOR 帧率少 30–40%。`-2`：带 signal 的提交等上一个带 signal 的提交。其它负数：不限 |
 | `PANVK_KBASE_GROUP_PRIORITY` | −1 | kbase 组优先级原值：0 高、1 中、2 低；−1 跟随 Vulkan |
 | `PANVK_G2_TIB_SIZE` | 0 | 覆盖 tile buffer 大小。0 为不覆盖，默认 32 KiB（2.14）。代码 0 的分支未核对 |
 | `PANVK_KBASE_MEM_SET`、`PANVK_KBASE_MEM_CLR`、`PANVK_KBASE_FLUSH_MODE` | 0 | BO 内存标志、提交结束时的缓存刷新模式。合成测试中差别在 4% 以内 |
