@@ -31,6 +31,11 @@ uint32_t pan_g2_compiler_key(void);
  * draw. Bit 0 fragment, bit 1 vertex, bit 2 also loads under control flow. */
 unsigned pan_g2_bda_push(void);
 
+/* PAN_G2_UBO_PUSH (experiment, default 0): panvk does the same for 32-bit loads at constant
+ * offsets from uniform buffers bound through a constant descriptor. Bit 0 fragment, bit 1
+ * vertex. */
+unsigned pan_g2_ubo_push(void);
+
 /* PAN_G2_PILOT (experiment, default 0): panvk moves integer expressions that only depend on
  * FAU words and constants (flag tests such as ((flags >> k) & 3) == 2) out of the shader. The
  * command stream evaluates them once per draw and stores the results in further FAU words,

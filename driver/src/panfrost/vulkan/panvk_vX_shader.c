@@ -1201,6 +1201,199 @@ g2_promote_bda_consts(nir_shader *nir, struct panvk_shader_variant *shader)
    util_dynarray_fini(&loads);
 }
 
+/* PAN_G2_UBO_PUSH: 32-bit loads at a constant offset from a uniform buffer bound through a
+ * constant descriptor become FAU words too. The command stream copies them before the draw,
+ * from the address the bound descriptor holds when the draw is recorded:
+ *  - dynamic uniform buffers (table 0, after the dummy sampler), whose address and range the
+ *    command buffer already resolves for every draw;
+ *  - uniform buffers in sets whose descriptors can be read from host memory then (the
+ *    PAN_G2_TEX_SIZE_FAU rule: no update-after-bind, no push descriptors).
+ * The copy is cut to the bound range, words beyond it read zero, so every such load can go,
+ * inside control flow or not. Shaders that write memory are left alone.
+ *
+ * Runs after g2_promote_bda_consts(), the words go after its words. */
+struct g2_ubo_load {
+   nir_intrinsic_instr *intr;
+   uint64_t key; /* resource handle << 32 | 32-bit word offset */
+};
+
+static int
+g2_promo_cmp_u64(const void *a, const void *b)
+{
+   const uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+   return x < y ? -1 : x > y;
+}
+
+static bool
+g2_ubo_handle_src(const struct panvk_shader_desc_info *desc_info, uint32_t handle,
+                  struct panvk_g2_promo_run *run)
+{
+   const unsigned table = handle >> 24, index = handle & BITFIELD_MASK(24);
+
+   if (table == 0) {
+      if (index < desc_info->g2_dyn_bufs_start ||
+          index - desc_info->g2_dyn_bufs_start >= desc_info->dyn_bufs.count)
+         return false;
+      const uint32_t copy = desc_info->dyn_bufs.map[index - desc_info->g2_dyn_bufs_start];
+      run->src = PANVK_G2_PROMO_DYN_UBO;
+      run->ptr_word = COPY_DESC_HANDLE_EXTRACT_TABLE(copy);
+      run->src_index = COPY_DESC_HANDLE_EXTRACT_INDEX(copy);
+      return true;
+   }
+
+   const unsigned set = table - 1;
+   if (set >= MAX_SETS || !(desc_info->g2_host_sets & BITFIELD_BIT(set)) ||
+       index >= desc_info->g2_host_desc_count[set])
+      return false;
+   run->src = PANVK_G2_PROMO_SET_UBO;
+   run->ptr_word = set;
+   run->src_index = index;
+   return true;
+}
+
+static void
+g2_promote_ubo_consts(nir_shader *nir, struct panvk_shader_variant *shader,
+                      const struct panvk_shader_desc_info *desc_info)
+{
+   const unsigned mode = pan_g2_ubo_push();
+   if (!((nir->info.stage == MESA_SHADER_FRAGMENT && (mode & 1)) ||
+         (nir->info.stage == MESA_SHADER_VERTEX && (mode & 2))))
+      return;
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   struct util_dynarray loads = UTIL_DYNARRAY_INIT;
+   unsigned seen = 0;
+   bool writes = nir->info.writes_memory;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_store_global:
+         case nir_intrinsic_global_atomic:
+         case nir_intrinsic_global_atomic_swap:
+         case nir_intrinsic_store_ssbo:
+         case nir_intrinsic_ssbo_atomic:
+         case nir_intrinsic_ssbo_atomic_swap:
+            writes = true;
+            break;
+         default:
+            break;
+         }
+         if (intr->intrinsic != nir_intrinsic_load_ubo)
+            continue;
+         seen++;
+         if (intr->def.bit_size != 32 || intr->def.num_components > 4 ||
+             !nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]) ||
+             (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
+            continue;
+         const uint32_t handle = nir_src_as_uint(intr->src[0]);
+         const uint64_t off = nir_src_as_uint(intr->src[1]);
+         struct panvk_g2_promo_run probe;
+         if ((off % 4) || off >= 32768 - 64 || !g2_ubo_handle_src(desc_info, handle, &probe))
+            continue;
+         struct g2_ubo_load l = {intr, ((uint64_t)handle << 32) | (off / 4)};
+         util_dynarray_append(&loads, l);
+      }
+   }
+
+   const unsigned nloads = util_dynarray_num_elements(&loads, struct g2_ubo_load);
+   const unsigned first_run = shader->fau.promo_count;
+   const unsigned base_word = shader->fau.total_count * 2;
+   /* Leave 8 64-bit FAU slots to the compiler's promoted immediates. */
+   const int budget = (int)(FAU_WORD_COUNT - 8) * 2 - (int)base_word;
+   uint32_t run_handle[PANVK_G2_MAX_PROMO_RUNS] = {0};
+   unsigned nwords = 0, promoted = 0, nkeys = 0;
+
+   if (!writes && nloads && budget > 0) {
+      uint64_t *keys = malloc(nloads * 4 * sizeof(uint64_t));
+      util_dynarray_foreach(&loads, struct g2_ubo_load, l) {
+         for (unsigned c = 0; c < l->intr->def.num_components; c++)
+            keys[nkeys++] = l->key + c;
+      }
+      qsort(keys, nkeys, sizeof(uint64_t), g2_promo_cmp_u64);
+      unsigned u = 0;
+      for (unsigned i = 0; i < nkeys; i++) {
+         if (u == 0 || keys[u - 1] != keys[i])
+            keys[u++] = keys[i];
+      }
+      nkeys = u;
+
+      /* Runs of consecutive source words, a one-word hole is copied along. Keys beyond the
+       * FAU budget or the run limit are dropped, their loads stay. */
+      for (unsigned i = 0; i < nkeys; i++) {
+         const uint32_t handle = keys[i] >> 32, woff = (uint32_t)keys[i];
+         struct panvk_g2_promo_run *run =
+            shader->fau.promo_count > first_run ?
+               &shader->fau.promo[shader->fau.promo_count - 1] : NULL;
+         const bool same = run && run_handle[shader->fau.promo_count - 1] == handle;
+         const unsigned end = same ? run->src_off / 4 + run->nwords : 0;
+
+         if (same && woff >= end && woff - end <= 1 && run->nwords + (woff - end) < 16) {
+            const unsigned add = woff - end + 1;
+            if ((int)(nwords + add) > budget)
+               break;
+            run->nwords += add;
+            nwords += add;
+         } else {
+            if (shader->fau.promo_count == PANVK_G2_MAX_PROMO_RUNS ||
+                (int)(nwords + 1) > budget)
+               break;
+            struct panvk_g2_promo_run r = {
+               .nwords = 1,
+               .fau_word = base_word + nwords,
+               .src_off = woff * 4,
+            };
+            g2_ubo_handle_src(desc_info, handle, &r);
+            run_handle[shader->fau.promo_count] = handle;
+            shader->fau.promo[shader->fau.promo_count++] = r;
+            nwords++;
+         }
+      }
+      free(keys);
+   }
+
+   if (nwords) {
+      nir_builder b = nir_builder_create(impl);
+      util_dynarray_foreach(&loads, struct g2_ubo_load, l) {
+         const uint32_t handle = l->key >> 32, woff = (uint32_t)l->key;
+         nir_def *comps[4];
+         bool ok = true;
+         b.cursor = nir_before_instr(&l->intr->instr);
+         for (unsigned c = 0; c < l->intr->def.num_components && ok; c++) {
+            ok = false;
+            for (unsigned r = first_run; r < shader->fau.promo_count; r++) {
+               const struct panvk_g2_promo_run *run = &shader->fau.promo[r];
+               if (run_handle[r] == handle && woff + c >= run->src_off / 4 &&
+                   woff + c < run->src_off / 4 + run->nwords) {
+                  const unsigned fw = run->fau_word + woff + c - run->src_off / 4;
+                  comps[c] = nir_load_push_constant(&b, 1, 32, nir_imm_int(&b, fw * 4),
+                                                    .base = 0, .range = 0);
+                  ok = true;
+                  break;
+               }
+            }
+         }
+         if (!ok)
+            continue;
+         nir_def_replace(&l->intr->def, nir_vec(&b, comps, l->intr->def.num_components));
+         promoted++;
+      }
+      shader->fau.total_count = DIV_ROUND_UP(base_word + nwords, 2);
+      nir_progress(true, impl, nir_metadata_control_flow);
+   }
+
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("ubopush stage=%u ubo_loads=%u cand=%u promoted=%u words=%u runs=%u "
+                     "base=%u keys=%u writes=%u",
+                     nir->info.stage, seen, nloads, promoted, nwords,
+                     shader->fau.promo_count - first_run, base_word, nkeys, writes);
+
+   util_dynarray_fini(&loads);
+}
+
 /* PANVK_G2_ZS_GUARD: the early-ZS table of the shader as if it could not discard, used for
  * draws whose guard word says no discard runs. Everything else (depth/stencil writes,
  * alpha-to-coverage, ZS reads, side effects, occlusion queries) goes through the same rules. */
@@ -1399,7 +1592,8 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
    /* PAN_G2_TEX_SIZE_FAU: see g2_tex_size_hoist(). Without the layout (independent sets,
     * shader objects with a missing layout), nothing is read from the host. */
    desc_info->g2_host_sets = 0;
-   for (uint32_t s = 0; pan_g2_tex_size_fau() && s < MIN2(set_layout_count, MAX_SETS); s++) {
+   for (uint32_t s = 0; (pan_g2_tex_size_fau() || pan_g2_ubo_push()) &&
+                        s < MIN2(set_layout_count, MAX_SETS); s++) {
       if (!set_layouts[s])
          continue;
       const struct panvk_descriptor_set_layout *l =
@@ -1857,6 +2051,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    lower_load_push_consts(nir, shader);
 #if PAN_ARCH == 15
    g2_promote_bda_consts(nir, shader);
+   g2_promote_ubo_consts(nir, shader, desc_info);
    g2_pilot_hoist(nir, shader);
    g2_tex_size_hoist(nir, shader, desc_info);
    g2_zs_guard_find(nir, shader);

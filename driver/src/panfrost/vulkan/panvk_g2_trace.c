@@ -73,6 +73,7 @@ panvk_g2_trace(const char *format, ...)
    if (trace_after_s && now.tv_sec - trace_start_s < trace_after_s &&
        strncmp(format, "submitstat", 10) && strncmp(format, "recstat", 7) &&
        strncmp(format, "irdstat", 7) && strncmp(format, "bdapush", 7) &&
+       strncmp(format, "bufwstat", 8) && strncmp(format, "ubopush", 7) &&
        strncmp(format, "dvsstat", 7) && strncmp(format, "acqstat", 7) &&
        strncmp(format, "shader ready", 12))
       goto out;
@@ -100,6 +101,8 @@ panvk_g2_trace(const char *format, ...)
    /* Periodic statistics lines are few and must survive a log already full of per-pass lines. */
    const bool is_stat = strncmp(format, "submitstat", 10) == 0 ||
                         strncmp(format, "recstat", 7) == 0 ||
+                        strncmp(format, "irdstat", 7) == 0 ||
+                        strncmp(format, "bufwstat", 8) == 0 ||
                         strncmp(format, "dvsstat", 7) == 0 ||
                         strncmp(format, "acqstat", 7) == 0;
    if (trace_file_fd >= 0 &&

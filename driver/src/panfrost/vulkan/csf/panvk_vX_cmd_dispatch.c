@@ -438,6 +438,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (!panvk_priv_mem_check_alloc(cs->spd))
       return;
 
+   panvk_g2_rec_stat(PANVK_G2_REC_DISPATCH);
+   cmdbuf->state.g2_vt_synced &= ~BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE);
+
    const struct panvk_shader_desc_info *cs_desc_info =
       &cmdbuf->state.compute.shader->desc_info;
    struct panvk_descriptor_state *desc_state =

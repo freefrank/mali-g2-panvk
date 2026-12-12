@@ -24,6 +24,9 @@
  *   FSRUN_TEX_MODE_b<N>=M     0 smooth pattern plus noise in [0.05, 0.95] (default), 1 constant
  *                             0.5, 2 depth-like: ramp across x with steps
  *   FSRUN_UBO_b<N>=file       contents of that uniform buffer (default zero)
+ *   FSRUN_DYN_UBO=off         uniform buffers are UNIFORM_BUFFER_DYNAMIC: the contents start at
+ *                             byte off of the buffer and off is the dynamic offset
+ *   FSRUN_UBO_RANGE=bytes     descriptor range of every uniform buffer (default: whole buffer)
  *   FSRUN_SET=n               use only the variables of set n (default: all sets)
  *   FSRUN_PUSH=file           push-constant bytes (default zero)
  *   FSRUN_BDA=bytes           make a zero-filled buffer of that size with a device address (needs
@@ -173,6 +176,7 @@ descriptor_name(VkDescriptorType t)
    case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE: return "SAMPLED_IMAGE";
    case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE: return "STORAGE_IMAGE";
    case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER: return "UNIFORM_BUFFER";
+   case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC: return "UNIFORM_BUFFER_DYNAMIC";
    case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER: return "STORAGE_BUFFER";
    default: return "?";
    }
@@ -265,6 +269,10 @@ main(int argc, char **argv)
    uint32_t w = strtoul(argv[3], NULL, 10), h = strtoul(argv[4], NULL, 10);
    uint32_t frames = strtoul(argv[5], NULL, 10);
    if (frames < 1) frames = 1;
+   const uint32_t dyn_off = getenv("FSRUN_DYN_UBO") ? strtoul(getenv("FSRUN_DYN_UBO"), NULL, 10) : 0;
+   uint32_t dyn_offs[64];
+   for (unsigned i = 0; i < 64; i++)
+      dyn_offs[i] = dyn_off;
    uint32_t passes = getenv("FSRUN_PASSES") ? strtoul(getenv("FSRUN_PASSES"), NULL, 10) : 1;
    const int only_set = getenv("FSRUN_SET") != NULL;
    uint32_t want_set = only_set ? strtoul(getenv("FSRUN_SET"), NULL, 10) : 0;
@@ -354,6 +362,8 @@ main(int argc, char **argv)
             b->type = sc == ScStorageBuffer || decoration(type, DecBufferBlock, 0)
                          ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             b->size = type_size(type);
+            if (b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER && getenv("FSRUN_DYN_UBO"))
+               b->type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
             break;
          default: fprintf(stderr, "binding %u: unsupported type\n", b->binding); return 1;
          }
@@ -575,7 +585,10 @@ main(int argc, char **argv)
       ps[i] = (VkDescriptorPoolSize){bindings[i].type, bindings[i].count};
    /* One layout per set index up to the highest used; unused indices get an empty one. */
    VkDescriptorSetLayout dsl[MAX_SETS];
-   uint32_t set_bindings[MAX_SETS] = {0}, n_sets = 0;
+   uint32_t set_bindings[MAX_SETS] = {0}, n_sets = 0, set_dyn[MAX_SETS] = {0};
+   for (uint32_t i = 0; i < n_bindings; i++)
+      if (bindings[i].type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+         set_dyn[bindings[i].set] += bindings[i].count;
    for (uint32_t s = 0; s <= max_set; s++) {
       uint32_t nb = 0;
       for (uint32_t i = 0; i < n_bindings; i++)
@@ -682,11 +695,17 @@ main(int argc, char **argv)
             uint8_t *data = path ? read_file(path, &file_size) : NULL;
             VkDeviceSize size = b->size > file_size ? b->size : file_size;
             if (size < 256) size = 256;
-            BUFFER(buffer, mapped, size, b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER
+            const int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                            b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            const VkDeviceSize lead = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ? dyn_off : 0;
+            BUFFER(buffer, mapped, size + lead, ubo
                       ? VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-            memset(mapped, 0, size);
-            if (data) memcpy(mapped, data, file_size);
-            dbi[e] = (VkDescriptorBufferInfo){buffer, 0, VK_WHOLE_SIZE};
+            memset(mapped, 0xa5, lead);
+            memset(mapped + lead, 0, size);
+            if (data) memcpy(mapped + lead, data, file_size);
+            dbi[e] = (VkDescriptorBufferInfo){buffer, 0,
+               ubo && getenv("FSRUN_UBO_RANGE") ? strtoull(getenv("FSRUN_UBO_RANGE"), NULL, 10)
+               : lead ? size : VK_WHOLE_SIZE};
          }
       }
       VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[b->set],
@@ -773,7 +792,7 @@ main(int argc, char **argv)
       vkCmdBindPipeline(cmds[1], bind_point, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
          if (set_bindings[s])
-            vkCmdBindDescriptorSets(cmds[1], bind_point, layout, s, 1, &sets[s], 0, NULL);
+            vkCmdBindDescriptorSets(cmds[1], bind_point, layout, s, 1, &sets[s], set_dyn[s], dyn_offs);
       if (push_size)
          vkCmdPushConstants(cmds[1], layout, stage, 0, push_size, push);
       vkCmdDispatch(cmds[1], (w + local[0] - 1) / local[0], (h + local[1] - 1) / local[1], 1);
@@ -785,7 +804,7 @@ main(int argc, char **argv)
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
          if (set_bindings[s])
-            vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, s, 1, &sets[s], 0, NULL);
+            vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, s, 1, &sets[s], set_dyn[s], dyn_offs);
       vkCmdSetViewport(cmds[1], 0, 1, &vp);
       vkCmdSetScissor(cmds[1], 0, 1, &sc);
       if (push_size)

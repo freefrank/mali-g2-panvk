@@ -2520,6 +2520,56 @@ prepare_fs(struct panvk_cmd_buffer *cmdbuf,
  * pointers are known now, so the addresses are immediates; the command stream
  * does the copy when it reaches this draw, after any earlier waits. Loads are
  * batched into the scratch registers, then stored with one wait. */
+/* Where a promoted run is read from, and how many of its words lie inside what is bound
+ * (PAN_G2_UBO_PUSH: the rest reads zero). 0 when nothing can be read. */
+static uint64_t
+g2_promo_run_src(const struct panvk_cmd_buffer *cmdbuf,
+                 const struct panvk_g2_promo_run *run, unsigned *words)
+{
+   const struct panvk_descriptor_state *desc_state = &cmdbuf->state.gfx.desc_state;
+   uint64_t addr = 0, size = 0;
+
+   *words = 0;
+   switch (run->src) {
+   case PANVK_G2_PROMO_PUSH_PTR:
+      addr = ((const uint64_t *)cmdbuf->state.push_constants.data)[run->ptr_word];
+      *words = addr ? run->nwords : 0;
+      return addr;
+   case PANVK_G2_PROMO_DYN_UBO: {
+      const struct panvk_descriptor_set *set =
+         run->ptr_word < MAX_SETS ? desc_state->sets[run->ptr_word] : NULL;
+      if (!set || run->src_index >= MAX_DYNAMIC_BUFFERS ||
+          !set->dyn_bufs[run->src_index].dev_addr)
+         return 0;
+      addr = set->dyn_bufs[run->src_index].dev_addr +
+             desc_state->dyn_buf_offsets[run->ptr_word][run->src_index];
+      size = set->dyn_bufs[run->src_index].size;
+      break;
+   }
+   case PANVK_G2_PROMO_SET_UBO: {
+      const struct panvk_descriptor_set *set =
+         run->ptr_word < MAX_SETS ? desc_state->sets[run->ptr_word] : NULL;
+      if (!set || !set->descs.host || run->src_index >= set->desc_count)
+         return 0;
+      struct mali_buffer_packed packed;
+      memcpy(&packed,
+             (const uint8_t *)set->descs.host + (size_t)run->src_index * PANVK_DESCRIPTOR_SIZE,
+             sizeof(packed));
+      pan_unpack(&packed, BUFFER, desc);
+      addr = desc.address;
+      size = desc.size;
+      break;
+   }
+   default:
+      return 0;
+   }
+
+   if (!addr || size <= run->src_off)
+      return 0;
+   *words = MIN2((uint64_t)run->nwords, (size - run->src_off) / 4);
+   return *words ? addr : 0;
+}
+
 static void
 g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                         const struct panvk_shader_variant *shader,
@@ -2529,7 +2579,11 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
    if (!nruns || !fau.gpu)
       return;
 
-   const uint64_t *push = cmdbuf->state.push_constants.data;
+   uint64_t ptrs[PANVK_G2_MAX_PROMO_RUNS];
+   unsigned words[PANVK_G2_MAX_PROMO_RUNS];
+   for (uint32_t i = 0; i < nruns; i++)
+      ptrs[i] = g2_promo_run_src(cmdbuf, &shader->fau.promo[i], &words[i]);
+
    const unsigned data_regs = 40;
    struct cs_index src = cs_scratch_reg64(b, 40);
    struct cs_index dst = cs_scratch_reg64(b, 42);
@@ -2542,7 +2596,7 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          (uint32_t *)((uint8_t *)fau.cpu +
                       (size_t)r * shader->fau.total_count * sizeof(uint64_t));
       unsigned first = 0, reg = 0;
-      int cur_ptr = -1;
+      uint64_t cur_ptr = 0;
 
       cs_move64_to(b, dst, fau_gpu);
       for (uint32_t i = 0; i <= nruns; i++) {
@@ -2553,13 +2607,12 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
          if (!run || reg + run->nwords > data_regs) {
             unsigned breg = 0;
             for (uint32_t j = first; j < i;) {
-               const struct panvk_g2_promo_run *q = &shader->fau.promo[j++];
-               if (!push[q->ptr_word])
+               const struct panvk_g2_promo_run *q = &shader->fau.promo[j];
+               if (!ptrs[j++])
                   continue;
 
                unsigned end_word = q->fau_word + q->nwords;
-               while (j < i && shader->fau.promo[j].fau_word == end_word &&
-                      push[shader->fau.promo[j].ptr_word])
+               while (j < i && shader->fau.promo[j].fau_word == end_word && ptrs[j])
                   end_word += shader->fau.promo[j++].nwords;
 
                for (unsigned word = q->fau_word; word < end_word;) {
@@ -2579,19 +2632,22 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
             cs_flush_stores(b);
          }
 
-         const uint64_t ptr = push[run->ptr_word];
+         const uint64_t ptr = ptrs[i];
          if (!ptr) {
             /* A null pointer is never read by a valid draw; give zeros. */
             memset(fau_cpu + run->fau_word, 0, run->nwords * 4);
             continue;
          }
 
-         if (cur_ptr != run->ptr_word) {
+         if (cur_ptr != ptr) {
             cs_move64_to(b, src, ptr);
-            cur_ptr = run->ptr_word;
+            cur_ptr = ptr;
          }
-         cs_load_to(b, cs_scratch_reg_tuple(b, reg, run->nwords), src,
-                    BITFIELD_MASK(run->nwords), run->src_off);
+         cs_load_to(b, cs_scratch_reg_tuple(b, reg, words[i]), src,
+                    BITFIELD_MASK(words[i]), run->src_off);
+         /* Words beyond the bound range read zero. */
+         for (unsigned w = words[i]; w < run->nwords; w++)
+            cs_move32_to(b, cs_scratch_reg32(b, reg + w), 0);
          reg += run->nwords;
          any = true;
       }
@@ -2641,7 +2697,6 @@ g2_emit_pilot(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
    if (!p->op_count || !fau.gpu)
       return;
 
-   const uint64_t *push = cmdbuf->state.push_constants.data;
    const uint32_t *fau_cpu = fau.cpu;
    struct cs_index src = cs_scratch_reg64(b, PAN_G2_PILOT_REGS);
    struct cs_index dst = cs_scratch_reg64(b, PAN_G2_PILOT_REGS + 2);
@@ -2660,13 +2715,15 @@ g2_emit_pilot(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
       }
 
       struct cs_index reg = cs_scratch_reg32(b, l);
+      unsigned in_range = 0;
+      const uint64_t ptr = run ? g2_promo_run_src(cmdbuf, run, &in_range) : 0;
       if (!run) {
          cs_move32_to(b, reg, fau_cpu[word]);
-      } else if (!push[run->ptr_word]) {
+      } else if (!ptr || word - run->fau_word >= in_range) {
          cs_move32_to(b, reg, 0);
       } else {
-         if (cur_ptr != push[run->ptr_word]) {
-            cur_ptr = push[run->ptr_word];
+         if (cur_ptr != ptr) {
+            cur_ptr = ptr;
             cs_move64_to(b, src, cur_ptr);
          }
          cs_load32_to(b, reg, src, run->src_off + (word - run->fau_word) * 4);
@@ -4545,6 +4602,12 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
          }
          panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, PANVK_SUBQUEUE_VERTEX_TILER);
       }
+
+      panvk_g2_rec_stat(PANVK_G2_REC_DRAW);
+      if (vs->info.writes_global || (fs_var && fs_var->info.writes_global))
+         panvk_g2_rec_stat(PANVK_G2_REC_DRAW_WRITES);
+      if (fs_var && fs_var->info.writes_global)
+         cmdbuf->state.g2_vt_synced &= ~BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT);
 
       if (fs_var && fs_var->info.writes_global) {
          lazy->fs_storage_after = true;

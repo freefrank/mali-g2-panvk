@@ -668,6 +668,13 @@ normalize_dependency(struct panvk_sync_scope *src,
  * enable it without using it. PANVK_G2_BDA_WIDEN_ALWAYS=1
  * (debug.mesa.panvk.g2.bda.widen.always) widens on every device, as before. */
 DEBUG_GET_ONCE_BOOL_OPTION(g2_bda_widen_always, "PANVK_G2_BDA_WIDEN_ALWAYS", false)
+/* PANVK_G2_BDA_WIDEN_NEVER (debug.mesa.panvk.g2.bda.widen.never): measurement only, a buffer
+ * written by a fragment or compute job right before a barrier may be copied too early. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_bda_widen_never, "PANVK_G2_BDA_WIDEN_NEVER", false)
+/* PANVK_G2_BDA_WIDEN_TRACK (debug.mesa.panvk.g2.bda.widen.track, default 0, experiment): a
+ * barrier is only widened when one of its source subqueues has had buffer-writing work
+ * recorded since the vertex/tiler subqueue last waited for it (state.g2_vt_synced). */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_bda_widen_track, "PANVK_G2_BDA_WIDEN_TRACK", false)
 
 static void
 g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
@@ -675,11 +682,7 @@ g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
                       struct panvk_sync_scope *dst)
 {
 #if PAN_ARCH == 15
-   if (!(pan_g2_bda_push() & 1))
-      return;
-   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   if (!p_atomic_read(&dev->g2_bda_buffer_seen) && !p_atomic_read(&dev->g2_promo_seen) &&
-       !debug_get_option_g2_bda_widen_always())
+   if (!((pan_g2_bda_push() | pan_g2_ubo_push()) & 1))
       return;
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf))
       return;
@@ -698,7 +701,29 @@ g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
           VK_ACCESS_2_SHADER_READ_BIT)))
       return;
 
+   panvk_g2_rec_stat(PANVK_G2_REC_WIDEN_ELIG);
+   if (debug_get_option_g2_bda_widen_never())
+      return;
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   if (!p_atomic_read(&dev->g2_bda_buffer_seen) && !p_atomic_read(&dev->g2_promo_seen) &&
+       !debug_get_option_g2_bda_widen_always())
+      return;
+
+   uint32_t src_subqueues = 0;
+   for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
+      if (i != PANVK_SUBQUEUE_VERTEX_TILER && (src->stages & panvk_get_subqueue_stages(i)))
+         src_subqueues |= BITFIELD_BIT(i);
+   }
+   if (debug_get_option_g2_bda_widen_track() && !debug_get_option_g2_bda_widen_always() &&
+       !(src_subqueues & ~cmdbuf->state.g2_vt_synced))
+      return;
+
+   panvk_g2_rec_stat(PANVK_G2_REC_WIDEN_APPLIED);
    dst->stages |= VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+   /* The vertex/tiler subqueue now waits for every source subqueue at this barrier, unless
+    * a switch takes the wait away or leaves it pending. */
+   if (!debug_get_option_g2_lazy_waits() && !debug_get_option_g2_vt_no_frag_wait())
+      cmdbuf->state.g2_vt_synced |= src_subqueues;
 #endif
 }
 
@@ -1948,6 +1973,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
 
    if (commandBufferCount == 0)
       return;
+
+   primary->state.g2_vt_synced = 0;
 
 #if PAN_ARCH == 15
    /* Secondaries don't know about waits the primary deferred. */

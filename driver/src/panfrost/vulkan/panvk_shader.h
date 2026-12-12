@@ -387,14 +387,21 @@ enum panvk_bifrost_desc_table_type {
 
 /* PAN_G2_BDA_PUSH: a run of 32-bit words read through a 64-bit user push
  * constant pointer at a constant offset, copied by the command stream into
- * the FAU buffer before the draw. */
-#define PANVK_G2_MAX_PROMO_RUNS 32
+ * the FAU buffer before the draw. PAN_G2_UBO_PUSH: the same for words of a
+ * uniform buffer, whose address comes from the bound descriptor. */
+#define PANVK_G2_MAX_PROMO_RUNS 48
+enum panvk_g2_promo_src {
+   PANVK_G2_PROMO_PUSH_PTR, /* ptr_word: user push constant offset of the pointer / 8 */
+   PANVK_G2_PROMO_DYN_UBO,  /* ptr_word: set, src_index: dynamic buffer index in the set */
+   PANVK_G2_PROMO_SET_UBO,  /* ptr_word: set, src_index: descriptor index in the set */
+};
 struct panvk_g2_promo_run {
-   uint8_t ptr_word;   /* user push constant offset of the pointer / 8 */
+   uint8_t ptr_word;
    uint8_t nwords;     /* 1..16 */
    uint8_t fau_word;   /* destination, in 32-bit FAU words */
-   uint8_t pad;
-   uint32_t src_off;   /* bytes from the pointer */
+   uint8_t src;        /* enum panvk_g2_promo_src */
+   uint32_t src_off;   /* bytes from the pointer / the start of the bound range */
+   uint32_t src_index;
 };
 
 struct panvk_shader_fau_info {
@@ -447,6 +454,8 @@ struct panvk_shader_desc_info {
     * a push-descriptor or descriptor-buffer set), and their descriptor counts. */
    uint32_t g2_host_sets;
    uint32_t g2_host_desc_count[MAX_SETS];
+   /* PAN_G2_UBO_PUSH: index of the first dynamic buffer in the driver table. */
+   uint32_t g2_dyn_bufs_start;
 #endif
 };
 

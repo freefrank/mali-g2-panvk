@@ -39,6 +39,13 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_IRD_WB,
    PANVK_G2_REC_OWED_DEFER,
    PANVK_G2_REC_OWED_EMIT,
+   /* g2_bda_push_widen_dst(): barriers whose access masks qualify, and those widened */
+   PANVK_G2_REC_WIDEN_ELIG,
+   PANVK_G2_REC_WIDEN_APPLIED,
+   /* compute dispatches (meta copies included), draws, draws whose shaders write memory */
+   PANVK_G2_REC_DISPATCH,
+   PANVK_G2_REC_DRAW,
+   PANVK_G2_REC_DRAW_WRITES,
    PANVK_G2_REC_COUNT,
 };
 

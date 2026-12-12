@@ -818,6 +818,10 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
 
    uint64_t dst_buffer_addr = panvk_buffer_gpu_ptr(dst_buffer, dstOffset);
 
+#if PAN_ARCH == 15
+   cmd->state.g2_vt_synced = 0;
+#endif
+
    switch (pool->vk.query_type) {
    case VK_QUERY_TYPE_OCCLUSION:
    case VK_QUERY_TYPE_PRIMITIVES_GENERATED_EXT: {

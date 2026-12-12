@@ -690,6 +690,12 @@ struct panvk_cmd_buffer {
          bool owed;
       } g2_ird;
 
+      /* g2_bda_push_widen_dst(): subqueues the vertex/tiler subqueue has waited for at a
+       * barrier since work that can write a buffer was last recorded on them (compute
+       * dispatches, fragment shaders that store, query result copies, secondary command
+       * buffers). Zero at the start: nothing is known about earlier command buffers. */
+      uint8_t g2_vt_synced;
+
       struct panvk_cond_render_state cond_render;
    } state;
 };

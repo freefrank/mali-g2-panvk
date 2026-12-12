@@ -122,6 +122,15 @@ pan_g2_bda_push(void)
    return debug_get_option_g2_bda_push();
 }
 
+/* PAN_G2_UBO_PUSH (experiment, default 0): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_ubo_push, "PAN_G2_UBO_PUSH", 0)
+
+unsigned
+pan_g2_ubo_push(void)
+{
+   return debug_get_option_g2_ubo_push();
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_pilot, "PAN_G2_PILOT", 0)
 
 unsigned
@@ -204,6 +213,7 @@ pan_g2_compiler_key(void)
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
       pan_g2_select_limit(),   pan_g2_pilot() | (pan_g2_tex_size_fau() << 8),
+      pan_g2_ubo_push(),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }
