@@ -6,6 +6,7 @@ libpanfrost_compiler_files = files(
   'pan_compiler.h',
   'pan_nir_collect_varyings.c',
   'pan_nir_fuse_io_cvt.c',
+  'pan_nir_g2_lut3.c',
   'pan_nir_g2_pilot.c',
   'pan_nir_lower_bool_to_bitsize.c',
   'pan_nir_lower_divergent_scratch.c',

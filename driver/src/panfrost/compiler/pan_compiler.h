@@ -36,6 +36,30 @@ unsigned pan_g2_bda_push(void);
  * vertex. */
 unsigned pan_g2_ubo_push(void);
 
+/* PAN_G2_NO_ATEST (debug.mesa.pan.g2.no.atest, experiment, default 0): bit 0 = on v15 a
+ * fragment shader that cannot change its coverage (no discard, no depth / stencil / sample
+ * mask output), has no side effects and reads no attachment is built without ATEST, as the
+ * vendor compiler does and as blit shaders already are; bit 1 = shaders with discard too
+ * (the vendor's code for those has none either). ATEST is still needed for
+ * alpha-to-coverage: bit 2 = only when the pipeline state the shader is compiled for says
+ * alpha-to-coverage is off and not dynamic (a2c_off; panvk hashes it into the shader key
+ * when the bit is set). Without bit 2 the switch does not look at it: measurement only. */
+unsigned pan_g2_no_atest(void);
+
+/* PAN_G2_FOLD_FRAG_W (debug.mesa.pan.g2.fold.frag.w, default 0): on v15 a fragment shader's
+ * (x * gl_FragCoord.w) * (1.0 / gl_FragCoord.w) becomes x (pan_nir_g2_fold_frag_w). */
+unsigned pan_g2_fold_frag_w(void);
+
+/* PAN_G2_LUT3 (debug.mesa.pan.g2.lut3, default 0): on v15 bitwise expressions of up to three
+ * values are rebuilt from their truth table (pan_nir_g2_lut3). */
+unsigned pan_g2_lut3(void);
+struct nir_shader;
+bool pan_g2_fs_skip_atest(const struct nir_shader *nir, unsigned arch, bool a2c_off);
+/* Bit 3: a shader with discard that keeps its ATEST has it right after the last discard,
+ * with a constant alpha, as the vendor compiler places it (the depth / stencil update and
+ * the HSR prepass then do not wait for the rest of the shader). */
+bool pan_g2_fs_early_atest(const struct nir_shader *nir, unsigned arch, bool a2c_off);
+
 /* PAN_G2_PILOT (experiment, default 0): panvk moves integer expressions that only depend on
  * FAU words and constants (flag tests such as ((flags >> k) & 3) == 2) out of the shader. The
  * command stream evaluates them once per draw and stores the results in further FAU words,
@@ -603,6 +627,8 @@ struct pan_shader_info {
             bool varying_before_atest_zsemit;
          } hsr;
          uint32_t outputs_read;
+         /* The shader has no ATEST (PAN_G2_NO_ATEST, blit shaders) */
+         bool g2_no_atest;
       } fs;
 
       struct {

@@ -87,10 +87,28 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    return true;
 }
 
+static bool
+is_discard(const nir_instr *instr)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+
+   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
+   case nir_intrinsic_terminate:
+   case nir_intrinsic_terminate_if:
+   case nir_intrinsic_demote:
+   case nir_intrinsic_demote_if:
+      return true;
+   default:
+      return false;
+   }
+}
+
 bool
-pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
+pan_nir_lower_fs_outputs(nir_shader *shader, unsigned atest_mode,
                          unsigned fragcolor_nr_cbufs)
 {
+   bool skip_atest = atest_mode == 1;
    nir_function_impl *impl = nir_shader_get_entrypoint(shader);
 
    struct pan_nir_fs_outputs out = {};
@@ -117,10 +135,38 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
          nir_store_var(b, color0, nir_imm_vec4_16(b, 0, 0, 0, 1), 0b1000);
    }
 
+   /* The vendor compiler puts ATEST right after the last discard of a long shader: the
+    * coverage is final there, so the depth / stencil update need not wait for the rest. */
+   nir_def *early_coverage = NULL;
+   if (atest_mode == 2 && !out.coverage && !out.depth && !out.stencil) {
+      nir_instr *last = NULL;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (is_discard(instr))
+               last = instr;
+         }
+      }
+
+      if (last) {
+         nir_cf_node *node = &last->block->cf_node;
+         if (node->parent == &impl->cf_node) {
+            b->cursor = nir_after_instr(last);
+         } else {
+            while (node->parent != &impl->cf_node)
+               node = node->parent;
+            b->cursor = nir_after_cf_node(node);
+         }
+         early_coverage = nir_atest_pan(b, nir_load_cumulative_coverage_pan(b),
+                                        nir_imm_float(b, 1.0f));
+      }
+   }
+
    b->cursor = nir_after_impl(impl);
 
    nir_def *coverage;
-   if (out.coverage) {
+   if (early_coverage) {
+      coverage = early_coverage;
+   } else if (out.coverage) {
       /* For sample masks coming from the client, we have to AND with the
        * input sample mask in case they include disabled channels.
        */
@@ -147,7 +193,7 @@ pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
     * alpha value is only used for alpha-to-coverage, a stage which is
     * skipped for pure integer framebuffers, so the issue is moot.
     */
-   if (!skip_atest)
+   if (!skip_atest && !early_coverage)
       coverage = nir_atest_pan(b, coverage, alpha);
 
    /* We discard depth/stencil writes if early fragment tests is forced. */

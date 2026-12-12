@@ -585,10 +585,90 @@ va_fuse_fclamp(bi_context *ctx)
             bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
             bi_instr *clamp = bi_fcmp_or_f32_to(&b, I->dest[0], x, lo, hi,
                                                 BI_CMPF_EQ, BI_RESULT_TYPE_I1);
-            clamp->fclamp = true;
+            clamp->fclamp = 1;
             lut[I->dest[0].value] = clamp;
             lut[t.value] = NULL;
             bi_remove_instruction(max);
+            bi_remove_instruction(I);
+            break;
+         }
+      }
+   }
+
+out:
+   ralloc_free(uses);
+   ralloc_free(lut);
+   ralloc_free(multiple);
+}
+
+/* PAN_G2_ISEL bit 17. The vendor compiler takes the minimum (maximum) of three values with
+ * one instruction of FCLAMP's class: FMIN(FMIN(a, b), c) with the inner one used once and in
+ * the same block becomes that instruction, carried like FCLAMP (fclamp 2 / 3). A chain of
+ * four FMIN (five values) ends up as two instructions, as in the vendor's code. */
+static void
+va_fuse_minmax3(bi_context *ctx)
+{
+   unsigned count = ctx->ssa_alloc;
+   bi_instr **lut = rzalloc_array(ctx, bi_instr *, count);
+   bi_instr **uses = rzalloc_array(ctx, bi_instr *, count);
+   BITSET_WORD *multiple = BITSET_RZALLOC(ctx, count);
+   const struct va_opcode_info info = valhall_opcodes[BI_OPCODE_FCMP_OR_F32];
+
+   if (!lut || !uses || !multiple)
+      goto out;
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_dest(I, d)
+         lut[I->dest[d].value] = I;
+      bi_foreach_ssa_src(I, s)
+         bi_record_use(uses, multiple, I, s);
+   }
+
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block_safe(block, I) {
+         if ((I->op != BI_OPCODE_FMIN_F32 && I->op != BI_OPCODE_FMAX_F32) ||
+             I->sem != BI_SEM_NAN_SUPPRESS || I->dest_mod)
+            continue;
+
+         for (unsigned s = 0; s < 2; s++) {
+            bi_index t = I->src[s], c = I->src[1 - s];
+
+            if (!bi_is_ssa(t) || t.swizzle != BI_SWIZZLE_H01 || t.abs || t.neg ||
+                c.swizzle != BI_SWIZZLE_H01 || c.abs || c.neg ||
+                BITSET_TEST(multiple, t.value))
+               continue;
+
+            bi_instr *inner = lut[t.value];
+            if (!inner || inner->op != I->op || inner->sem != BI_SEM_NAN_SUPPRESS ||
+                inner->dest_mod)
+               continue;
+
+            bool local = false;
+            bi_foreach_instr_in_block(block, J) {
+               if (J == I)
+                  break;
+               local |= J == inner;
+            }
+            if (!local)
+               continue;
+
+            bool ok = true;
+            for (unsigned i = 0; i < 2; i++) {
+               if ((inner->src[i].abs || inner->src[i].neg) && !info.srcs[i].absneg)
+                  ok = false;
+               if (inner->src[i].swizzle != BI_SWIZZLE_H01 && !info.srcs[i].widen)
+                  ok = false;
+            }
+            if (!ok)
+               continue;
+
+            bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
+            bi_instr *m = bi_fcmp_or_f32_to(&b, I->dest[0], inner->src[0], inner->src[1], c,
+                                            BI_CMPF_EQ, BI_RESULT_TYPE_I1);
+            m->fclamp = I->op == BI_OPCODE_FMIN_F32 ? 2 : 3;
+            lut[I->dest[0].value] = m;
+            lut[t.value] = NULL;
+            bi_remove_instruction(inner);
             bi_remove_instruction(I);
             break;
          }
@@ -612,4 +692,6 @@ va_optimize(bi_context *ctx)
 
    if (ctx->arch >= 15 && (pan_g2_isel() & 256))
       va_fuse_fclamp(ctx);
+   if (ctx->arch >= 15 && (pan_g2_isel() & 131072))
+      va_fuse_minmax3(ctx);
 }

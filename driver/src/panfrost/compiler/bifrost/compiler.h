@@ -709,9 +709,11 @@ typedef struct {
       struct {
          enum bi_result_type result_type; /* FCMP, ICMP */
          enum bi_cmpf cmpf;               /* CSEL, FCMP, ICMP, BRANCH */
-         /* FCMP_OR.f32 on v15 only: the instruction is FCLAMP(x, lo, hi), which
-          * has the compare's layout (see va_fuse_fclamp()) */
-         bool fclamp;
+         /* FCMP_OR.f32 on v15 only: the instruction is one of the three-source
+          * float instructions that have the compare's layout: 1 FCLAMP(x, lo, hi)
+          * (va_fuse_fclamp()), 2 the minimum and 3 the maximum of three values
+          * (va_fuse_minmax3()) */
+         uint8_t fclamp;
       };
 
       struct {

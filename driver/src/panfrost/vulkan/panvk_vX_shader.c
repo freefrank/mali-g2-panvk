@@ -560,6 +560,15 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    pan_preprocess_nir(nir, PAN_ARCH);
 }
 
+/* Alpha-to-coverage is known to be off for every draw with the pipeline this state is from
+ * (PAN_G2_NO_ATEST bit 2). */
+static bool
+g2_state_a2c_off(const struct vk_graphics_pipeline_state *state)
+{
+   return state && state->ms && !state->ms->alpha_to_coverage_enable &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -584,6 +593,11 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+      if (pan_g2_no_atest() & 4) {
+         bool a2c_off = g2_state_a2c_off(state);
+         _mesa_blake3_update(&blake3_ctx, &a2c_off, sizeof(a2c_off));
+      }
    }
 
    _mesa_blake3_final(&blake3_ctx, blake3_out);
@@ -2926,7 +2940,11 @@ panvk_compile_shader(struct panvk_device *dev,
        * to a driver-provided FAU instead of using the blend descriptors
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
-      NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false,
+      const bool a2c_off = g2_state_a2c_off(state);
+      NIR_PASS(_, nir, pan_nir_lower_fs_outputs,
+               pan_g2_fs_skip_atest(nir, PAN_ARCH, a2c_off)    ? 1
+               : pan_g2_fs_early_atest(nir, PAN_ARCH, a2c_off) ? 2
+                                                               : 0,
                0 /* fragcolor_nr_cbufs */);
 
       variant->own_bin = true;

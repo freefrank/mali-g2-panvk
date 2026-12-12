@@ -1632,10 +1632,12 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
                      rec[PANVK_G2_REC_IRD_DIFF] / secs, rec[PANVK_G2_REC_IRD_NOK] / secs,
                      rec[PANVK_G2_REC_IRD_WB] / secs, rec[PANVK_G2_REC_OWED_DEFER] / secs,
                      rec[PANVK_G2_REC_OWED_EMIT] / secs);
-      panvk_g2_trace("bufwstat per_s widen=%.0f/%.0f dispatch=%.0f draw=%.0f draw_writes=%.0f",
+      panvk_g2_trace("bufwstat per_s widen=%.0f/%.0f dispatch=%.0f draw=%.0f draw_writes=%.0f "
+                     "noatest=%.0f/a2c%.0f/late%.0f",
                      rec[PANVK_G2_REC_WIDEN_ELIG] / secs, rec[PANVK_G2_REC_WIDEN_APPLIED] / secs,
                      rec[PANVK_G2_REC_DISPATCH] / secs, rec[PANVK_G2_REC_DRAW] / secs,
-                     rec[PANVK_G2_REC_DRAW_WRITES] / secs);
+                     rec[PANVK_G2_REC_DRAW_WRITES] / secs, rec[PANVK_G2_REC_NOATEST] / secs,
+                     rec[PANVK_G2_REC_NOATEST_A2C] / secs, rec[PANVK_G2_REC_NOATEST_LATE] / secs);
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
       extwait = extwaits = max_extwait = 0;

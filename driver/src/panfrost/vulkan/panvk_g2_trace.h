@@ -46,6 +46,11 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_DISPATCH,
    PANVK_G2_REC_DRAW,
    PANVK_G2_REC_DRAW_WRITES,
+   /* draws whose fragment shader has no ATEST; those with alpha-to-coverage on; those
+    * whose depth / stencil update or kill came out late */
+   PANVK_G2_REC_NOATEST,
+   PANVK_G2_REC_NOATEST_A2C,
+   PANVK_G2_REC_NOATEST_LATE,
    PANVK_G2_REC_COUNT,
 };
 

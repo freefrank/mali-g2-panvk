@@ -1376,8 +1376,16 @@ bi_pack_valhall(bi_context *ctx, struct util_dynarray *emission)
              * type, opcode1 (bits 51-52) MINMAX3. The compare was built with eq and i1,
              * which leave sem, neg2, abs2 and widen2 at their defaults. */
             if (I->op == BI_OPCODE_FCMP_OR_F32 && I->fclamp) {
+               /* opcode2: 1 FCLAMP; the vendor compiler's code has 0 and 3 where a
+                * shader takes the minimum and the maximum of three values.
+                * PAN_G2_ISEL bit 18 swaps those two (to find out which is which). */
+               unsigned opcode2 = 1;
+               if (I->fclamp != 1) {
+                  const bool max = (I->fclamp == 3) != !!(pan_g2_isel() & 262144);
+                  opcode2 = max ? 3 : 0;
+               }
                encoded &= ~(UINT64_C(7) << 30);
-               encoded |= (UINT64_C(2) << 30) | (UINT64_C(3) << 51);
+               encoded |= ((uint64_t)opcode2 << 31) | (UINT64_C(3) << 51);
             }
             hex = encoded;
          }

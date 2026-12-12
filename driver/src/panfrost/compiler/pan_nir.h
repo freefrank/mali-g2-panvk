@@ -257,6 +257,8 @@ bool pan_nir_lower_image_ms(nir_shader *shader);
 bool pan_nir_lower_image_64bit(nir_shader *shader);
 
 bool pan_nir_lower_var_special_pan(nir_shader *shader);
+bool pan_nir_g2_fold_frag_w(nir_shader *shader);
+bool pan_nir_g2_lut3(nir_shader *shader);
 bool pan_nir_lower_noperspective_vs(nir_shader *shader);
 
 bool pan_nir_lower_vs_inputs(nir_shader *shader);
@@ -372,7 +374,10 @@ bool pan_nir_lower_framebuffer(nir_shader *shader,
                                unsigned blend_shader_nr_samples,
                                bool broken_ld_special);
 
-bool pan_nir_lower_fs_outputs(nir_shader *shader, bool skip_atest,
+/* skip_atest: 0 ATEST at the end, 1 none, 2 right after the last discard with a constant
+ * alpha (PAN_G2_NO_ATEST bit 3; falls back to the end when the shader has no discard or
+ * writes depth, stencil or the sample mask). */
+bool pan_nir_lower_fs_outputs(nir_shader *shader, unsigned skip_atest,
                               unsigned fragcolor_nr_cbufs);
 
 uint32_t pan_nir_collect_noperspective_varyings_fs(nir_shader *s);

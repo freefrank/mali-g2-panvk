@@ -3126,6 +3126,9 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          out->earlyzs =
             pan_earlyzs_get(no_discard ? fs->fs.earlyzs_lut_nd : fs->fs.earlyzs_lut,
                             writes_zs || oq, alpha_to_coverage, zs_always_passes, zs_read);
+         if (fs->info.fs.g2_no_atest && (out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE ||
+                                         out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_LATE))
+            panvk_g2_rec_stat(PANVK_G2_REC_NOATEST_LATE);
 
 #if PAN_ARCH == 15
          bool g2_zs_early = false;
@@ -4604,6 +4607,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       }
 
       panvk_g2_rec_stat(PANVK_G2_REC_DRAW);
+      if (fs_var && fs_var->info.fs.g2_no_atest) {
+         panvk_g2_rec_stat(PANVK_G2_REC_NOATEST);
+         if (cmdbuf->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable)
+            panvk_g2_rec_stat(PANVK_G2_REC_NOATEST_A2C);
+      }
       if (vs->info.writes_global || (fs_var && fs_var->info.writes_global))
          panvk_g2_rec_stat(PANVK_G2_REC_DRAW_WRITES);
       if (fs_var && fs_var->info.writes_global)

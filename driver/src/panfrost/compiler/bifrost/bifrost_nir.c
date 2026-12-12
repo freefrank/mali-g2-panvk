@@ -1198,6 +1198,11 @@ bifrost_postprocess_nir(nir_shader *nir,
       NIR_PASS(_, nir, pan_nir_lower_sample_pos);
       NIR_PASS(_, nir, nir_lower_frag_coord_to_pixel_coord);
       NIR_PASS(_, nir, pan_nir_lower_var_special_pan);
+      if (gpu_arch >= 15 && pan_g2_fold_frag_w()) {
+         NIR_PASS(_, nir, pan_nir_g2_fold_frag_w);
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
 
       NIR_PASS(_, nir, nir_lower_mediump_io, nir_var_shader_out, 0, false);
 

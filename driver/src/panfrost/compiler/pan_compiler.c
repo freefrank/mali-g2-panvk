@@ -131,6 +131,79 @@ pan_g2_ubo_push(void)
    return debug_get_option_g2_ubo_push();
 }
 
+/* PAN_G2_NO_ATEST (experiment, default 0): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_no_atest, "PAN_G2_NO_ATEST", 0)
+
+unsigned
+pan_g2_no_atest(void)
+{
+   return debug_get_option_g2_no_atest();
+}
+
+/* PAN_G2_FOLD_FRAG_W (default 0): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_fold_frag_w, "PAN_G2_FOLD_FRAG_W", 0)
+
+unsigned
+pan_g2_fold_frag_w(void)
+{
+   return debug_get_option_g2_fold_frag_w();
+}
+
+/* PAN_G2_LUT3 (default 0): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_lut3, "PAN_G2_LUT3", 0)
+
+unsigned
+pan_g2_lut3(void)
+{
+   return debug_get_option_g2_lut3();
+}
+
+bool
+pan_g2_fs_skip_atest(const nir_shader *nir, unsigned arch, bool a2c_off)
+{
+   if (arch < 15 || !(pan_g2_no_atest() & 3) || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   if ((pan_g2_no_atest() & 4) && !a2c_off)
+      return false;
+   if (!nir->info.fs.uses_discard && !(pan_g2_no_atest() & 1))
+      return false;
+
+   if (nir->info.fs.uses_discard && !(pan_g2_no_atest() & 2))
+      return false;
+
+   return !nir->info.writes_memory &&
+          !nir->info.outputs_read && !nir->info.fs.uses_fbfetch_output &&
+          !(nir->info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) |
+                                         BITFIELD64_BIT(FRAG_RESULT_STENCIL) |
+                                         BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK)));
+}
+
+bool
+pan_g2_fs_early_atest(const nir_shader *nir, unsigned arch, bool a2c_off)
+{
+   if (arch < 15 || !(pan_g2_no_atest() & 8) || nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+   if ((pan_g2_no_atest() & 4) && !a2c_off)
+      return false;
+
+   return nir->info.fs.uses_discard;
+}
+
+static bool
+g2_nir_has_atest(nir_shader *s)
+{
+   nir_foreach_function_impl(impl, s) {
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_intrinsic &&
+                nir_instr_as_intrinsic(instr)->intrinsic == nir_intrinsic_atest_pan)
+               return true;
+         }
+      }
+   }
+   return false;
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_pilot, "PAN_G2_PILOT", 0)
 
 unsigned
@@ -213,7 +286,8 @@ pan_g2_compiler_key(void)
       pan_g2_ra_tight(),       pan_g2_resched(),  pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(), pan_g2_gcm_vn(),
       pan_g2_select_limit(),   pan_g2_pilot() | (pan_g2_tex_size_fau() << 8),
-      pan_g2_ubo_push(),
+      pan_g2_ubo_push(),       pan_g2_no_atest(),
+      pan_g2_fold_frag_w() | (pan_g2_lut3() << 8),
    };
    return _mesa_hash_data(vals, sizeof(vals)) | 1;
 }
@@ -400,6 +474,7 @@ pan_shader_update_info(struct pan_shader_info *info, nir_shader *s,
          info->fs.writes_coverage = true;
 
       info->fs.outputs_read = s->info.outputs_read;
+      info->fs.g2_no_atest = !g2_nir_has_atest(s);
 
       info->fs.sample_shading = s->info.fs.uses_sample_shading;
       info->fs.untyped_color_outputs = s->info.fs.untyped_color_outputs;
@@ -482,6 +557,27 @@ pan_shader_compile(nir_shader *s, struct pan_compile_inputs *inputs,
 
    NIR_PASS(_, s, nir_inline_sysval, nir_intrinsic_load_printf_buffer_size,
             PAN_PRINTF_BUFFER_SIZE - 8);
+
+   /* Also done in bifrost_postprocess_nir(), before the texture lowering can use it; here
+    * for NIR that was lowered without it (a replayed dump). */
+   if (arch >= 15 && pan_g2_fold_frag_w() && s->info.stage == MESA_SHADER_FRAGMENT) {
+      bool folded = false;
+      NIR_PASS(folded, s, pan_nir_g2_fold_frag_w);
+      if (folded) {
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+      }
+   }
+
+   if (arch >= 15 && pan_g2_lut3()) {
+      bool rebuilt = false;
+      NIR_PASS(rebuilt, s, pan_nir_g2_lut3);
+      if (rebuilt) {
+         NIR_PASS(_, s, nir_opt_copy_prop);
+         NIR_PASS(_, s, nir_opt_dce);
+         NIR_PASS(_, s, nir_opt_cse);
+      }
+   }
 
    if (arch >= 6) {
       bifrost_compile_shader_nir(s, inputs, binary, info);

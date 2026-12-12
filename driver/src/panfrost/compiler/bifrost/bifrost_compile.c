@@ -4699,6 +4699,9 @@ pan_g2_fuse_csel(void)
  *           parallel copy per predecessor (g2_merge_join_copies).
  *   bit 16: (x >> n) & m with a shift used once becomes one RSHIFT_AND.i32
  *           (g2_fuse_rshift_and).
+ *   bit 17: FMIN(FMIN(a, b), c) and FMAX(FMAX(a, b), c) become one three-source
+ *           instruction of FCLAMP's class (va_fuse_minmax3).
+ *   bit 18: with bit 17, the two opcodes are swapped (only to find out which is which).
  * Bit 14 is in bifrost_nir.c.
  */
 DEBUG_GET_ONCE_NUM_OPTION(g2_isel, "PAN_G2_ISEL", 255)
