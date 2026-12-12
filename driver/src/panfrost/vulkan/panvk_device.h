@@ -142,6 +142,11 @@ struct panvk_device {
 
    struct panvk_device_draw_context* draw_ctx;
    struct g2_fsprof *g2_fsprof;
+   /* PAN_G2_BDA_PUSH, see g2_bda_push_widen_dst(): set once a buffer with
+    * SHADER_DEVICE_ADDRESS usage was created, and once a shader with promoted words was loaded
+    * (compiled or from a cache). */
+   uint32_t g2_bda_buffer_seen;
+   uint32_t g2_promo_seen;
 
    struct {
       bool initialized;

@@ -32,6 +32,8 @@
 #include "vk_log.h"
 #include "vk_physical_device.h"
 #include "vk_util.h"
+#include "util/hash_table.h"
+#include "util/u_debug.h"
 
 #define SPIR_V_MAGIC_NUMBER 0x07230203
 
@@ -291,6 +293,26 @@ vk_spirv_to_nir(struct vk_device *device,
    nir_validate_shader(nir, "after spirv_to_nir");
    if (mem_ctx != NULL)
       ralloc_steal(mem_ctx, nir);
+
+   /* PANVK_G2_DUMP_SPV=1 (debug.mesa.panvk.g2.dump.spv): write every module that gets
+    * translated to Download/panvk-spv/<stage>-<hash>.spv and name the shader after the hash, so
+    * the driver can say which binary came from which module. Only modules that miss the
+    * pipeline cache come through here. Off by default. */
+   static int g2_dump_spv = -1;
+   if (g2_dump_spv < 0)
+      g2_dump_spv = debug_get_bool_option("PANVK_G2_DUMP_SPV", false);
+   if (g2_dump_spv && !internal) {
+      const uint32_t h = _mesa_hash_data(spirv_data, spirv_size_B);
+      char path[128];
+      snprintf(path, sizeof(path), "/storage/emulated/0/Download/panvk-spv/%u-%08x.spv",
+               (unsigned)stage, h);
+      FILE *f = fopen(path, "wbx");
+      if (f) {
+         fwrite(spirv_data, 1, spirv_size_B, f);
+         fclose(f);
+      }
+      nir->info.name = ralloc_asprintf(nir, "g2spv-%08x-%s", h, entrypoint_name);
+   }
 
    nir->info.internal = internal;
 

@@ -202,7 +202,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 - **设备连接。** 平板的无线调试端口断网后会变。用端口扫描（30000–49999）找（2.1）。2.20 时端口为 34275，2026-12-11 起为 34765，`st-send.sh` 和 `tablet-st-scan.sh` 已改。
 - **内存。** 2.14 的 CPU 采样时整机可用内存只有约 470 MB，swap 用了 5.3 GB。这种状态下的数字要注意。
 
-## 2. 实验记录（2.1–2.57）
+## 2. 实验记录（2.1–2.58）
 
 每节先给结论。旧实验的细节和原始数字见快照中同编号的章节，新增实验附有对应证据路径。
 
@@ -1875,6 +1875,83 @@ exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
 - **UBO 搬进 FAU 先不做**：条数占比小（上面的 4.6%），最热的三个 shader 几乎没有 `LD_PKA`，`08eaafce` 的 FAU 已经用到 126 字；拷贝在顶点 / tiler 队列上做，`g2_bda_push_widen_dst` 的加宽会让那个队列在 TOTK 每帧约 200 个全局屏障上等片元，正好是已经占差距四成的无迭代器时段。要做的话先用 `tiles_ubo` 合成用例量出每条属性消息的周期数。
 - `g2_bda_push_widen_dst` 只看全局开关 `PAN_G2_BDA_PUSH`，不看命令缓冲里有没有带预载字的 shader。TOTK 没有这样的 shader，加宽却照样生效。
 
+### 2.58 2026-12-11 TOTK：`PAN_G2_BDA_PUSH` 的屏障加宽白等，改成只在建过 device address buffer 的设备上加宽（−6% 周期）；HSR 复测；热点 shader 单独对原厂
+
+脚本 `work/lor-if104/chain-totk-sw.sh`，数据 `sgtotk/{s1d,s2d,s3d,swd,s1b,s2b,swb,s1f,s2f}-cnt.json`。exp110，412.8 MHz，DDR 锁最高档，只改属性；改了编译缓存键的开关先预热一轮。每帧，千。
+
+| | 默认（4 轮） | `PAN_G2_BDA_PUSH=0`（3 轮） | `PANVK_G2_ZS_GUARD_FPK=3`（2 轮） |
+|---|---:|---:|---:|
+| 帧率 | 21.94 / 22.05 / 21.72 / 21.63 | 24.97 / 22.88 / 21.89 | 21.96 / 22.14 |
+| `skipped` | 0 | 0 / 0 / 4 | 0 |
+| `GPU_ACTIVE` | 13 491 / 13 580 / 14 098 / 13 839 | 12 771 / 12 247 / 12 731 | 14 004 / 13 066 |
+| 无迭代器 | 3 830 / 3 834 / 3 950 / 3 947 | 3 452 / 3 027 / 3 102 | |
+| `CSHWIF0_WAIT_BLOCKED` | 7 782 – 8 170 | 5 908 / 5 747 / 5 982 | |
+| `MCU_ACTIVE` | 4 766 – 4 926 | 4 708 / 4 264 / 4 396 | |
+| `ITER_FRAG_ACTIVE` | 7 613 – 7 992 | 7 322 / 7 235 / 7 558 | |
+| 每千三角形 `GPU_ACTIVE` | 40.86 / 41.46 / 40.20 / 39.91 | 38.35 / 36.46 / 35.80 | |
+| 线程 / quad | 0.744 – 0.746 | | 0.746 / 0.745 |
+
+- **`PAN_G2_BDA_PUSH=0` 每帧少约 8.5% 周期**（无迭代器 −0.7 到 −0.8 M，`CSHWIF0_WAIT_BLOCKED` −2 M）。TOTK 没有一个 shader 带预载字（导出的 247 个模块里没有 `PhysicalStorageBufferAddresses`），这部分全是 `g2_bda_push_widen_dst` 的加宽：TOTK 每帧约 200 个只挡片元的屏障，加宽以后顶点 / tiler 队列也跟着等。帧率的变化比周期小（2–4%），因为帧时间里还有一段串行的 CPU。24.97 那一轮是带诊断的预热轮，周期数和另两轮一样，只是空闲少，原因没查。
+- **`ZS_GUARD_FPK=3` 对 TOTK 没有影响**（线程 / quad 不变，周期在默认的范围里）。2.55 欠的 TOTK 检查补上了。
+- 预热轮顺带导出了 157 个 TOTK 片元 shader 的 NIR（`sgtotk/nir/`）。主机重放出来的大小和平板上的二进制对不上（`replay_nir` 的输入和驱动里不完全一样），所以改成在驱动里直接导 SPIR-V 并记下对应的二进制哈希，见下。
+
+**exp111（按特性位判断，对 TOTK 无效）。** `g2_bda_push_widen_dst` 先看设备：没有开 `bufferDeviceAddress` 特性、也没有加载过带预载字的 shader（`dev->g2_promo_seen`，`panvk_shader_upload` 里置位）就不加宽；`PANVK_G2_BDA_WIDEN_ALWAYS=1`（`debug.mesa.panvk.g2.bda.widen.always`）恢复成总是加宽。`chain111.sh`（数据 `sgtotk/{xw,x1,a1,x2,a2}-cnt.json`、`sg111/`）：
+
+- 回归 36/36；`vulkan_bdawrite` 四个用例 200 帧全对，但 trace 文件没建出来，没拿到 `promoted=` 的计数，而且这个用例自己开了特性位，测不到新逻辑。
+- TOTK（412.8 MHz）默认两轮 `GPU_ACTIVE` 13 713 / 13 511、`CSHWIF0_WAIT_BLOCKED` 7 962 / 7 806，总是加宽两轮 13 507 / 13 909、7 795 / 8 081：**没有差别**。TOTK 的 247 个模块里没有 `PhysicalStorageBufferAddresses`，但它开了特性位（开了不用），所以门控恒为真。
+- LOR（979.2 MHz、DDR 锁定、带计数器）默认 59.99 / 59.99 fps、`GPU_ACTIVE` 15 814 / 15 738；总是加宽 57.57 / 59.98、16 431 / 15 731。两臂在 LOR 上走同一条路径，57.57 那轮（`CSHWIF0_WAIT_BLOCKED` 10 883，其余 61–78）是离群值。
+
+**exp112 / exp113：改成看有没有建过带 `SHADER_DEVICE_ADDRESS` 用途的 buffer**（`dev->g2_bda_buffer_seen`，`panvk_CreateBuffer` 里置位；`g2_promo_seen` 留着兜底）。预载字读的地址只能来自这种 buffer，而 buffer 一定先于对它的写入和屏障建出来，所以这个条件没有“屏障录完才出现第一个 promo shader”的窗口。两个标志第一次置位时各打一行日志（`panvk g2: first ...`）。exp113 = exp112 加下面的 `PANVK_G2_HSR_PASS`，默认行为相同。`chain113.sh`（exp113，md5 `232752a9cfca7ae97c7378fc6907ee3e`；数据 `sgtotk/{xw,x1,a1,x2,a2,x3}-cnt.json`、`sg113/`）：
+
+| TOTK 412.8 MHz，每帧，千 | 默认 x1 / x2 / x3 | 总是加宽 a1 / a2 |
+|---|---:|---:|
+| 帧率 | 22.35 / 22.54 / 22.79 | 21.64 / 21.54 |
+| `GPU_ACTIVE` | 12 744 / 12 871 / 12 725 | 13 779 / 13 399 |
+| 无迭代器 | 3 116 / 3 136 / 3 094 | 3 905 / 3 790 |
+| `CSHWIF0_WAIT_BLOCKED` | 6 007 / 6 059 / 5 993 | 7 963 / 7 736 |
+| `MCU_ACTIVE` | 4 415 / 4 437 / 4 386 | 4 854 / 4 720 |
+
+- **TOTK 默认配置每帧少约 6% 周期，帧率 +4.5%**（22.56 对 21.59），`skipped` 0–1。TOTK 整轮没有打出 “first buffer with a device address”。
+- `vulkan_bdawrite`（trace 文件先建好）：拷贝写入和 compute 写入各 200 帧全对，trace 里 `bdapush stage=4 ... promoted=3 words=12`，日志里两个标志都置位，即门控在用到预载字的程序里自己打开；`PAN_G2_BDA_PUSH=0` 对照 `promoted=0`、全对。回归 36/36。
+- LOR（979.2 MHz、DDR 锁定）59.99 / 59.98 fps，`GPU_ACTIVE` 15 739（exp111 是 15 814 / 15 738），不变。LOR 的 `CSHWIF0_WAIT_BLOCKED` 各轮之间在 61–78 和一万多之间跳，是队列绑到哪个接口的差别，不是性能信号。
+- dmesg 0，属性、DDR、GPU 频率、LOR 的库都已还原。
+
+另加 `PANVK_G2_DUMP_SPV=1`（`debug.mesa.panvk.g2.dump.spv`，默认关）：`vk_spirv_to_nir` 把每个翻译的模块写到 `Download/panvk-spv/<stage>-<hash>.spv`，并把哈希放进 shader 名字；`panvk_compile_nir` 往 `Download/panvk-spv/map.txt` 追加一行“阶段、二进制哈希、字节数、模块名”，哈希和 `PANVK_G2_DUMP_BIN` / `PANVK_G2_FS_PROFILE` 打出来的是同一个。只有没命中管线缓存的模块会经过这里。
+
+**命令流开关在 TOTK 上没有收益**（`chain-totk-ni.sh`，exp111，412.8 MHz，`sgtotk/{n1,nfd,nfi,nlw,n2,nall}-cnt.json`）：`GPU_ACTIVE` 默认 13 339 / 13 080；`PANVK_G2_FLUSH_DEDUP=1` 13 068；`PANVK_G2_FRAG_IMPLICIT_INV=1` 13 215；`PANVK_G2_LAZY_WAITS=1` 14 507（`MCU_ACTIVE` 6 285，默认 4 600–4 700）；三个都开 14 111。前两个在噪声里，`LAZY_WAITS` 变差。
+
+**HSR 预处理复测**（`chain-totk-hsr.sh` exp111、`chain113.sh` exp113；每帧，千；原厂是 2.57 的 `a412v1`）
+
+| | 关 | `HSR=1` | `HSR=1` 只开带颜色和深度的 pass | 只开带颜色、无深度的 pass | 只开纯深度 pass | 原厂 |
+|---|---:|---:|---:|---:|---:|---:|
+| `FRAG_PRIMITIVES_OUT_PRE_PASS` | 0 | 67 | 60 | 6 | 0 | 58 |
+| `FRAG_QUADS_HSR_BUF_EZS_UPDATE` | 0 | 7 530 | 1 445 | 5 714 | 0 | 2 300 |
+| `FRAG_QUADS_HSR_BUF_KILLED` | 0 | 180 | 173 | 5 | 0 | 178 |
+| `FRAG_PRIMITIVES_HSR_CULLED` | 0 | 7 | 6 | 1 | 0 | 6 |
+| `FRAG_WARPS_PRE_PASS` | 0 | 792 | 768 | 0 | 2 | 141 |
+| `FRAG_MAIN_PASS_STALLED_BY_PRE_PASS` | 0 | 35 532 | 26 960 | 6 742 | 156 | 5 135 |
+| `FRAG_SHADER_THREADS` | 17 887 | 17 577 | 16 805 | 17 271 | 17 895 | 15 748 |
+| `GPU_ACTIVE` | 12 744 – 14 100 | 14 176 | 12 525 | 12 288 | 12 965 | 8 798 |
+
+- `PANVK_G2_HSR_PASS`（`debug.mesa.panvk.g2.hsr.pass`，exp113，配合 `PANVK_G2_HSR`）：0 所有 pass；1 带颜色附件；2 带颜色和深度 / 模板；3 带颜色、无深度；4 纯深度。
+- 我们开 HSR 以后剔除的量和原厂一样（约 6–7 千图元、18 万 quad），所以**原厂比我们少的约 165 万线程不是 HSR 剔掉的**，来源没查到。
+- 多出来的预处理 quad 是无深度的全屏 pass（6 千图元 571 万 quad，什么也剔不掉）。只开带深度的 pass 以后图元数、剔除数和原厂对上，但预处理里跑 shader 的 warp 是 768 对 141，主通道被卡 2 696 万对 513 万核周期。猜想是带 discard 的 draw：我们让它们 `hsr_can_cull`、`HSR_UPDATE_LATE`，预处理就得先跑 shader；没验证。
+- 各档的 `GPU_ACTIVE` 都在默认的波动范围里（按每千三角形算 36.0–37.1），HSR 现在是不赚不赔，保持默认关。原厂抓包（`work/lor-tex98/vcap87/vendor-small`）里单个全屏 pass 的 `FLAGS_0` 是 `0x17808`（四个 HSR 位全开），draw 的 `DCD2` 是 `0x0f001000`，和我们开 HSR 时一样；`DCD0` 原厂 `0x04811003`、我们 `0x0481100b`（Pixel Kill 原厂 FORCE_EARLY，我们 WEAK_EARLY）。
+
+**热点 shader 单独对原厂**（`chain-fsrun-totk.sh`，`vulkan_fsrun`，979.2 MHz、DDR 锁定，1920×1120，uniform 全零、默认纹理；每 pass 耗时取 9 个 pass 减 1 个 pass 再除以 8，两轮；原厂代码从 `sgfs/cap-*` 的快照里数非零字）
+
+| 二进制（模块） | 权重 | 每 pass µs 原厂 | 我们 | 指令字 原厂 | 我们 |
+|---|---:|---:|---:|---:|---:|
+| `3a73c962`（`475519b1`，SMAA 权重） | 19.8% | 439 / 445 | 460 / 410 | 336 | 661 |
+| `7d5010c1`（`35e1a81a`） | 13.2% | 226 / 235 | 262 / 236 | 385 | 448 |
+| `9160acde`（`4eee7720`） | 4.7% | 169 / 175 | 202 / 187 | 约 137 | 160 |
+
+- 六个热点 shader 都对上了模块（`sgtotk/spv/map.txt`）。这三个只读 `gl_FragCoord`，能单独跑；输出哈希两边一致。耗时是原厂的 1.0–1.15 倍，**不是游戏里发射指令 1.5 倍的来源**。uniform 全零时走哪条路径不保证和游戏里一样，这个结论只对这组输入成立。
+- `3a73c962` 的条数差一倍是因为我们把搜索循环展开了（`TEX_SINGLE` 63 对 35，`BRANCH` 77 对 25），默认纹理下每个像素都走重路径，耗时相同。
+- 原厂把带 `RelaxedPrecision` 的 shader 编成 16 位双通道指令（`FADD.v2f16`、`FMUL.v2f16`、`FMA.v2f16`、`MKVEC.v2i16`）。TOTK 的 123 个片元模块里只有 3 个带这个标记（`35e1a81a` 是其中之一），不是主因。
+- 另外三个（`eee75a23`、`1ae1c032`、`522a3d75`）在 `vulkan_fsrun` 里跑不了：它们用了工具不提供的 set 1 资源，原厂驱动下 GPU 在地址 0 缺页（dmesg 20 行，只影响测试进程），`522a3d75` 有 5 个颜色输出。**不要再用原厂驱动这样跑它们。**
+- 下一步用 `PANVK_G2_SKIP_FS_HASH` 逐个丢掉热点 shader 的 draw，量它们在游戏里各占多少周期（`chain-totk-skip.sh`）。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -1897,7 +1974,7 @@ exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
 
 （阴影依据已更新到 2.35，其余项目保留 2.28、2.29 的记录。）
 
-0. **TOTK 每帧 GPU 周期是原厂的 1.5–1.6 倍**（2.57，412.8 MHz、DDR 锁定下 14.1 M 对 8.9 M，21.7 对 27.7 fps）。差的 5.26 M 里片元迭代器 2.59、无迭代器时段 2.06、tiler 0.51。片元侧：前五个全屏 shader 占静态权重六成，要拿它们的 SPIR-V 去比原厂的编译结果；我们多着色 13% 的线程（原厂的 FPK / HSR）。无迭代器侧：先看 `BDA_PUSH` 的屏障加宽在 TOTK 上白等了多少。
+0. **TOTK 每帧 GPU 周期是原厂的 1.5–1.6 倍**（2.57，412.8 MHz、DDR 锁定下 14.1 M 对 8.9 M，21.7 对 27.7 fps）。差的 5.26 M 里片元迭代器 2.59、无迭代器时段 2.06、tiler 0.51。2.58 之后默认配置是 12.8 M（22.6 fps，约 1.45 倍）：`BDA_PUSH` 的屏障加宽对没建过 device address buffer 的设备不再生效（−6%）。片元侧：三个只读 `gl_FragCoord` 的热点 shader 单独跑和原厂持平（1.0–1.15 倍），不是来源；下一步用 `PANVK_G2_SKIP_FS_HASH` 量每个热点 shader 在游戏里的真实开销。我们多着色约 10% 的线程，不是 HSR 剔掉的（开 HSR 后剔除量和原厂一样），来源没查到。无迭代器侧还多约 1.2 M（原厂没有跨队列等待，`CSHWIF0_WAIT_BLOCKED` 6.0 M 对 0.28 M）。
 1. **投影 shader 每线程的指令数。** 2.45 已分别计时：投影 10 个 draw 每帧 2.1 M，深度图 34 个 draw 0.1 M。单独复现里原厂每线程 105 条、我们 164 条，半影外每个 pass 174 µs 对 249 µs。按 2.45 的八类原因改编译器和 panvk，验收用复现的每 pass 时间和游戏里丢 B 的差。深度图那组的候选（没有颜色附件时删掉颜色输出）排在后面。
 2. **`PAN_G2_BDA_PUSH`**：旧值和分支外读取已修（2.37）。剩每个 draw 重新拷；默认开不开等用户决定。它是目前最大的一项已测收益（−7.1%）。
 3. **`CRC_BPP=8` 为什么读变多**（2.29）：先离线看 CRC 无效时的 `force_clean_tile_write` 和预载模式，再决定要不要上平板。
@@ -1917,6 +1994,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | --- | --- | --- |
 | `PANVK_G2_DIAGNOSTICS` | 0 | 1 时记录事件日志到 `Download/panvk-g2-driver-events.log`（文件要预先建好，8 MiB 上限），每 5 s 输出一行 `submitstat`（含 `extwait_ms`：提交在 CPU 上等外来 fence 的时间）和 `acqstat`（每秒 acquire 数、fence 未触发的次数、release 到下一次 acquire 的时间，2.26），每 2 万次绘制输出一次 early-ZS 直方图，并转储大 shader 的 NIR。这时 `PANVK_DEBUG` 才会被解析 |
 | `PANVK_G2_HSR` | 0 | 0/1/2，见 2.2 和 2.23。LOR 无收益，TOTK 变慢 |
+| `PANVK_G2_HSR_PASS` | 0 | 配合 `PANVK_G2_HSR`：哪些 pass 开预处理。0 全部，1 带颜色附件，2 带颜色和深度，3 带颜色无深度，4 纯深度（2.58） |
+| `PANVK_G2_DUMP_SPV` | 0 | 把翻译的 SPIR-V 模块写到 `Download/panvk-spv/`，`map.txt` 记二进制哈希到模块的对应（2.58） |
 | `PANVK_G2_HSR_DISCARD` | 0 | 有 discard 但不写内存的片元 shader 也允许被 HSR 剔除。LOR 上剔除图元但主通道变慢，见 2.23 |
 | `PANVK_G2_SKIP_FS`、`PANVK_G2_SKIP_FS2` | 0 | 只用于测量：片元 shader 二进制字节数等于给定值的 draw 直接丢掉，画面会错。见 2.24 |
 | `PANVK_G2_SKIP_FS_HASH`、`PANVK_G2_SKIP_FS_HASH2` | 0 | 只用于测量：片元二进制哈希（`FS_PROFILE` / `DUMP_BIN` 打出来的）等于给定值的 draw 直接丢掉。见 2.45 |
@@ -1975,7 +2054,8 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_RA_TIGHT` | 0 | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。LOR 上无收益（2.16） |
 | `PAN_G2_UNIFORM_IF` | **8**（2.55 起） | N：条件 uniform、分支体至少 N 条指令的 if 不拍平，进编译器 key。LOR 上无收益（2.11） |
 | `PAN_G2_HOIST` | 0 | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。LOR 上无收益（2.15） |
-| `PAN_G2_BDA_PUSH` | **5**（2.55 起） | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取（只限无条件读取的首尾字节之间），位 3 去掉这个范围限制（只用于测量）。会写内存的 shader 不提升。LOR 锁 DDR 后 `=5` 是 −7.1%（2.28，范围规则之前测的）；旧值和分支外读取已修（2.37） |
+| `PAN_G2_BDA_PUSH` | **5**（2.55 起） | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取（只限无条件读取的首尾字节之间），位 3 去掉这个范围限制（只用于测量）。会写内存的 shader 不提升。LOR 锁 DDR 后 `=5` 是 −7.1%（2.28，范围规则之前测的）；旧值和分支外读取已修（2.37）。配套的屏障加宽只在建过 `SHADER_DEVICE_ADDRESS` buffer 的设备上生效（2.58） |
+| `PANVK_G2_BDA_WIDEN_ALWAYS` | 0 | 1 = 屏障加宽对所有设备生效（2.58 之前的行为），只用于对照 |
 | `PAN_G2_LINK_VARY` | 0 | 1：VS 和 FS 一起编译时删掉 FS 不读的 VS 输出（进编译器缓存 key）。LOR 上帧时间不变（2.22） |
 | `PAN_G2_GCM_VN` | **4**（2.55 起） | 位 0 片元、位 1 其它阶段：`bi_optimize_late` 里的 `nir_opt_gcm` 打开值编号，兄弟块里相同的值合并到最近的公共支配块（进编译器缓存 key）。LOR 每帧 GPU_ACTIVE −8.3%，TOTK 未测（2.25） |
 | `PAN_G2_PRELOAD_DIRECT` | 0 | v15 片元 shader 直接用 r0–r4 里的输入，不在开头搬寄存器；blend shader 的寄存器约定一起变，进编译器 key。LOR 帧率不变（2.18、2.20） |

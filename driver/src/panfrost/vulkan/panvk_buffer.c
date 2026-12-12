@@ -11,6 +11,8 @@
 #include "pan_props.h"
 
 #include "vk_log.h"
+#include "util/log.h"
+#include "util/u_atomic.h"
 
 VKAPI_ATTR uint64_t VKAPI_CALL
 panvk_GetBufferOpaqueCaptureAddress(VkDevice _device,
@@ -118,6 +120,14 @@ panvk_CreateBuffer(VkDevice _device, const VkBufferCreateInfo *pCreateInfo,
       result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto err_destroy_buffer;
    }
+
+   /* Words promoted from loads through a device address (PAN_G2_BDA_PUSH) can only read a
+    * buffer created with this usage, and the buffer exists before anything writes to it. */
+   if ((buffer->vk.usage & VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT) &&
+       !p_atomic_read(&device->g2_bda_buffer_seen) &&
+       !p_atomic_xchg(&device->g2_bda_buffer_seen, 1))
+      mesa_logi("panvk g2: first buffer with a device address, fragment barriers now hold "
+                "the vertex queue too");
 
    if (buffer->vk.create_flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) {
       uint64_t va_range = panvk_buffer_get_sparse_size(buffer);

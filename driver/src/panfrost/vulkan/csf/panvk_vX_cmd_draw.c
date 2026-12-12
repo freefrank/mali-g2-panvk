@@ -30,6 +30,29 @@
  * is what tile-size selection gives whenever depth is the limiting factor. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_hsr, "PANVK_G2_HSR", 0)
 
+/* PANVK_G2_HSR_PASS (debug.mesa.panvk.g2.hsr.pass), with PANVK_G2_HSR: which render passes get
+ * the prepass. 0 every pass; 1 passes with a colour target (a depth-only pass has no fragment
+ * shading for the prepass to save); 2 passes with a colour target and depth/stencil; 3 passes
+ * with a colour target and no depth/stencil; 4 depth-only passes (3 and 4 are controls). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_hsr_pass, "PANVK_G2_HSR_PASS", 0)
+
+static bool
+g2_hsr_pass_allowed(const struct pan_fb_layout *fb)
+{
+   bool colour = false;
+   for (unsigned i = 0; i < fb->rt_count; i++)
+      colour |= fb->rt_formats[i] != PIPE_FORMAT_NONE;
+   const bool zs = fb->z_format != PIPE_FORMAT_NONE || fb->s_format != PIPE_FORMAT_NONE;
+
+   switch (debug_get_option_g2_hsr_pass()) {
+   case 1: return colour;
+   case 2: return colour && zs;
+   case 3: return colour && !zs;
+   case 4: return !colour;
+   default: return true;
+   }
+}
+
 /* PANVK_G2_SHARED_SB: signal "tiling done" from the vertex/tiler subqueue to the fragment
  * subqueue with shared scoreboard entry G2_TILING_SHARED_SB (SHARED_SB_INC deferred on the
  * tiling, SHARED_SB_DEC before the fragment job) instead of waiting on the vertex/tiler sync
@@ -2053,7 +2076,8 @@ get_fb_descs(struct panvk_cmd_buffer *cmdbuf)
          pan_sample_positions_offset(pan_sample_pattern(sample_count)),
       .provoking_vertex_first = get_first_provoking_vertex(cmdbuf),
       .allow_hsr_prepass = PAN_ARCH >= 13 && (PANVK_DEBUG(HSR_PREPASS) ||
-                                              (PAN_ARCH == 15 && debug_get_option_g2_hsr() >= 1)),
+                                              (PAN_ARCH == 15 && debug_get_option_g2_hsr() >= 1 &&
+                                               g2_hsr_pass_allowed(&render->fb.layout))),
       .tiler_ctx = &tiler_ctx,
    };
 

@@ -657,7 +657,18 @@ normalize_dependency(struct panvk_sync_scope *src,
  * before that subqueue goes on, not only before the fragment subqueue does.
  * Image barriers are left alone, they do not cover buffer contents. Barriers
  * inside a render pass too: its fragment job has not been issued yet, and a
- * buffer written and read by fragment shaders of one pass is not covered. */
+ * buffer written and read by fragment shaders of one pass is not covered.
+ *
+ * Promoted words only come from loads through buffer device addresses, so they can only read
+ * a buffer created with SHADER_DEVICE_ADDRESS usage. A device that has not created one (and
+ * has not loaded a shader with promoted words) keeps its barriers as recorded: a game that
+ * holds back fragment work only, to let the tiler run ahead, would otherwise wait at every one
+ * of them for nothing. The buffer is created before anything can write to it, so no barrier
+ * that matters is recorded before the flag is set. The feature bit is not enough: games
+ * enable it without using it. PANVK_G2_BDA_WIDEN_ALWAYS=1
+ * (debug.mesa.panvk.g2.bda.widen.always) widens on every device, as before. */
+DEBUG_GET_ONCE_BOOL_OPTION(g2_bda_widen_always, "PANVK_G2_BDA_WIDEN_ALWAYS", false)
+
 static void
 g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
                       const struct panvk_sync_scope *src,
@@ -665,6 +676,10 @@ g2_bda_push_widen_dst(struct panvk_cmd_buffer *cmdbuf,
 {
 #if PAN_ARCH == 15
    if (!(pan_g2_bda_push() & 1))
+      return;
+   const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   if (!p_atomic_read(&dev->g2_bda_buffer_seen) && !p_atomic_read(&dev->g2_promo_seen) &&
+       !debug_get_option_g2_bda_widen_always())
       return;
    if (cmdbuf->state.gfx.render.tiler || inherits_render_ctx(cmdbuf))
       return;
