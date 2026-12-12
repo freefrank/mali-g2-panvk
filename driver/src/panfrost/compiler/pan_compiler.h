@@ -53,6 +53,18 @@ unsigned pan_g2_fold_frag_w(void);
 /* PAN_G2_LUT3 (debug.mesa.pan.g2.lut3, default 1; 0 turns it off): on v15 bitwise expressions of up to three
  * values are rebuilt from their truth table (pan_nir_g2_lut3). */
 unsigned pan_g2_lut3(void);
+
+/* PAN_G2_UBO_SPEC (debug.mesa.pan.g2.ubo.spec, default 0): on v15 a load_ubo whose buffer
+ * handle and offset are both constants is marked speculatable, so nir_opt_peephole_select
+ * may flatten `if (c) x = ubo.f; else x = k;` into a select. Games compiled from console
+ * shaders guard single uniform reads with per-fragment conditions, one branch per read, and
+ * the same word is read again in every such branch; once flattened the reads merge. The load
+ * goes through the buffer descriptor (LD_PKA) and the descriptor's size is enforced: a read
+ * past it returns without a fault on this GPU, with ours and with the vendor's code
+ * (tools/fixtures/fsrun_uboob.frag with FSRUN_UBO_RANGE), so reading a word the shader would
+ * not have read cannot fault. Bit 0 fragment shaders, bit 1 the other stages, bit 2 only words
+ * read in more than one place. Part of the compiler cache key. */
+unsigned pan_g2_ubo_spec(void);
 struct nir_shader;
 bool pan_g2_fs_skip_atest(const struct nir_shader *nir, unsigned arch, bool a2c_off);
 /* Bit 3: a shader with discard that keeps its ATEST has it right after the last discard,

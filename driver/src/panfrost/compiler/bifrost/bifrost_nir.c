@@ -232,6 +232,76 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    return bytes <= combined_align;
 }
 
+/* PAN_G2_UBO_SPEC: mark load_ubo with a constant buffer handle and a constant offset as
+ * speculatable (see pan_compiler.h). With bit 2 only words the shader reads in more than one
+ * place: those reads merge once the branches around them are gone, while a word read once
+ * would just be read on every path instead of some. */
+struct g2_ubo_spec_state {
+   struct set *seen, *twice;
+};
+
+static bool
+g2_ubo_spec_key(nir_intrinsic_instr *intr, uint64_t *key)
+{
+   if (intr->intrinsic != nir_intrinsic_load_ubo ||
+       !nir_src_is_const(intr->src[0]) || !nir_src_is_const(intr->src[1]))
+      return false;
+
+   /* never 0, which the pointer set cannot hold */
+   *key = ((uint64_t)nir_src_as_uint(intr->src[0]) << 32 |
+           (nir_src_as_uint(intr->src[1]) & 0x7fffffff)) + 1;
+   return true;
+}
+
+static bool
+g2_count_ubo_reads(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct g2_ubo_spec_state *st = data;
+   uint64_t key;
+
+   if (!g2_ubo_spec_key(intr, &key))
+      return false;
+
+   bool found = false;
+   _mesa_set_search_or_add(st->seen, (void *)(uintptr_t)key, &found);
+   if (found)
+      _mesa_set_add(st->twice, (void *)(uintptr_t)key);
+   return false;
+}
+
+static bool
+g2_mark_ubo_speculatable(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct g2_ubo_spec_state *st = data;
+   uint64_t key;
+
+   if (!g2_ubo_spec_key(intr, &key) ||
+       (nir_intrinsic_access(intr) & ACCESS_CAN_SPECULATE))
+      return false;
+   if (st->twice && !_mesa_set_search(st->twice, (void *)(uintptr_t)key))
+      return false;
+
+   nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) | ACCESS_CAN_SPECULATE);
+   return true;
+}
+
+static void
+g2_ubo_spec(nir_shader *nir)
+{
+   struct g2_ubo_spec_state st = {0};
+
+   if (pan_g2_ubo_spec() & 4) {
+      st.seen = _mesa_pointer_set_create(NULL);
+      st.twice = _mesa_pointer_set_create(NULL);
+      nir_shader_intrinsics_pass(nir, g2_count_ubo_reads, nir_metadata_all, &st);
+   }
+   nir_shader_intrinsics_pass(nir, g2_mark_ubo_speculatable, nir_metadata_all, &st);
+   if (st.seen) {
+      _mesa_set_destroy(st.seen, NULL);
+      _mesa_set_destroy(st.twice, NULL);
+   }
+}
+
 /* PAN_G2_UNIFORM_IF=N: ifs whose condition is uniform and whose branches
  * hold at least N instructions stay branches instead of being flattened into
  * selects, so a warp only runs the side it takes. 0 (default) keeps the
@@ -545,6 +615,9 @@ bi_optimize_loop(nir_shader *nir, unsigned arch, bool allow_copies)
       NIR_PASS(progress, nir, nir_opt_dce);
       NIR_PASS(progress, nir, nir_opt_cse);
 
+      if (arch >= 15 &&
+          (pan_g2_ubo_spec() & (nir->info.stage == MESA_SHADER_FRAGMENT ? 1 : 2)))
+         g2_ubo_spec(nir);
       pan_nir_keep_uniform_ifs(nir);
       nir_opt_peephole_select_options peephole_select_options = {
          .limit = pan_nir_select_limit(nir, arch),
