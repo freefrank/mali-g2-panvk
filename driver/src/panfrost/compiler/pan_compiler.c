@@ -140,8 +140,8 @@ pan_g2_no_atest(void)
    return debug_get_option_g2_no_atest();
 }
 
-/* PAN_G2_FOLD_FRAG_W (default 0): see pan_compiler.h. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_fold_frag_w, "PAN_G2_FOLD_FRAG_W", 0)
+/* PAN_G2_FOLD_FRAG_W (default 1): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_fold_frag_w, "PAN_G2_FOLD_FRAG_W", 1)
 
 unsigned
 pan_g2_fold_frag_w(void)
@@ -149,8 +149,8 @@ pan_g2_fold_frag_w(void)
    return debug_get_option_g2_fold_frag_w();
 }
 
-/* PAN_G2_LUT3 (default 0): see pan_compiler.h. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_lut3, "PAN_G2_LUT3", 0)
+/* PAN_G2_LUT3 (default 1): see pan_compiler.h. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_lut3, "PAN_G2_LUT3", 1)
 
 unsigned
 pan_g2_lut3(void)

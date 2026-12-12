@@ -46,11 +46,11 @@ unsigned pan_g2_ubo_push(void);
  * when the bit is set). Without bit 2 the switch does not look at it: measurement only. */
 unsigned pan_g2_no_atest(void);
 
-/* PAN_G2_FOLD_FRAG_W (debug.mesa.pan.g2.fold.frag.w, default 0): on v15 a fragment shader's
+/* PAN_G2_FOLD_FRAG_W (debug.mesa.pan.g2.fold.frag.w, default 1; 0 turns it off): on v15 a fragment shader's
  * (x * gl_FragCoord.w) * (1.0 / gl_FragCoord.w) becomes x (pan_nir_g2_fold_frag_w). */
 unsigned pan_g2_fold_frag_w(void);
 
-/* PAN_G2_LUT3 (debug.mesa.pan.g2.lut3, default 0): on v15 bitwise expressions of up to three
+/* PAN_G2_LUT3 (debug.mesa.pan.g2.lut3, default 1; 0 turns it off): on v15 bitwise expressions of up to three
  * values are rebuilt from their truth table (pan_nir_g2_lut3). */
 unsigned pan_g2_lut3(void);
 struct nir_shader;
