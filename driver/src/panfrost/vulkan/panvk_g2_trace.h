@@ -68,6 +68,8 @@ enum panvk_g2_rec_stat {
     * none of the colour attachments the pipeline enables) */
    PANVK_G2_REC_NOFS,
    PANVK_G2_REC_NOFS_NEW,
+   /* PANVK_G2_CLEAR_MERGE: vkCmdClearAttachments entries turned into the clear of the pass */
+   PANVK_G2_REC_CLEAR_MERGED,
    PANVK_G2_REC_COUNT,
 };
 

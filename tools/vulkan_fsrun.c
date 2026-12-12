@@ -53,6 +53,12 @@
  *                             after them (2: the image must be the one without the clear). A
  *                             depth-only clear inside a pass with colour attachments; the result
  *                             line's zero= counts the all-zero bytes of target 0
+ *   FSRUN_CCLEAR=1|2|3        vkCmdClearAttachments of colour target 0 over the whole render area
+ *                             to (0.25, 0.5, 0.75, 1), with the draws scissored to the right half so
+ *                             the left half shows the clear. 1: the pass clears to zero and the
+ *                             clear comes before the draws; 2: the pass loads and the clear comes
+ *                             before the draws; 3: the pass clears to zero and the clear comes after
+ *                             the draws (the whole image is the clear colour)
  *   FSRUN_DUMP=file           write target 0 of the last frame to a file (raw texels)
  * At start-up one line on stderr lists what was reflected (bindings, push size, colour outputs,
  * varying locations read).
@@ -569,7 +575,8 @@ main(int argc, char **argv)
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
       att[i] = (VkAttachmentDescription){.format = rt_format[i], .samples = VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = getenv("FSRUN_DSCLEAR") ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .loadOp = getenv("FSRUN_CCLEAR") && atoi(getenv("FSRUN_CCLEAR")) == 2 ? VK_ATTACHMENT_LOAD_OP_LOAD :
+                   getenv("FSRUN_DSCLEAR") || getenv("FSRUN_CCLEAR") ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -851,6 +858,11 @@ main(int argc, char **argv)
    const VkClearAttachment ds_att = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
       .clearValue.depthStencil.depth = 0.25f};
    const VkClearRect ds_rect = {.rect = {{0, 0}, {w / 2, h}}, .baseArrayLayer = 0, .layerCount = 1};
+   const uint32_t cclear = !compute && getenv("FSRUN_CCLEAR") ? strtoul(getenv("FSRUN_CCLEAR"), NULL, 10) : 0;
+   const VkClearAttachment c_att = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
+      .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
+   const VkClearRect c_rect = {.rect = {{0, 0}, {w, h}}, .baseArrayLayer = 0, .layerCount = 1};
+   const VkRect2D sc_right = {{(int32_t)(w / 2), 0}, {w - w / 2, h}};
    VkRect2D sc = {{0, 0}, {w, h}};
    CHECK(vkBeginCommandBuffer(cmds[1], &cbbi));
    for (uint32_t p = 0; p < passes && compute; p++) {
@@ -868,22 +880,26 @@ main(int argc, char **argv)
       clears[n_rt].depthStencil.depth = 1.0f;
       VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
          .renderPass = rp, .framebuffer = fb, .renderArea = sc,
-         .clearValueCount = with_depth || dsclear ? n_rt + 1 : 0, .pClearValues = clears};
+         .clearValueCount = with_depth || dsclear || cclear ? n_rt + 1 : 0, .pClearValues = clears};
       vkCmdBeginRenderPass(cmds[1], &rbi, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
          if (set_bindings[s])
             vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, s, 1, &sets[s], set_dyn[s], dyn_offs);
       vkCmdSetViewport(cmds[1], 0, 1, &vp);
-      vkCmdSetScissor(cmds[1], 0, 1, &sc);
+      vkCmdSetScissor(cmds[1], 0, 1, cclear ? &sc_right : &sc);
       if (push_size)
          vkCmdPushConstants(cmds[1], layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size, push);
+      if (cclear == 1 || cclear == 2)
+         vkCmdClearAttachments(cmds[1], 1, &c_att, 1, &c_rect);
       if (dsclear == 1)
          vkCmdClearAttachments(cmds[1], 1, &ds_att, 1, &ds_rect);
       for (uint32_t d = 0; d < (draws ? draws : 1); d++)
          vkCmdDraw(cmds[1], 3, 1, 0, 0);
       if (dsclear == 2)
          vkCmdClearAttachments(cmds[1], 1, &ds_att, 1, &ds_rect);
+      if (cclear == 3)
+         vkCmdClearAttachments(cmds[1], 1, &c_att, 1, &c_rect);
       vkCmdEndRenderPass(cmds[1]);
    }
    CHECK(vkEndCommandBuffer(cmds[1]));

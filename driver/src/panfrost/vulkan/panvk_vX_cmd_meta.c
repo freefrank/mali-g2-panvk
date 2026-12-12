@@ -25,6 +25,47 @@
  * drops vkCmdClearAttachments, bit 1 drops vkCmdCopyImage2 to AFBC (graphics) destinations. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_skip_ops, "PANVK_G2_SKIP_OPS", 0)
 
+#if PAN_ARCH == 15
+/* PANVK_G2_CLEAR_MERGE (debug.mesa.panvk.g2.clear.merge), default 0. Bit 0: a colour
+ * vkCmdClearAttachments that covers the whole render area and all layers, recorded before the
+ * pass has drawn anything, becomes the clear of the pass for that attachment instead of a
+ * rectangle with a fragment shader. Nothing has been rendered yet, so the attachment's load
+ * (clear, load or none) would be overwritten everywhere inside the render area anyway: the pass
+ * then starts from the new clear value, the preload of that attachment goes away, and a pass
+ * with nothing but such clears needs no vertex / tiler job. Tears of the Kingdom clears single
+ * G-buffer attachments this way about 12 times per frame (1.2 M quads). */
+DEBUG_GET_ONCE_NUM_OPTION(g2_clear_merge, "PANVK_G2_CLEAR_MERGE", 0)
+
+static bool
+g2_clear_merge_allowed(const struct panvk_cmd_buffer *cmdbuf, uint32_t rect_count,
+                       const VkClearRect *rects)
+{
+   const struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   const struct pan_fb_bbox ra = render->fb.layout.render_area_px;
+
+   if (!(debug_get_option_g2_clear_merge() & 1) || rect_count != 1)
+      return false;
+
+   /* The framebuffer descriptor carries the load state: once it exists (first draw, a resumed
+    * pass, a secondary command buffer inside the pass) the clear is a draw like any other. */
+   if (render->fbds.gpu || render->tiler ||
+       cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
+       (render->flags & (VK_RENDERING_RESUMING_BIT | VK_RENDERING_SUSPENDING_BIT)))
+      return false;
+
+   /* vkCmdClearAttachments is subject to conditional rendering, the pass clear is not. */
+   if (cmdbuf->state.cond_render.enabled || render->view_mask)
+      return false;
+
+   const VkClearRect *r = &rects[0];
+
+   return r->baseArrayLayer == 0 && r->layerCount >= render->layer_count &&
+          r->rect.offset.x <= (int32_t)ra.min_x && r->rect.offset.y <= (int32_t)ra.min_y &&
+          (int64_t)r->rect.offset.x + r->rect.extent.width > ra.max_x &&
+          (int64_t)r->rect.offset.y + r->rect.extent.height > ra.max_y;
+}
+#endif
+
 static bool
 copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)
 {
@@ -331,6 +372,39 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
                      pAttachments[0].colorAttachment, pRects[0].layerCount);
    if (PAN_ARCH == 15 && (debug_get_option_g2_skip_ops() & 1))
       return;
+#if PAN_ARCH == 15
+   VkClearAttachment g2_rest[MAX_RTS + 2];
+
+   if (attachmentCount <= ARRAY_SIZE(g2_rest) &&
+       g2_clear_merge_allowed(cmdbuf, rectCount, pRects)) {
+      struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+      uint32_t rest_count = 0;
+
+      for (uint32_t i = 0; i < attachmentCount; i++) {
+         const VkClearAttachment *att = &pAttachments[i];
+         const uint32_t a = att->colorAttachment;
+
+         if (att->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || a >= MAX_RTS ||
+             !(render->bound_attachments & MESA_VK_RP_ATTACHMENT_COLOR_BIT(a)) ||
+             render->fb.load.rts[a].iview == NULL) {
+            g2_rest[rest_count++] = *att;
+            continue;
+         }
+
+         render->fb.load.rts[a].in_bounds_load = PAN_FB_LOAD_CLEAR;
+         render->fb.load.rts[a].always = true;
+         for (unsigned c = 0; c < 4; c++)
+            render->fb.load.rts[a].clear.color.ui[c] = att->clearValue.color.uint32[c];
+         panvk_g2_rec_stat(PANVK_G2_REC_CLEAR_MERGED);
+      }
+
+      if (!rest_count)
+         return;
+
+      pAttachments = g2_rest;
+      attachmentCount = rest_count;
+   }
+#endif
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
    struct vk_meta_rendering_info render = {
