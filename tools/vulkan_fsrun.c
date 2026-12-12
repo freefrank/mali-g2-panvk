@@ -72,7 +72,7 @@
 
 #define MAX_BINDINGS 64
 #define MAX_SETS 8
-#define MAX_RT 4
+#define MAX_RT 8
 
 enum { OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23,
        OpTypeMatrix = 24, OpTypeImage = 25, OpTypeSampler = 26, OpTypeSampledImage = 27,
@@ -200,7 +200,8 @@ bytes_per_texel(VkFormat f)
    switch (f) {
    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R32_SFLOAT:
-   case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT: return 4;
+   case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+   case VK_FORMAT_D32_SFLOAT: return 4;
    case VK_FORMAT_R16_SFLOAT: return 2;
    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: return 8;
    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
@@ -234,7 +235,7 @@ fill(uint8_t *out, VkFormat f, uint32_t w, uint32_t h, uint32_t binding, uint32_
          case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB:
             for (uint32_t c = 0; c < 4; c++) *out++ = (uint8_t)(v[c] * 255.0f + 0.5f);
             break;
-         case VK_FORMAT_R32_SFLOAT: memcpy(out, v, 4); out += 4; break;
+         case VK_FORMAT_R32_SFLOAT: case VK_FORMAT_D32_SFLOAT: memcpy(out, v, 4); out += 4; break;
          case VK_FORMAT_R32G32_SFLOAT: memcpy(out, v, 8); out += 8; break;
          case VK_FORMAT_R32G32B32A32_SFLOAT: memcpy(out, v, 16); out += 16; break;
          case VK_FORMAT_R16G16B16A16_SFLOAT:
@@ -256,6 +257,7 @@ struct binding {
    uint32_t set, binding, count;
    VkDescriptorType type;
    uint32_t size; /* buffers */
+   uint32_t dim, arrayed, depth; /* images: SPIR-V Dim (1 2D, 3 Cube), Arrayed, Depth */
 };
 
 int
@@ -353,11 +355,18 @@ main(int argc, char **argv)
          const uint32_t *t = &spv[def[type]];
          switch (t[0] & 0xffff) {
          case OpTypeImage:
-            if (t[3] != 1) { fprintf(stderr, "binding %u: only 2D images\n", b->binding); return 1; }
-            b->type = t[7] == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         case OpTypeSampledImage: {
+            const uint32_t *it = (t[0] & 0xffff) == OpTypeSampledImage ? &spv[def[t[2]]] : t;
+            if ((it[3] != 1 && it[3] != 3) || it[6]) {
+               fprintf(stderr, "binding %u: only 2D and cube images, single sampled\n", b->binding);
+               return 1;
+            }
+            b->dim = it[3]; b->depth = it[4] == 1; b->arrayed = it[5];
+            b->type = (t[0] & 0xffff) == OpTypeSampledImage ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER
+                      : it[7] == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             break;
+         }
          case OpTypeSampler: b->type = VK_DESCRIPTOR_TYPE_SAMPLER; break;
-         case OpTypeSampledImage: b->type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; break;
          case OpTypeStruct:
             b->type = sc == ScStorageBuffer || decoration(type, DecBufferBlock, 0)
                          ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
@@ -460,10 +469,12 @@ main(int argc, char **argv)
       VkDeviceMemory mem_; CHECK(vkAllocateMemory(device, &ai_, NULL, &mem_)); \
       CHECK(vkBindBufferMemory(device, buf, mem_, 0)); \
       CHECK(vkMapMemory(device, mem_, 0, VK_WHOLE_SIZE, 0, (void **)&mapped)); } while (0)
-#define IMAGE(img, view, fmt, iw, ih, use) do { \
-      VkImageCreateInfo ii_ = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, \
+#define IMAGE(img, view, fmt, iw, ih, use) \
+   IMAGE_EX(img, view, fmt, iw, ih, use, 1, 0, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT)
+#define IMAGE_EX(img, view, fmt, iw, ih, use, layers, cflags, vtype, aspect) do { \
+      VkImageCreateInfo ii_ = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = (cflags), \
          .imageType = VK_IMAGE_TYPE_2D, .format = (fmt), .extent = {(iw), (ih), 1}, .mipLevels = 1, \
-         .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, \
+         .arrayLayers = (layers), .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, \
          .usage = (use)}; \
       CHECK(vkCreateImage(device, &ii_, NULL, &img)); \
       VkMemoryRequirements req_; vkGetImageMemoryRequirements(device, img, &req_); \
@@ -473,8 +484,8 @@ main(int argc, char **argv)
       VkDeviceMemory mem_; CHECK(vkAllocateMemory(device, &ai_, NULL, &mem_)); \
       CHECK(vkBindImageMemory(device, img, mem_, 0)); \
       VkImageViewCreateInfo vi_ = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, \
-         .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = (fmt), \
-         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}}; \
+         .viewType = (vtype), .format = (fmt), \
+         .subresourceRange = {(aspect), 0, 1, 0, (layers)}}; \
       CHECK(vkCreateImageView(device, &vi_, NULL, &view)); } while (0)
 
    /* Buffer behind FSRUN_BDA, and the push-constant bytes (with its address patched in). */
@@ -577,8 +588,11 @@ main(int argc, char **argv)
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-   VkSampler sampler;
+   VkSampler sampler, sampler_cmp;
    CHECK(vkCreateSampler(device, &sci, NULL, &sampler));
+   sci.compareEnable = VK_TRUE;
+   sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
+   CHECK(vkCreateSampler(device, &sci, NULL, &sampler_cmp));
    VkDescriptorSetLayoutBinding lb[MAX_BINDINGS];
    VkDescriptorPoolSize ps[MAX_BINDINGS];
    for (uint32_t i = 0; i < n_bindings; i++)
@@ -650,34 +664,45 @@ main(int argc, char **argv)
       for (uint32_t e = 0; e < b->count; e++) {
          /* Past 16 elements of one array the first ones are reused. */
          if (e >= 16) { dii[e] = dii[e - 16]; dbi[e] = dbi[e - 16]; continue; }
-         dii[e] = (VkDescriptorImageInfo){.sampler = sampler};
+         dii[e] = (VkDescriptorImageInfo){.sampler = b->depth ? sampler_cmp : sampler};
          if (b->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
              b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
             const char *v = env_sb("FSRUN_TEX_FORMAT", b->set, b->binding);
-            VkFormat f = v ? strtoul(v, NULL, 10) : VK_FORMAT_R16G16B16A16_SFLOAT;
+            VkFormat f = b->depth ? VK_FORMAT_D32_SFLOAT
+                         : v ? strtoul(v, NULL, 10) : VK_FORMAT_R16G16B16A16_SFLOAT;
             v = env_sb("FSRUN_TEX_MODE", b->set, b->binding);
-            uint32_t mode = v ? strtoul(v, NULL, 10) : 0;
+            uint32_t mode = v ? strtoul(v, NULL, 10) : b->depth ? 2 : 0;
+            /* Cube: six square faces of 256; arrays: four layers. Every layer gets the same texels. */
+            const int cube = b->dim == 3;
+            const uint32_t layers = (cube ? 6 : 1) * (b->arrayed ? (cube ? 2 : 4) : 1);
+            const VkImageViewType vtype = cube ? (b->arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
+                                               : (b->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+            const VkImageAspectFlags aspect = b->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
             if (!bytes_per_texel(f)) { fprintf(stderr, "binding %u: format %d unsupported\n", b->binding, f); return 1; }
             VkImage image;
             /* A compute shader's storage images are its targets: they get the target size. */
             const int target = compute && b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
-            const uint32_t tw = target ? w : tex_w, th = target ? h : tex_h;
-            IMAGE(image, dii[e].imageView, f, tw, th,
+            const uint32_t tw = target ? w : cube ? 256 : tex_w, th = target ? h : cube ? 256 : tex_h;
+            IMAGE_EX(image, dii[e].imageView, f, tw, th,
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                      ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0));
+                      ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
+                  layers, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, vtype, aspect);
             if (target && !out_image) { out_image = image; out_format = f; }
-            BUFFER(staging, texels, (VkDeviceSize)tw * th * bytes_per_texel(f), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            const VkDeviceSize layer_bytes = (VkDeviceSize)tw * th * bytes_per_texel(f);
+            BUFFER(staging, texels, layer_bytes * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             uint32_t seed = b->binding + e + (only_set ? 0 : 16 * b->set);
             fill(texels, f, tw, th, seed, mode);
+            for (uint32_t l = 1; l < layers; l++)
+               memcpy(texels + l * layer_bytes, texels, layer_bytes);
             VkImageMemoryBarrier to_dst = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
                .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-               .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+               .image = image, .subresourceRange = {aspect, 0, 1, 0, layers}};
             vkCmdPipelineBarrier(cmds[0], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 0, NULL, 1, &to_dst);
-            VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            VkBufferImageCopy region = {.imageSubresource = {aspect, 0, 0, layers},
                .imageExtent = {tw, th, 1}};
             vkCmdCopyBufferToImage(cmds[0], staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             VkImageMemoryBarrier to_read = to_dst;
