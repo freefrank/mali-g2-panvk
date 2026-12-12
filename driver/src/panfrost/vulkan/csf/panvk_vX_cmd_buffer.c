@@ -342,7 +342,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip, "PANVK_G2_BARRIER_SKIP", 0)
 /* Measurement only, unsafe: bit (i * 3 + j) drops subqueue i waiting on
  * subqueue j (0 vertex/tiler, 1 fragment, 2 compute). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip_pairs, "PANVK_G2_BARRIER_SKIP_PAIRS", 0)
-/* PANVK_G2_BARRIER_SB (debug.mesa.panvk.g2.barrier.sb), experiment, default 0. N > 0: a subqueue
+/* PANVK_G2_BARRIER_SB (debug.mesa.panvk.g2.barrier.sb), default 3, 0 turns it off. N > 0: a subqueue
  * that has to wait for another one at a barrier takes a token from a shared scoreboard entry
  * instead of waiting on the other's sync object, the way the vendor driver orders its queues
  * (one entry per ordered pair of subqueues: SHARED_SB_INC on the source where it signalled its
@@ -355,7 +355,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip_pairs, "PANVK_G2_BARRIER_SKIP_PAIRS", 
  * N is the most tokens left in one entry: a waiter whose waits are still deferred takes the older
  * ones before the source puts another. Every command buffer leaves the entries empty. Errors are
  * not handed on to the waiter. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_sb, "PANVK_G2_BARRIER_SB", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_sb, "PANVK_G2_BARRIER_SB", 3)
 /* Probes for what the firmware accepts in SHARED_SB_INC: scoreboard slots added to every token's
  * defer mask, and the entry used in place of 7 (compute to fragment). An immediate-mode
  * SHARED_SB_INC with an empty mask is FATAL_CS_INVALID_INSTRUCTION on this firmware (exp125,
@@ -391,8 +391,10 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_owed_compute, "PANVK_G2_OWED_COMPUTE", 0)
  * its direct predecessor). */
 /* Bit 4 (with bit 1): such barriers are relaxed too when other subqueues
  * wait on the fragment subqueue; their signal is deferred on the fragment
- * iterators instead of draining first. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 11)
+ * iterators instead of draining first. On by default since the signal became a
+ * shared scoreboard token (PANVK_G2_BARRIER_SB): with a deferred SYNC_ADD it cost
+ * as much firmware time as the drain it saved. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_ird, "PANVK_G2_IRD", 27)
 
 unsigned
 panvk_per_arch(g2_ird_mode)(void)

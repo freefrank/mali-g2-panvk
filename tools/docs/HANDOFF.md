@@ -45,6 +45,8 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 
 **2.55、2.56 的现状（2026-12-11，默认配置，不设属性）**：LOR 锁 979.2 MHz、DDR 最高档每帧 15.6 M 周期、60 fps，原厂 14.36 M（1.086 倍）。不锁频时系统的逐帧调频已经接管（2.56），GPU 定在 979 MHz，日常 54–59 fps（原厂 59；我们没有余量，系统把 DDR 放低时掉帧），拉通知栏 50–53 fps、界面和原厂一样。TOTK 标题场景不锁频 14.6 fps，原厂 22 fps；同一锁定频率下每帧 GPU 周期是原厂的 1.5–1.6 倍（2.57：412.8 MHz 21.7 对 27.7 fps），片元迭代器和无迭代器时段各占差距的约一半和四成。
 
+**2.62 的现状（2026-12-12，`PANVK_G2_BARRIER_SB` 3 和 `PANVK_G2_IRD` 27 默认开，不设属性）**：LOR 锁 979.2 MHz、DDR 最高档每帧 14.58 M 周期，原厂 14.36 M（**1.016 倍**；2.55 时 1.086 倍）。TOTK 标题场景 412.8 MHz、DDR 锁定每 quad `GPU_ACTIVE` 0.487，原厂 0.349（1.39 倍；这一节之前 0.531，1.52 倍），24.1 对 27.7 fps。LOR 剩下的差距全在片元迭代器；TOTK 是片元迭代器七成、tiler 两成。
+
 **2.28、2.29**（979 MHz、DDR 锁最高档、每帧 GPU_ACTIVE）：五个开关一起是 18.37 M，原厂 14.22 M（1.29 倍）；再加 `PAN_G2_BDA_PUSH=5` 是 17.07 M（1.20 倍）。差的 4.15 M 里阴影 1.35、AO 0.48、bloom 等后处理 0.49、其余 1.83。阴影一项按另一种换算是 2.4，其余相应是 0.8（2.29）。TOTK 锁 DDR 后默认配置和原厂在 2% 以内（28.46 对 28.97 fps，没有交替跑）。LOR 两种配置扣除 GPU 忙时各剩 5.6 和 10.5 ms。若保留这样的空档，GPU 成本追平原厂时约为 40–50 fps（2.30）。
 
 ### 0.3 优化方向一览
@@ -64,7 +66,8 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | 延迟跨队列等待 | `PANVK_G2_LAZY_WAITS`（0） | 热缓存 TOTK 约 +1.7% | 2.4 |
 | 只读缓存失效按目标阶段 | `PANVK_G2_INV_BY_STAGE`（1） | TOTK 约 +1%（2.9）；与 IRD 合计 +5%（2.11） | 2.9、2.11 |
 | IRD 片元间屏障放宽 | `PANVK_G2_IRD`（11） | 位 3 与 INV_BY_STAGE 合计：TOTK 默认 21.4–21.7 对关闭 20.08–20.70（exp23）。位 2（7）不安全 | 2.7、2.11 |
-| IRD 位 4（第一个屏障有等待者也放宽） | `PANVK_G2_IRD=27`（默认不开） | LOR 无变化，TOTK 约 −3% | 2.11 |
+| IRD 位 4（第一个屏障有等待者也放宽） | `PANVK_G2_IRD`（**27**，2.62 起） | 信号用推迟的 `SYNC_ADD` 时 LOR 无变化、TOTK 约 −3%（2.11）；改成共享 scoreboard 令牌后 LOR −4.5%、TOTK 持平 | 2.11、2.62 |
+| 跨队列等待走共享 scoreboard 令牌 | `PANVK_G2_BARRIER_SB`（**3**，2.62 起） | TOTK 每 quad `GPU_ACTIVE` −8.2%，LOR 每帧 −2.9%（与 IRD 位 4 一起 −7.4%，到原厂的 1.016 倍）；无迭代器时间和 MCU 降到原厂水平 | 2.62 |
 | 时间戳查询链只在推迟时遍历 | 无开关 | LOR 约 +13%（exp21 对 exp20，两边都开 ird=11） | 2.10 |
 | 普通 BO 的 memory group | `PANVK_G2_MEM_GROUP`（10，0 关闭） | 合成 texelFetch 3.29 → 1.72 ms（vendor 1.60）。LOR 游戏内（DDR 锁频）：设 0 时每帧 GPU_ACTIVE 20.8 → 24.1 M（+16%），所以默认 10 是对的 | 2.1、2.2、2.26 |
 | dma-buf 导入的 memory group | `PANVK_G2_IMPORT_GROUP`（0） | TOTK 与 present 无收益 | 2.8 |
@@ -80,6 +83,7 @@ LOR 同场景，主要对比 979.2 MHz 锁频（2.14、2.20）：
 | `x * frag_w * (1/frag_w)` 折成 `x` | `PAN_G2_FOLD_FRAG_W`（**1**，2.61 起） | TOTK 每 quad `GPU_ACTIVE` −2.2%，指令 −4.4%，FMA −8.3%；LOR 的 shader 不命中 | 2.61 |
 | 三输入按位逻辑按真值表重建 | `PAN_G2_LUT3`（**1**，2.61 起） | TOTK CVT −2%，时间在噪声内；逐位精确，回放里没有变长的 | 2.61 |
 | 不发 `ATEST` | `PAN_G2_NO_ATEST`（0） | TOTK 指令 −1%，时间看不出 | 2.61 |
+| 常量偏移的 UBO 读标成可推测 | `PAN_G2_UBO_SPEC`（0） | 静态 CVT −1.9%，游戏里 TOTK +1.3%、LOR 持平偏差（拍平后原来跳过的读每个片元都执行）；位 2 变体持平 | 2.62 |
 | 条件 uniform 的 if 不拍平 | `PAN_G2_UNIFORM_IF`（0） | LOR（DDR 锁频）设 8：每帧 GPU_ACTIVE −4.4%，指令发射 −11.6%（2.26）。2.11 的“不变（1.01）”是被 DDR 波动盖住了。阈值 2 / 4 / 8 结果一样（2.27） | 2.11、2.26、2.27 |
 | uniform 重复计算提到入口块 | `PAN_G2_HOIST`（0） | 计数器不变，帧率在噪声内（2.15）。DDR 锁频重测：+0.7%，无收益（2.27） | 2.15、2.27 |
 | 寄存器需求刚过档位时降档 | `PAN_G2_RA_TIGHT`（0） | ITER_FRAG_ACTIVE 1.01，帧率在噪声内 | 2.16 |
@@ -2083,6 +2087,123 @@ exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
 
 **fsrun 下三个模块与原厂输出不同：我们是对的**（`lvp-mod.sh`：主机上用同一个 `vulkan_fsrun.c`、同样的 SPIR-V、顶点 shader 和 UBO 图案跑 lavapipe，256×256）。`1ae1c032`、`522a3d75`、`c4c0d3cf` 我们与 lavapipe 只差舍入（平均 1–4e-4，`1ae1c032` 个别像素最多 0.024），原厂是整屏常数、与 lavapipe 平均差 0.02–0.32。`5f0fa05c` 三边都是全 0（不能当证据）。纹理探针 2D / 数组 / cube 上我们和原厂与 lavapipe 的差相同（最低位）。所以原厂在这个测试里没读到 fsrun 给的 UBO 或 varying（原因没查，是测试程序和原厂驱动之间的事），2.58–2.61 里这三个模块的原厂 fsrun 计时不能用；`1ae1c032` 我们每遍 11–12 ms 正好是乱序采 1920×1120×4 数组纹理的耗时（探针里两边都是 11.6 ms）。
 
+### 2.62 2026-12-12 TOTK 差距按时段拆开；屏障等待按对量；`PAN_G2_UBO_SPEC`；跨队列等待改用共享 scoreboard（`PANVK_G2_BARRIER_SB`）
+
+脚本和数据在 `work/lor-if104/`（`chain127.sh`–`chain130.sh`、`sbprobe.sh`、`perquad.py`、`replay-spec.sh`、`sgtotk/c127`、`c129`、`c130`）。构建：exp120（= `b98aa39`）、exp121（加 `UBO_SPEC`）、exp126（加 `BARRIER_SB`）。
+
+**TOTK 差距按互不重叠的时段拆**（`chain127.sh`，exp120 默认 x1 对原厂 v1，412.8 MHz、DDR 锁定，每 quad；`perquad.py` 直接出这张表）：
+
+| 每 quad | 我们 | 原厂 | 占差距 |
+|---|---:|---:|---:|
+| `GPU_ACTIVE` | 0.535 | 0.349 | 0.186 |
+| `ITER_FRAG_ACTIVE` | 0.312 | 0.213 | 53% |
+| 没有迭代器在跑（`GPU_ACTIVE − GPU_ITER_ACTIVE`） | 0.135 | 0.076 | 32% |
+| `ITER_TILER_ACTIVE` | 0.075 | 0.047 | 15% |
+| 迭代器重叠 | 0.028 | 0.035 | 原厂不靠重叠 |
+| `MCU_ACTIVE` | 0.190 | 0.094 | |
+| `CSHWIF0_WAIT_BLOCKED` | 0.246 | 0.011 | |
+
+原厂四路 CSHWIF 各开 0.26–0.285，我们三路（0.30 / 0.05 / 0.08）。
+
+**屏障等待按对去掉**（`PANVK_G2_BARRIER_SKIP_PAIRS`，不安全、只测量；每 quad `GPU_ACTIVE` / 无迭代器 / `MCU_ACTIVE`）：
+
+| 配置 | fps | `GPU_ACTIVE` | 无迭代器 | MCU |
+|---|---:|---:|---:|---:|
+| 默认 x1 / x2 | 23.37 / 22.93 | 0.5352 / 0.5335 | 0.1349 / 0.1340 | 0.190 / 0.189 |
+| 全部去掉（`BARRIER_SKIP=1`） | 25.32 | 0.4234 | 0.0833 | 0.120 |
+| VT←FRAG（位 1） | 23.95 | 0.5049 | 0.1238 | 0.176 |
+| VT←计算（位 2） | 23.35 | 0.5244 | 0.1269 | 0.183 |
+| FRAG←VT（位 3） | 23.30 | 0.5308 | 0.1332 | 0.188 |
+| FRAG←计算（位 5） | 23.66 | 0.5234 | 0.1256 | 0.181 |
+| 计算←VT（位 6） | 23.31 | 0.5279 | 0.1292 | 0.177 |
+| 计算←FRAG（位 7） | 23.92 | 0.5177 | 0.1251 | 0.181 |
+
+- 没有哪一对占大头。每次 `SYNC_WAIT` / `SYNC_ADD` 固件都要把队列从硬件接口上摘下来再挂回去，代价按次数算。
+- 全部去掉时迭代器重叠升到 0.132，那是不安全的并行，不是目标。能追的是无迭代器时间：0.135 → 0.083，约占 `GPU_ACTIVE` 的 10%。
+- **LOR 上同样的上限**（`chain129.sh`，exp121，979.2 MHz、DDR 锁定，每帧 M）：默认 ld1 / ld2 15.76 / 15.73，`BARRIER_SKIP=1` lb1 / lb2 15.24 / 15.26（−3.2%）；无迭代器时间 1.38 → 0.92（原厂 0.86），`MCU_ACTIVE` 1.91 → 1.45（原厂 0.82）。也就是 LOR 的无迭代器差距几乎全是屏障等待；去掉以后是原厂的 1.062 倍。
+- **屏障加宽在 LOR 没有可测代价**（`chain127.sh`，`BDA_WIDEN_NEVER`，每帧 K）：nd1 / nd2 15 705 / 15 720，nn1 / nn2 15 756 / 15 754。所以“把 FAU 预载搬到 FRAG 队列”这条线可以放下（TOTK 上限 2.6%）。
+
+**原厂怎么排队列**（`work/vendor-snap/totkb-vendor-decoded.txt`，合成用例的抓包，6 个队列）：整份抓包没有一条 `SYNC_WAIT`，每个 ring 结尾一条 `SYNC_ADD32.error_propagate.system.defer_indirect`。跨队列顺序全走共享 scoreboard，每个有序对一个 entry：entry 1 是 VT→FRAG（每个 pass VT 上 3 条 `SHARED_SB_INC.defer_indirect`，FRAG 上 3 条 `SHARED_SB_DEC`），entry 2–6 是其余队列对；源一侧 `SHARED_SB_INC.defer_immediate #0xfffc, #entry`（挂在 slot 2–15 上，源队列自己不停），等待一侧 `SHARED_SB_DEC #entry`。同一个 entry 上最多见到 3 个未取的 INC。
+
+**`PAN_G2_UBO_SPEC`**（`d1595bd`，默认 0；`debug.mesa.pan.g2.ubo.spec`，进编译器 key）：`nir_opt_peephole_select` 不拍平 `if (c) v = load_ubo(常量, 常量)`，因为 `load_ubo` 没有 `ACCESS_CAN_SPECULATE`。开关在 `bi_optimize_nir` 里先给这类读打上标记。位 0 片元、位 1 其它阶段、位 2 只标 shader 里读了不止一处的字。
+
+- **越界安全是测出来的**：`fixtures/fsrun_uboob.frag` 把描述符 range 缩到 64 字节再读第 640 字节（`FSRUN_UBO_RANGE=64`），我们和原厂的图一致、与完整 range 的图不同，dmesg 无 fault，说明 `LD_PKA` 按描述符大小截断。lavapipe 在这个用例上不截断，不能当参照。
+- `fixtures/fsrun_ubospec.frag` 46 → 32 条，图与原厂一致。回归带 `=3` 36/36。
+- 离线回放 TOTK 157 个：`=1` 指令 −0.38%、CVT −1.86%，33 个变小、2 个变大（`fs-82` 4841 → 5289，溢出 1057 → 1317）；`=5` 指令 −0.59%、CVT −1.35%，`fs-82` 5014。LOR 4579 个 −0.01%。
+- 模块五遍叠画计时（979.2 MHz）：`c4c0d3cf` 1882 → 1840 条，−4%；`522a3d75` 1157 → 1151 条，+2–3%。
+- **游戏里变差**（`chain129.sh`，TOTK 每 quad，d1 / d2 默认对 s1 / s2 `=1`）：`GPU_ACTIVE` 0.5266 / 0.5321 对 0.5365 / 0.5365（+1.3%），`ATTR_ISSUE` 0.554 / 0.561 对 0.596 / 0.599（+7%），`EXEC_INSTR_CVT` 不变。拍平以后原来被分支跳过的 UBO 读每个片元都执行。LOR 同样：`ATTR_ISSUE` 13.8 → 15.2 M，`GPU_ACTIVE` 15.74 → 15.78 M。**结论：保持 0。** 这条路不解释 `LD_PKA` 多出来的部分；重复读要靠提升到公共支配块，或者搬进 FAU（2.60）。
+
+**截图序列**（`chain127.sh`，默认对折叠 / 逻辑关，45–70 s 每 2 s 一张，裁掉右 15% 后的平均亮度）：50 s 落在淡入上（24.7 对 12.8），其余各点差 1–4（59 s 55.5 对 54.1，64 s 57.7 对 56.4）。每档只有一轮，按墙上时间对齐，只能说**与相位差一致**，不算已验证画面一致。要证实得按帧号对齐。
+
+**`PANVK_G2_BARRIER_SB`**（`f9f3954`，`debug.mesa.panvk.g2.barrier.sb`）：屏障的跨队列等待照原厂的办法改走共享 scoreboard。
+
+- **做法**：每个有序队列对一个 entry（`2 + src*2 + (dst > src ? dst-1 : dst)`，即 2–7；entry 1 仍是 tiling 的 VT→FRAG）。源队列在发信号的位置 `SHARED_SB_INC`，等待方 `SHARED_SB_DEC`，不再读写子队列的 sync object。相对同步点照常计数，所有“等某子队列 sync object”的地方（`emit_barrier_insert_waits`、`g2_flush_lazy_waits`、`g2_quiet_emit_extra`、`wait_finish_tiling` 的非 tiler 路径）先走 `g2_sbw_wait()`。
+- **没有令牌可取的等待**（`QUIET_SKIP` 等旧同步点的那种）在源队列当前位置现放一个，挂在全部迭代器 slot 上。
+- **选项值 N 是一个 entry 里最多留几个未取的令牌**（原厂抓包里见过 3 个）。等待方把等待推迟了的时候，源队列再放之前先让它把旧的取掉。条件屏障（`finish_queries`）里的等待改成无条件发。每个命令缓冲结束时 `g2_sbw_drain()` 把各 entry 清空；`g2_sbw` 状态和 `relative_sync_point` 在 `flush_sync_points()` 同一处清零，所以 `CmdExecuteCommands` 前后不会拿旧值跳过等待。
+- **固件的一条限制**（exp125，`sbprobe.sh`）：立即模式的 `SHARED_SB_INC` 掩码为 0 是 `FATAL_CS_INVALID_INSTRUCTION`（`EXCEPTION_DATA` 0x1e 就是这条指令的操作码）；掩码 1、4、0xfffc 都通过，entry 0、6、7 都通过。没有可挂 slot 的令牌挂在 LS slot 上。调试旋钮 `PANVK_G2_BARRIER_SB_MASK`（给每个令牌的掩码再并上这些 slot）、`PANVK_G2_BARRIER_SB_E7`（compute→FRAG 换用的 entry）留着。
+- **统计**：`sbwstat per_s token= dec= ondemand= covered= cap= over= block= end= e7=`。`block`（INC 或 DEC 录进了条件块）和 `over`（超过 N 又取不掉）必须是 0，`token` 应等于 `dec`。
+
+**exp126 验证**（`chain130.sh`，开关用属性打开）：
+
+- `vulkan_tiles`（1920×1308、9 pass）、`vulkan_bdawrite` compute 路径 4000 帧：token = dec，`block` / `over` 0，`e7` 每秒 740（compute→FRAG 的 entry 实际跑到），无坏帧。回归带 `=3`、`=1`、`=8` 都是 36 / 36。
+- TOTK 带诊断一轮：每秒 4250 个 pass、6100 个屏障，令牌 8900 个（现放的 1150 个，上限触发 385 次），`block` / `over` 0。
+- **TOTK**（412.8 MHz、DDR 锁定，每 quad，d = 默认，b = `=3`，ps = 2.62 上表的全部去掉，v1 = 原厂）：
+
+  | 每 quad | d1 / d2 | b1 / b2 | ps | v1 |
+  |---|---:|---:|---:|---:|
+  | fps | 22.76 / 22.99 | 23.50 / 23.84 | 25.32 | 27.7 |
+  | `GPU_ACTIVE` | 0.5288 / 0.5320 | 0.4934 / 0.4859 | 0.4234 | 0.3494 |
+  | 无迭代器 | 0.1332 / 0.1349 | 0.0943 / 0.0920 | 0.0833 | 0.0762 |
+  | `ITER_FRAG_ACTIVE` | 0.3084 / 0.3093 | 0.3112 / 0.3070 | 0.3165 | 0.2125 |
+  | 迭代器重叠 | 0.0265 / 0.0270 | 0.0278 / 0.0274 | 0.1321 | 0.0347 |
+  | `MCU_ACTIVE` | 0.1880 / 0.1895 | 0.1136 / 0.1111 | 0.1200 | 0.0945 |
+
+  `GPU_ACTIVE` −7.7%，无迭代器时间 −31%，`MCU_ACTIVE` −41%。迭代器重叠没变，说明等待照常生效；省下的是固件摘挂队列的时间。
+- **LOR**（979.2 MHz、DDR 锁定，每帧 M）：
+
+  | 每帧 M | ld1 / ld2 | lb1 / lb2 | `BARRIER_SKIP=1` | 原厂 |
+  |---|---:|---:|---:|---:|
+  | `GPU_ACTIVE` | 15.73 / 15.76 | 15.31 / 15.26 | 15.25 | 14.36 |
+  | 无迭代器 | 1.383 / 1.388 | 0.863 / 0.877 | 0.908 | 0.86 |
+  | `ITER_FRAG_ACTIVE` | 13.85 / 13.87 | 13.91 / 13.84 | 13.84 | 12.87 |
+  | `MCU_ACTIVE` | 1.94 / 1.94 | 1.12 / 1.15 | 1.44 | 0.82 |
+
+  `GPU_ACTIVE` −2.9%，到了全部去掉等待的水平；无迭代器时间与原厂持平。LOR 剩下的差距（1.065 倍）都在片元迭代器里。`CSHWIF0_WAIT_BLOCKED` 在同一配置的两轮之间能差 13.6 M 对 0.08 M（看片元队列落在哪一路 HWIF），不要拿它归因。
+- 步骤 2 的每 pass 计时没有记下来（脚本把那一行截断了）。dmesg 只能回看约 13 分钟，`chain130.sh` 的判据也没有包含 `CS FATAL`；各用例自己的结果（PASS、无坏帧、fps 正常）是这一轮没有 fault 的依据。`chain131.sh` 起把 `CS FATAL` 加进判据并缩短检查间隔。
+
+**默认值：`PANVK_G2_BARRIER_SB` 3、`PANVK_G2_IRD` 27**（exp127 只改前者，exp128 两个都改；`chain131.sh`、`chain132.sh`）
+
+- **`IRD` 位 4 现在有收益**。它让有等待者的屏障也不排空片元队列，信号挂在片元迭代器上异步发。2.11 用推迟的 `SYNC_ADD` 发信号，固件时间和省下的排空差不多（LOR 无变化，TOTK −3%）；信号换成令牌以后这份代价没了。
+- **exp127，TOTK 每 quad**（d = `barrier.sb=0`，b = 不设属性，i = 加 `ird=27`，p = 加 `PAN_G2_UBO_PUSH=1`）：
+
+  | 每 quad | d1 / d2 | b1 / b2 | i1 / i2 | p1 / p2 |
+  |---|---:|---:|---:|---:|
+  | fps | 23.21 / 23.41 | 24.46 / 23.64 | 24.12 / 24.53 | 22.96 / 23.88 |
+  | `GPU_ACTIVE` | 0.5317 / 0.5294 | 0.4870 / 0.4875 | 0.4862 / 0.4858 | 0.5015 / 0.5000 |
+  | 无迭代器 | 0.1327 / 0.1321 | 0.0913 / 0.0906 | 0.0910 / 0.0897 | 0.1052 / 0.1033 |
+  | `ITER_FRAG_ACTIVE` | 0.3109 / 0.3096 | 0.3085 / 0.3092 | 0.3085 / 0.3087 | 0.3056 / 0.3056 |
+  | `MCU_ACTIVE` | 0.1877 / 0.1869 | 0.1104 / 0.1096 | 0.1094 / 0.1084 | 0.1199 / 0.1180 |
+  | `ATTR_ISSUE` | 0.557 / 0.554 | 0.556 / 0.559 | 0.550 / 0.554 | 0.247 / 0.245 |
+
+  默认开复现了 exp126 的结果（−8.2%）。`ird=27` 在 TOTK 持平（片元队列排空每秒 1980 → 930 次，但时间不变），不再是 −3%。**`UBO_PUSH=1` 仍然更差**（+2.8%）：属性消息少了 56%、片元迭代器 −1%、tiler −7%，但加宽多出来的等待让无迭代器时间多 0.013、迭代器重叠从 0.027 掉到 0.019。保持 0。
+- **exp127，LOR 每帧 M**（ld = `barrier.sb=0`，lb = 不设属性，li = 加 `ird=27`；lb2 的计数器文件是空的）：
+
+  | 每帧 M | ld1 / ld2 | lb1 | li1 / li2 | 原厂 |
+  |---|---:|---:|---:|---:|
+  | `GPU_ACTIVE` | 15.73 / 15.72 | 15.25 | 14.53 / 14.58 | 14.36 |
+  | 无迭代器 | 1.371 / 1.385 | 0.881 | 0.531 / 0.537 | 0.86 |
+  | `ITER_FRAG_ACTIVE` | 13.87 / 13.83 | 13.83 | 13.51 / 13.56 | 12.87 |
+  | `MCU_ACTIVE` | 1.90 / 1.93 | 1.15 | 1.04 / 1.04 | 0.82 |
+  | 三路 `CSHWIFn_ENABLED` | 0.08 / 3.3 / 13.9 | 14.9 / 14.5 / 14.1 | 14.2 / 13.8 / 13.5 | 四路各 13–13.8 |
+
+  两项一起 −7.5%，**LOR 每帧 14.55 M，原厂 14.36 M（1.013 倍）**。三路 HWIF 现在都常开，和原厂的用法一样；`ird=27` 让片元那一路的 `WAIT_BLOCKED` 从 13.6 M 降到 1.6 M。片元中断时间没有变（2.11 担心的那一项）。li 两轮系统调频器给 `gpufreq_top` 的标称值是 854 MHz（其余轮 979），核心锁在 979.2，计数器按核心时钟算，不影响比较。
+- **正确性**：exp127 回归不设属性和带 `ird=27` 都是 36 个 PASS、0 个 FAIL（`chain131.sh` 打印的 “24 / 36” 是计数表达式漏了带计时的行）；`vulkan_tiles`、`vulkan_bdawrite` 4000 帧带 `ird=27`：token = dec、`block` / `over` 0、无坏帧；TOTK 带诊断一轮令牌配平。TOTK 的 d1 / b1 / i1 和 LOR 的 ld1 / lb1 / li1 截图画面完整（标题背景、场景都在；只看了有没有缺东西，没有逐像素比）。每段之后查 dmesg（含 `CS FATAL`）都是 0。
+- **exp128（两个默认值都改，不设属性）**（`chain132.sh`）：回归 36 个 PASS、0 个 FAIL；`vulkan_bdawrite` 三种路径各 2000 帧无坏帧；dmesg 0。TOTK 每 quad `GPU_ACTIVE`：旧默认（`barrier.sb=0`、`ird=11`）o1 0.5307，新默认 n1 / n2 0.4899 / 0.4842（−8.2%），fps 23.40 对 24.05 / 24.13，`skipped` 0。LOR 每帧：旧默认 lo1 15.75 M，新默认 ln1 / ln2 14.58 / 14.59 M（−7.4%，原厂的 1.016 倍），无迭代器 1.38 → 0.53 M，`MCU_ACTIVE` 1.91 → 1.04 M。
+- **回退**：`debug.mesa.panvk.g2.barrier.sb=0`、`debug.mesa.panvk.g2.ird=11`。
+- **没覆盖到的**：secondary command buffer 路径只有读代码的结论（上面“同一处清零”），两个游戏和回归可能都没走到；令牌计数器的位宽不知道，靠 N = 3 的上限和 `over` 统计兜着；源队列出错时等待方拿不到错误（整个 group 会被内核终止）；2.3 记过的 tiler OOM 卡在 `SHARED_SB_DEC` 的情形对这些 entry 同样成立。
+
+**这一节之后 TOTK 剩下的差距**（每 quad，新默认对原厂）：`GPU_ACTIVE` 0.487 对 0.349（1.39 倍，差 0.138）；片元迭代器 0.309 对 0.213（占 70%），tiler 迭代器 0.074 对 0.047（19%），无迭代器 0.089 对 0.076（9%）。片元线程 0.746 对 0.626（多 19%），CVT 1.30 对 0.545，`ATTR_ISSUE` 0.556 对 0.050。LOR 剩下的全在片元迭代器（13.57 对 12.87 M）。
+
 ## 3. 差距目前的结论
 
 **已经排除（不是主因）**
@@ -2107,6 +2228,7 @@ exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
 
 0. **TOTK 每帧 GPU 周期是原厂的 1.5–1.6 倍**（2.57，412.8 MHz、DDR 锁定下 14.1 M 对 8.9 M，21.7 对 27.7 fps）。差的 5.26 M 里片元迭代器 2.59、无迭代器时段 2.06、tiler 0.51。2.58 之后默认配置是 12.8 M（22.6 fps，约 1.45 倍）：`BDA_PUSH` 的屏障加宽对没建过 device address buffer 的设备不再生效（−6%）。片元侧：三个只读 `gl_FragCoord` 的热点 shader 单独跑和原厂持平（1.0–1.15 倍），不是来源；下一步用 `PANVK_G2_SKIP_FS_HASH` 量每个热点 shader 在游戏里的真实开销。我们多着色约 10% 的线程，不是 HSR 剔掉的（开 HSR 后剔除量和原厂一样），来源没查到。无迭代器侧还多约 1.2 M（原厂没有跨队列等待，`CSHWIF0_WAIT_BLOCKED` 6.0 M 对 0.28 M）。
    - 2.61 之后（折叠和逻辑重建默认开）每 quad `GPU_ACTIVE` 0.527–0.533 对原厂 0.349；指令发射 7.6 对 4.77，其中 CVT 1.30 对 0.545 是最大的一块，FMA 1.35 对 1.13。跨队列等待的上限是每线程 −19%（`barrier.skip=1`，只测量）。下一步按这个顺序：① 用 `PANVK_G2_FS_PROFILE` 的权重算 TOTK 热 shader 执行到的 CVT 指令构成（回放 `sgtotk/nir/` 的 157 个），对着原厂代码（`sgfs3/`）找下一类；② `VAR_TEX_SINGLE`（折叠之后纹理坐标是原始 varying，`pan_nir_opt_var_tex` 现在只在 `bi_use_kraid` 时跑）；③ `UNIFORM_IF` 在 TOTK 上设 0 有 −1.6%，LOR 上 8 和 16 没差别，默认值要不要按内容区分；④ 每帧 51 次 compute dispatch 里的 buffer copy 与屏障等待（`chain127.sh` 按队列对重量）。
+   - **2.62 之后**：④ 做完了。跨队列等待改走共享 scoreboard 令牌、`IRD` 位 4 默认开，每 quad 0.487（1.39 倍），无迭代器时间 0.089 对原厂 0.076，这块基本到头。剩下的 0.138 里片元迭代器占 70%、tiler 迭代器 19%。下一步：⑤ 片元线程多 19%（0.746 对 0.626）：`chain128.sh` 已经在平板上抓了原厂和我们带 / 不带 discard 的 `vulkan_tiles` 命令流（`sgtotk/c128/cap.tgz`，99.8 MB，没拉回），对一下 discard draw 的 HSR / pixel kill / ZS update 标志；⑥ ①–③ 照旧；⑦ tiler 迭代器 0.074 对 0.047 还没有拆过。`PAN_G2_UBO_SPEC`、`PAN_G2_UBO_PUSH` 都量过，不采用（2.62）。
 1. **投影 shader 每线程的指令数。** 2.45 已分别计时：投影 10 个 draw 每帧 2.1 M，深度图 34 个 draw 0.1 M。单独复现里原厂每线程 105 条、我们 164 条，半影外每个 pass 174 µs 对 249 µs。按 2.45 的八类原因改编译器和 panvk，验收用复现的每 pass 时间和游戏里丢 B 的差。深度图那组的候选（没有颜色附件时删掉颜色输出）排在后面。
 2. **`PAN_G2_BDA_PUSH`**：旧值和分支外读取已修（2.37）。剩每个 draw 重新拷；默认开不开等用户决定。它是目前最大的一项已测收益（−7.1%）。
 3. **`CRC_BPP=8` 为什么读变多**（2.29）：先离线看 CRC 无效时的 `force_clean_tile_write` 和预载模式，再决定要不要上平板。
@@ -2120,7 +2242,7 @@ exp110（md5 `09d5a962…`，不设任何属性，`chain110.sh`）：
 
 Android 上的属性名由环境变量名转换而来：全部小写，`_` 换成 `.`，再加 `debug.mesa.` 前缀，例如 `PANVK_G2_HSR` → `debug.mesa.panvk.g2.hsr`。
 
-“默认”列是代码里的默认值（2026-12-09 对 `driver/src` 核对）。其中已默认开的（`SHARED_SB`、`DISPATCH_NOSIG`、`QUIET_SKIP`、`PASS_NOSIG`、`IRD=11`、`INV_BY_STAGE`、`MEM_GROUP=10`、`EXPERIMENTAL`）是经 A/B 确认的默认路径，不是“不改变行为”的实验开关。
+“默认”列是代码里的默认值（2026-12-09 对 `driver/src` 核对）。其中已默认开的（`SHARED_SB`、`DISPATCH_NOSIG`、`QUIET_SKIP`、`PASS_NOSIG`、`IRD=27`、`BARRIER_SB=3`、`INV_BY_STAGE`、`MEM_GROUP=10`、`EXPERIMENTAL`）是经 A/B 确认的默认路径，不是“不改变行为”的实验开关。
 
 | 开关 | 默认 | 含义 |
 | --- | --- | --- |
@@ -2161,9 +2283,12 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_LAZY_WAITS` | 0 | 1 时 VT 对 FRAG 的等待和计算队列的等待推迟到可能读到结果的 draw/dispatch 前再发（2.4） |
 | `PANVK_G2_BARRIER_SKIP` | 0 | **不安全，只测量**。按位丢掉不涉及 HOST 的管线屏障里的部分内容：1 跨队列等待，2 片元自等，4 VT/计算自等，8 缓存刷新 |
 | `PANVK_G2_BARRIER_SKIP_PAIRS` | 0 | **不安全，只测量**。第 i*3+j 位：子队列 i 不再等 j（0 VT、1 FRAG、2 计算）（2.4） |
+| `PANVK_G2_BARRIER_SB` | **3**（2.62 起） | 屏障的跨队列等待走共享 scoreboard 令牌（entry 2–7），不再读写子队列 sync object。值是一个 entry 里最多留几个未取的令牌；0 关闭，回到 sync object。统计行 `sbwstat`。见 2.62 |
+| `PANVK_G2_BARRIER_SB_MASK` | 0 | 探针：给每个令牌的 defer 掩码再并上这些 slot（掩码为 0 的立即模式 `SHARED_SB_INC` 固件判非法，2.62） |
+| `PANVK_G2_BARRIER_SB_E7` | 7 | 探针：compute→FRAG 换用的 entry |
 | `PANVK_G2_INV_BY_STAGE` | 1 | 屏障的只读缓存失效只放在跑目标阶段的子队列上（2.9、2.11） |
 | `PANVK_G2_HOST_BY_STAGE` | 0 | 1 时 MEMORY_READ/WRITE 只在屏障阶段含 HOST 时才按主机访问处理。文档没有记录结果 |
-| `PANVK_G2_IRD` | 11 | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2（=7，含 0、1）不检查目标，**不安全**，vendor 行为；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空；位 4（=27）第一个屏障有等待者也放宽，LOR 无变化，TOTK 约 −3%（2.11）。设 0 关闭 |
+| `PANVK_G2_IRD` | **27**（2.62 起；之前 11） | 位 0：片元任务填 IRD 缓冲指针和 FLAGS_3；位 1：片元间屏障推迟排空，目标相同的 pass 才跳过；位 2（=7，含 0、1）不检查目标，**不安全**，vendor 行为；位 3（=11）目标不同且只有一个任务在途时用 IRD tile writeback wait 代替排空；位 4（=27）第一个屏障有等待者也放宽，信号挂在片元迭代器上异步发；配合 `BARRIER_SB` 时 LOR −4.5%、TOTK 持平（2.62），用 sync object 发信号时 TOTK 约 −3%（2.11）。设 0 关闭，设 11 回到 2.62 之前 |
 | `PANVK_G2_AFBC_CRC` | 0 | 1 时 v15 的 AFBC 渲染目标也开 CRC（transaction elimination）。TOTK 略慢，LOR 无变化（2.6、2.14、2.29） |
 | `PANVK_G2_CRC_BPP` | 4 | 建 CRC 表的像素字节数上限。8 时 RGBA16F 目标也有 CRC（AFBC 目标还要 `AFBC_CRC=1`）。合成测试持平原厂，LOR 整帧 +2.8%（2.28、2.29） |
 | `PANVK_G2_CRC_INTERSECT` | 0 | 1 时 `force_clean_tile` 不再因为有 CRC 把 INTERSECT 改成 ALWAYS（去掉 `has_crc` 项）；只和 `PANVK_G2_AFBC_CRC=1`、`PANVK_G2_CRC_BPP=8` 一起开才有意义。默认关（2.41）。上机结果见 2.43 A |
@@ -2186,6 +2311,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_RA_TIGHT` | 0 | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。LOR 上无收益（2.16） |
 | `PAN_G2_FOLD_FRAG_W` | **1**（2.61 起） | 片元 shader 里 `(x * gl_FragCoord.w) * (1 / gl_FragCoord.w)` 折成 `x`，进编译器 key，只对 v15。0 关闭。见 2.61 |
 | `PAN_G2_LUT3` | **1**（2.61 起） | 至多三个输入的按位表达式按真值表重建，进编译器 key，只对 v15。0 关闭。见 2.61 |
+| `PAN_G2_UBO_SPEC` | 0 | 位 0 片元、位 1 其它阶段：句柄和偏移都是常量的 `load_ubo` 标成可推测，select 就能拍平包着它的分支；位 2 只标读了不止一处的字。进编译器 key，只对 v15。游戏里没有收益（2.62） |
 | `PAN_G2_NO_ATEST` | 0 | 位 0：无 discard 的片元 shader 不发 `ATEST`；位 1：有 discard 的也不发；位 2：只在管线状态确定 alpha-to-coverage 关时；位 3：有 discard 的把 `ATEST` 提到最后一个 discard 之后。`debug.mesa.panvk.g2.diagnostics=1` 时 `bufwstat` 行有 `noatest=…/a2c…/late…`。见 2.61 |
 | `PAN_G2_ISEL` 位 17、18 | 0 | 位 17（131072）：两条同种 `FMIN` / `FMAX` 合成三输入 min3 / max3；位 18 交换两个操作码，只用来验证映射。见 2.61 |
 | `PAN_G2_UNIFORM_IF` | **8**（2.55 起） | N：条件 uniform、分支体至少 N 条指令的 if 不拍平，进编译器 key。LOR（DDR 锁频）每帧 GPU_ACTIVE −4.4%（2.26）；TOTK 的 `7a11f887` 因此留了 12 个同条件的小分支，单独跑慢 18%（2.60） |
