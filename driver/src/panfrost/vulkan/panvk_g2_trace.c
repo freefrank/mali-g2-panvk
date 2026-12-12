@@ -24,6 +24,14 @@ static atomic_size_t trace_file_bytes;
 static long long trace_start_s;
 static long long trace_after_s;
 bool panvk_g2_diagnostics;
+
+DEBUG_GET_ONCE_NUM_OPTION(g2_fsreq, "PANVK_G2_FSREQ", 0)
+
+unsigned
+panvk_g2_fsreq(void)
+{
+   return debug_get_option_g2_fsreq();
+}
 unsigned long panvk_g2_rec_stats[PANVK_G2_REC_COUNT];
 
 static void
@@ -75,7 +83,7 @@ panvk_g2_trace(const char *format, ...)
        strncmp(format, "irdstat", 7) && strncmp(format, "bdapush", 7) &&
        strncmp(format, "bufwstat", 8) && strncmp(format, "ubopush", 7) &&
        strncmp(format, "dvsstat", 7) && strncmp(format, "acqstat", 7) &&
-       strncmp(format, "sbwstat", 7) &&
+       strncmp(format, "sbwstat", 7) && strncmp(format, "earlyzs", 7) &&
        strncmp(format, "shader ready", 12))
       goto out;
    char message[1024];

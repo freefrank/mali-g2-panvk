@@ -90,6 +90,12 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_vary_nofs, "PANVK_G2_VARY_NOFS", 0)
  * shader that discards but writes no memory may still be culled by the HSR prepass (a hidden
  * fragment has no visible effect whether or not it would discard). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_hsr_discard, "PANVK_G2_HSR_DISCARD", 0)
+/* PANVK_G2_PK (debug.mesa.panvk.g2.pk), measurement, default 0: pixel kill modes as the
+ * vendor driver sets them. Bit 0: a draw whose depth / stencil update is late (a shader that
+ * can discard and writes depth or stencil) and whose kill is FORCE_EARLY uses WEAK_EARLY;
+ * bit 1: a draw whose kill is WEAK_EARLY (depth / stencil tests always pass) uses FORCE_EARLY.
+ * Bits 2 and 3 are the colour preload draw, in panvk_vX_cmd_frame_shaders.c. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_pk, "PANVK_G2_PK", 0)
 /* PANVK_G2_SKIP_FS / PANVK_G2_SKIP_FS2 (debug.mesa.panvk.g2.skip.fs, .fs2), measurement only,
  * default 0: draws whose fragment shader binary has this size in bytes are dropped. The picture
  * is wrong; the point is to see how much of a frame's GPU time one shader accounts for. */
@@ -3227,11 +3233,23 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          }
 #endif
 
+#if PAN_ARCH == 15
+         {
+            const unsigned pk = debug_get_option_g2_pk();
+            if ((pk & 1) && out->earlyzs.update == MALI_PIXEL_KILL_FORCE_LATE &&
+                out->earlyzs.kill == MALI_PIXEL_KILL_FORCE_EARLY &&
+                !fs->info.fs.early_fragment_tests)
+               out->earlyzs.kill = MALI_PIXEL_KILL_WEAK_EARLY;
+            else if ((pk & 2) && out->earlyzs.kill == MALI_PIXEL_KILL_WEAK_EARLY)
+               out->earlyzs.kill = MALI_PIXEL_KILL_FORCE_EARLY;
+         }
+#endif
+
          cfg.pixel_kill_operation = (enum mali_pixel_kill)out->earlyzs.kill;
          cfg.zs_update_operation = (enum mali_pixel_kill)out->earlyzs.update;
 
          if (PAN_ARCH == 15 && panvk_g2_diagnostics) {
-            static uint32_t earlyzs_hist[2048];
+            static uint32_t earlyzs_hist[8192];
             static uint32_t earlyzs_calls;
             uint32_t idx = (out->earlyzs.kill & 3) |
                            (out->earlyzs.update & 3) << 2 |
@@ -3243,19 +3261,21 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
                            (uint32_t)alpha_to_coverage << 8 |
                            (uint32_t)(zs_read != PAN_EARLYZS_ZS_TILEBUF_NOT_READ)
                               << 9 |
-                           (uint32_t)fs->info.writes_global << 10;
+                           (uint32_t)fs->info.writes_global << 10 |
+                           (uint32_t)cfg.allow_forward_pixel_to_kill << 11 |
+                           (uint32_t)cfg.allow_forward_pixel_to_be_killed << 12;
             p_atomic_inc(&earlyzs_hist[idx]);
             if ((p_atomic_inc_return(&earlyzs_calls) % 20000) == 0) {
-               for (uint32_t i = 0; i < 2048; i++) {
+               for (uint32_t i = 0; i < 8192; i++) {
                   uint32_t n = p_atomic_read(&earlyzs_hist[i]);
                   if (n)
                      panvk_g2_trace("earlyzs kill=%u upd=%u discard=%u shzs=%u "
                                     "pipezs=%u zspass=%u a2c=%u zsread=%u "
-                                    "wglobal=%u n=%u",
+                                    "wglobal=%u fpk=%u/%u n=%u",
                                     i & 3, (i >> 2) & 3, (i >> 4) & 1,
                                     (i >> 5) & 1, (i >> 6) & 1, (i >> 7) & 1,
                                     (i >> 8) & 1, (i >> 9) & 1, (i >> 10) & 1,
-                                    n);
+                                    (i >> 11) & 1, (i >> 12) & 1, n);
                }
             }
          }
@@ -4553,6 +4573,11 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
     * fs.required being initialized. */
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+   if (panvk_g2_diagnostics && !cmdbuf->state.gfx.fs.required) {
+      panvk_g2_rec_stat(PANVK_G2_REC_NOFS);
+      if (fs_required_ex(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, false))
+         panvk_g2_rec_stat(PANVK_G2_REC_NOFS_NEW);
+   }
 
    {
       const uint32_t skip_a = debug_get_option_g2_skip_fs();
@@ -5025,7 +5050,8 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       VK_FROM_HANDLE(vk_image_view, c0v, c0 ? c0->imageView : VK_NULL_HANDLE);
       VK_FROM_HANDLE(vk_image_view, zv, z ? z->imageView : VK_NULL_HANDLE);
       panvk_g2_trace("pass %ux%u+%d+%d layers=%u colors=%u c0load=%d c0store=%d c0res=%d "
-                     "z=%u zload=%d zstore=%d flags=%#x c0fmt=%d c0s=%u zfmt=%d c0afbc=%d c0usage=%#x",
+                     "z=%u zload=%d zstore=%d flags=%#x c0fmt=%d c0s=%u zfmt=%d c0afbc=%d c0usage=%#x "
+                     "c0img=%05x zimg=%05x",
                      pRenderingInfo->renderArea.extent.width,
                      pRenderingInfo->renderArea.extent.height,
                      pRenderingInfo->renderArea.offset.x, pRenderingInfo->renderArea.offset.y,
@@ -5036,7 +5062,9 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                      pRenderingInfo->flags, c0v ? (int)c0v->format : -1,
                      c0v ? (unsigned)c0v->image->samples : 0, zv ? (int)zv->format : -1,
                      c0v ? (int)drm_is_afbc(c0v->image->drm_format_mod) : -1,
-                     c0v ? (unsigned)c0v->image->usage : 0);
+                     c0v ? (unsigned)c0v->image->usage : 0,
+                     c0v ? (unsigned)(((uintptr_t)c0v->image >> 4) & 0xfffff) : 0,
+                     zv ? (unsigned)(((uintptr_t)zv->image >> 4) & 0xfffff) : 0);
    }
    ASSERTED struct panvk_cmd_graphics_state *state = &cmdbuf->state.gfx;
 
@@ -6341,6 +6369,11 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
       container_of(cmd, struct panvk_cmd_buffer, vk);
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+   if (panvk_g2_diagnostics && !cmdbuf->state.gfx.fs.required) {
+      panvk_g2_rec_stat(PANVK_G2_REC_NOFS);
+      if (fs_required_ex(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state, false))
+         panvk_g2_rec_stat(PANVK_G2_REC_NOFS_NEW);
+   }
    struct vk_rasterization_state rs = cmdbuf->vk.dynamic_graphics_state.rs;
    const struct panvk_shader_variant *vs =
       panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader);

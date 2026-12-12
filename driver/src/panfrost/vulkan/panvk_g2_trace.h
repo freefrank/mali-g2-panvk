@@ -64,10 +64,21 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_SBW_BLOCK,
    PANVK_G2_REC_SBW_END,
    PANVK_G2_REC_SBW_E7,
+   /* draws that run no fragment shader; those of them PANVK_G2_FSREQ turned (the shader writes
+    * none of the colour attachments the pipeline enables) */
+   PANVK_G2_REC_NOFS,
+   PANVK_G2_REC_NOFS_NEW,
    PANVK_G2_REC_COUNT,
 };
 
 extern unsigned long panvk_g2_rec_stats[PANVK_G2_REC_COUNT];
+
+/* PANVK_G2_FSREQ (debug.mesa.panvk.g2.fsreq), default 0. Bit 0: a colour attachment only makes
+ * the fragment shader required when the shader has an output for it. The blend descriptor of a
+ * target without one is left disabled, so such a shader changes nothing: a depth / stencil
+ * vkCmdClearAttachments inside a pass with colour attachments, or a depth-only draw of the
+ * application with an empty fragment shader, then spawns no fragment threads. */
+unsigned panvk_g2_fsreq(void);
 
 static inline void
 panvk_g2_rec_stat(enum panvk_g2_rec_stat stat)

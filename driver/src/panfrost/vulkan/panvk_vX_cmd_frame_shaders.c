@@ -598,6 +598,9 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
    return VK_SUCCESS;
 }
 #else
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_NUM_OPTION(g2_pk_fs, "PANVK_G2_PK", 0)
+#endif
 static VkResult
 cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
              const struct pan_fb_layout *fb,
@@ -741,6 +744,20 @@ cmd_emit_dcd(struct panvk_cmd_buffer *cmdbuf,
       cfg.flags_0.allow_forward_pixel_to_kill =
          key->type == PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER;
       cfg.flags_0.allow_forward_pixel_to_be_killed = true;
+#if PAN_ARCH == 15
+      /* PANVK_G2_PK bits 2 and 3 (measurement, default 0): the vendor's colour preload draw
+       * is WEAK_EARLY for kill and update and is not a forward-pixel-kill occluder. */
+      if (key->type == PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER && !preload_z &&
+          !preload_s) {
+         const unsigned pk = debug_get_option_g2_pk_fs();
+         if (pk & 4) {
+            cfg.flags_0.zs_update_operation = MALI_PIXEL_KILL_WEAK_EARLY;
+            cfg.flags_0.pixel_kill_operation = MALI_PIXEL_KILL_WEAK_EARLY;
+         }
+         if (pk & 8)
+            cfg.flags_0.allow_forward_pixel_to_kill = false;
+      }
+#endif
       cfg.depth_stencil = zsd.gpu;
       cfg.flags_1.sample_mask = 0xFFFF;
       cfg.flags_0.multisample_enable = fb->sample_count > 1;

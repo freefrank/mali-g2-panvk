@@ -43,6 +43,16 @@
  *                             triangle, for a fragment shader that reads varyings (for example
  *                             fixtures/fsrun_vary16.vert: a vec4 at each of locations 0-15)
  *   FSRUN_PASSES=n            render passes per submission (default 1)
+ *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
+ *                             same shader and state
+ *   FSRUN_DEPTH=1             add a D32 depth attachment (cleared to 1.0), depth test
+ *                             LESS_OR_EQUAL with depth write, so every draw of a pass passes
+ *   FSRUN_DSCLEAR=1|2         with FSRUN_DEPTH: the colour targets are cleared to zero, the draws
+ *                             are at depth 0.5, and vkCmdClearAttachments sets the depth of the left
+ *                             half to 0.25, before the draws (1: the left half must stay zero) or
+ *                             after them (2: the image must be the one without the clear). A
+ *                             depth-only clear inside a pass with colour attachments; the result
+ *                             line's zero= counts the all-zero bytes of target 0
  *   FSRUN_DUMP=file           write target 0 of the last frame to a file (raw texels)
  * At start-up one line on stderr lists what was reflected (bindings, push size, colour outputs,
  * varying locations read).
@@ -453,7 +463,7 @@ main(int argc, char **argv)
    DLOAD(vkUpdateDescriptorSets); DLOAD(vkCreateCommandPool); DLOAD(vkAllocateCommandBuffers);
    DLOAD(vkBeginCommandBuffer); DLOAD(vkEndCommandBuffer); DLOAD(vkCmdBindPipeline);
    DLOAD(vkCmdBindDescriptorSets); DLOAD(vkCmdPushConstants); DLOAD(vkCmdBeginRenderPass);
-   DLOAD(vkCmdEndRenderPass); DLOAD(vkCmdDraw); DLOAD(vkCmdSetViewport); DLOAD(vkCmdSetScissor);
+   DLOAD(vkCmdEndRenderPass); DLOAD(vkCmdDraw); DLOAD(vkCmdClearAttachments); DLOAD(vkCmdSetViewport); DLOAD(vkCmdSetScissor);
    DLOAD(vkCmdPipelineBarrier); DLOAD(vkCmdCopyImageToBuffer); DLOAD(vkCmdCopyBufferToImage);
    DLOAD(vkCreateFence); DLOAD(vkResetFences); DLOAD(vkQueueSubmit); DLOAD(vkWaitForFences);
    DLOAD(vkCreateComputePipelines); DLOAD(vkCmdDispatch);
@@ -559,21 +569,43 @@ main(int argc, char **argv)
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
       att[i] = (VkAttachmentDescription){.format = rt_format[i], .samples = VK_SAMPLE_COUNT_1_BIT,
-         .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .loadOp = getenv("FSRUN_DSCLEAR") ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
          .initialLayout = VK_IMAGE_LAYOUT_GENERAL, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
       ref[i] = (VkAttachmentReference){i, VK_IMAGE_LAYOUT_GENERAL};
    }
+   const int with_depth = getenv("FSRUN_DEPTH") != NULL && !compute;
+   const uint32_t draws = getenv("FSRUN_DRAWS") ? strtoul(getenv("FSRUN_DRAWS"), NULL, 10) : 1;
+   const uint32_t dsclear = with_depth && getenv("FSRUN_DSCLEAR") ? strtoul(getenv("FSRUN_DSCLEAR"), NULL, 10) : 0;
+   VkAttachmentDescription att_all[MAX_RT + 1];
+   VkImageView view_all[MAX_RT + 1];
+   VkAttachmentReference depth_ref = {n_rt, VK_IMAGE_LAYOUT_GENERAL};
+   memcpy(att_all, att, sizeof(att[0]) * n_rt);
+   memcpy(view_all, rt_view, sizeof(rt_view[0]) * n_rt);
+   if (with_depth) {
+      VkImage depth_image;
+      IMAGE_EX(depth_image, view_all[n_rt], VK_FORMAT_D32_SFLOAT, w, h,
+               VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, 0, VK_IMAGE_VIEW_TYPE_2D,
+               VK_IMAGE_ASPECT_DEPTH_BIT);
+      att_all[n_rt] = (VkAttachmentDescription){.format = VK_FORMAT_D32_SFLOAT,
+         .samples = VK_SAMPLE_COUNT_1_BIT,
+         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED, .finalLayout = VK_IMAGE_LAYOUT_GENERAL};
+   }
    VkSubpassDescription sub = {.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS,
-      .colorAttachmentCount = n_rt, .pColorAttachments = ref};
+      .colorAttachmentCount = n_rt, .pColorAttachments = ref,
+      .pDepthStencilAttachment = with_depth ? &depth_ref : NULL};
    VkRenderPassCreateInfo rpi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO,
-      .attachmentCount = n_rt, .pAttachments = att, .subpassCount = 1, .pSubpasses = &sub};
+      .attachmentCount = n_rt + with_depth, .pAttachments = att_all, .subpassCount = 1, .pSubpasses = &sub};
    VkRenderPass rp = VK_NULL_HANDLE;
    if (!compute)
       CHECK(vkCreateRenderPass(device, &rpi, NULL, &rp));
    VkFramebufferCreateInfo fi = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = rp, .attachmentCount = n_rt, .pAttachments = rt_view,
+      .renderPass = rp, .attachmentCount = n_rt + with_depth, .pAttachments = view_all,
       .width = w, .height = h, .layers = 1};
    VkFramebuffer fb = VK_NULL_HANDLE;
    if (!compute)
@@ -785,10 +817,15 @@ main(int argc, char **argv)
    VkPipelineDynamicStateCreateInfo ds = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
       .dynamicStateCount = 2, .pDynamicStates = dyn};
+   VkPipelineDepthStencilStateCreateInfo dss = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+      .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE,
+      .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL, .maxDepthBounds = 1.0f};
    VkGraphicsPipelineCreateInfo gpi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .stageCount = 2, .pStages = stages, .pVertexInputState = &vis,
       .pInputAssemblyState = &ias, .pViewportState = &vps, .pRasterizationState = &rs,
       .pMultisampleState = &ms, .pColorBlendState = &cbs, .pDynamicState = &ds,
+      .pDepthStencilState = with_depth ? &dss : NULL,
       .layout = layout, .renderPass = rp};
    VkComputePipelineCreateInfo cpci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
       .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
@@ -810,7 +847,10 @@ main(int argc, char **argv)
    }
 
    /* Frame commands. */
-   VkViewport vp = {0, 0, (float)w, (float)h, 0, 1};
+   VkViewport vp = {0, 0, (float)w, (float)h, dsclear ? 0.5f : 0, dsclear ? 0.5f : 1};
+   const VkClearAttachment ds_att = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+      .clearValue.depthStencil.depth = 0.25f};
+   const VkClearRect ds_rect = {.rect = {{0, 0}, {w / 2, h}}, .baseArrayLayer = 0, .layerCount = 1};
    VkRect2D sc = {{0, 0}, {w, h}};
    CHECK(vkBeginCommandBuffer(cmds[1], &cbbi));
    for (uint32_t p = 0; p < passes && compute; p++) {
@@ -823,8 +863,12 @@ main(int argc, char **argv)
       vkCmdDispatch(cmds[1], (w + local[0] - 1) / local[0], (h + local[1] - 1) / local[1], 1);
    }
    for (uint32_t p = 0; p < passes && !compute; p++) {
+      VkClearValue clears[MAX_RT + 1];
+      memset(clears, 0, sizeof(clears));
+      clears[n_rt].depthStencil.depth = 1.0f;
       VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-         .renderPass = rp, .framebuffer = fb, .renderArea = sc};
+         .renderPass = rp, .framebuffer = fb, .renderArea = sc,
+         .clearValueCount = with_depth || dsclear ? n_rt + 1 : 0, .pClearValues = clears};
       vkCmdBeginRenderPass(cmds[1], &rbi, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
@@ -834,7 +878,12 @@ main(int argc, char **argv)
       vkCmdSetScissor(cmds[1], 0, 1, &sc);
       if (push_size)
          vkCmdPushConstants(cmds[1], layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, push_size, push);
-      vkCmdDraw(cmds[1], 3, 1, 0, 0);
+      if (dsclear == 1)
+         vkCmdClearAttachments(cmds[1], 1, &ds_att, 1, &ds_rect);
+      for (uint32_t d = 0; d < (draws ? draws : 1); d++)
+         vkCmdDraw(cmds[1], 3, 1, 0, 0);
+      if (dsclear == 2)
+         vkCmdClearAttachments(cmds[1], 1, &ds_att, 1, &ds_rect);
       vkCmdEndRenderPass(cmds[1]);
    }
    CHECK(vkEndCommandBuffer(cmds[1]));
@@ -887,16 +936,20 @@ main(int argc, char **argv)
    double first = times[0];
    qsort(times, frames, sizeof(*times), compare_double);
    uint64_t hash = UINT64_C(0xcbf29ce484222325);
-   for (VkDeviceSize i = 0; i < rt_bytes; i++)
+   uint64_t zero_bytes = 0;
+   for (VkDeviceSize i = 0; i < rt_bytes; i++) {
       hash = (hash ^ pixels[i]) * UINT64_C(0x100000001b3);
+      zero_bytes += pixels[i] == 0;
+   }
    if (getenv("FSRUN_DUMP") && rt_bytes) {
       FILE *out = fopen(getenv("FSRUN_DUMP"), "wb");
       if (!out || fwrite(pixels, 1, rt_bytes, out) != rt_bytes) { perror("FSRUN_DUMP"); return 1; }
       fclose(out);
    }
    printf("FSRUN_RESULT dev=%s entry=%s %ux%u rt=%u bindings=%u push=%u frames=%u passes=%u "
-          "first_us=%.0f frame_us=%.0f min_us=%.0f hash=%016llx\n", props.deviceName, entry, w, h,
-          compute ? 0 : n_rt, n_bindings, push_size, frames, passes, first, times[frames / 2], times[0],
-          (unsigned long long)hash);
+          "first_us=%.0f frame_us=%.0f min_us=%.0f hash=%016llx zero=%llu/%llu\n", props.deviceName,
+          entry, w, h, compute ? 0 : n_rt, n_bindings, push_size, frames, passes, first,
+          times[frames / 2], times[0], (unsigned long long)hash, (unsigned long long)zero_bytes,
+          (unsigned long long)rt_bytes);
    return 0;
 }

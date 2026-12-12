@@ -325,8 +325,10 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    if (panvk_g2_diagnostics)
-      panvk_g2_trace("op clear_attachments n=%u rects=%u %ux%u", attachmentCount, rectCount,
-                     pRects[0].rect.extent.width, pRects[0].rect.extent.height);
+      panvk_g2_trace("op clear_attachments n=%u rects=%u %ux%u aspect=%#x att=%u layers=%u",
+                     attachmentCount, rectCount, pRects[0].rect.extent.width,
+                     pRects[0].rect.extent.height, pAttachments[0].aspectMask,
+                     pAttachments[0].colorAttachment, pRects[0].layerCount);
    if (PAN_ARCH == 15 && (debug_get_option_g2_skip_ops() & 1))
       return;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);

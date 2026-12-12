@@ -11,6 +11,7 @@
 #endif
 
 #include "panvk_blend.h"
+#include "panvk_g2_trace.h"
 #include "panvk_cmd_desc_state.h"
 #include "panvk_cmd_query.h"
 #include "panvk_entrypoints.h"
@@ -397,8 +398,8 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
 }
 
 static inline bool
-fs_required(const struct panvk_cmd_graphics_state *state,
-            const struct vk_dynamic_graphics_state *dyn_state)
+fs_required_ex(const struct panvk_cmd_graphics_state *state,
+               const struct vk_dynamic_graphics_state *dyn_state, bool need_output)
 {
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(state->fs.shader);
@@ -415,9 +416,23 @@ fs_required(const struct panvk_cmd_graphics_state *state,
 
    /* If colour is written we need to execute */
    for (unsigned i = 0; i < cb->attachment_count; ++i) {
-      if ((cb->color_write_enables & BITFIELD_BIT(i)) &&
-          cb->attachments[i].write_mask)
-         return true;
+      if (!(cb->color_write_enables & BITFIELD_BIT(i)) ||
+          !cb->attachments[i].write_mask)
+         continue;
+
+      /* PANVK_G2_FSREQ: panvk_per_arch(blend_emit_descs)() leaves the descriptor of a target
+       * the shader has no output for disabled, so that target does not need the shader. */
+      if (need_output) {
+         const uint8_t loc = i < MESA_VK_MAX_COLOR_ATTACHMENTS
+                                ? dyn_state->cal.color_map[i]
+                                : MESA_VK_ATTACHMENT_UNUSED;
+
+         if (loc == MESA_VK_ATTACHMENT_UNUSED ||
+             !(fs_info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_DATA0 + loc)))
+            continue;
+      }
+
+      return true;
    }
 
    /* If alpha-to-coverage is enabled, we need to run the fragment shader even
@@ -435,6 +450,13 @@ fs_required(const struct panvk_cmd_graphics_state *state,
    /* If depth is written and not implied we need to execute.
     * TODO: Predicate on Z/S writes being enabled */
    return (fs_info->fs.writes_depth || fs_info->fs.writes_stencil);
+}
+
+static inline bool
+fs_required(const struct panvk_cmd_graphics_state *state,
+            const struct vk_dynamic_graphics_state *dyn_state)
+{
+   return fs_required_ex(state, dyn_state, panvk_g2_fsreq() & 1);
 }
 
 static inline bool
@@ -467,6 +489,7 @@ cached_fs_required(ASSERTED const struct panvk_cmd_graphics_state *state,
     dyn_gfx_state_dirty(cmdbuf, CB_ATTACHMENT_COUNT) ||                        \
     dyn_gfx_state_dirty(cmdbuf, CB_COLOR_WRITE_ENABLES) ||                     \
     dyn_gfx_state_dirty(cmdbuf, CB_WRITE_MASKS) ||                             \
+    dyn_gfx_state_dirty(cmdbuf, COLOR_ATTACHMENT_MAP) ||                       \
     dyn_gfx_state_dirty(cmdbuf, MS_ALPHA_TO_COVERAGE_ENABLE))
 
 /* After a draw, all dirty flags are cleared except the FS dirty flag which
