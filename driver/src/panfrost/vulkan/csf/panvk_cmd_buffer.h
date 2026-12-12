@@ -660,6 +660,18 @@ struct panvk_cmd_buffer {
          uintptr_t compute_pos;
       } g2_lazy;
 
+      /* PANVK_G2_BARRIER_SB: tokens in the shared scoreboard entry of an ordered pair of
+       * subqueues. out[src][dst]: put there by src, not taken by dst yet. tok_point[src][dst]:
+       * the relative sync point of src the newest one stands for. covered[dst][src]: the sync
+       * point of src that dst has waited up to. */
+      struct {
+         uint16_t out[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+         int32_t tok_point[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+         int32_t covered[PANVK_SUBQUEUE_COUNT][PANVK_SUBQUEUE_COUNT];
+         /* inside emit_barrier_csf(), which records builder positions itself */
+         uint32_t in_barrier;
+      } g2_sbw;
+
       /* PANVK_G2_IRD. */
       struct {
          /* A fragment job was recorded in this command buffer. */
@@ -768,6 +780,10 @@ inherits_render_ctx(struct panvk_cmd_buffer *cmdbuf)
 #if PAN_ARCH == 15
 void panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
                                          uint32_t subqueue);
+/* PANVK_G2_BARRIER_SB: make subqueue dst wait until subqueue src has passed its relative sync
+ * point `point`. False when the switch is off and the caller has to wait on the sync object. */
+bool panvk_per_arch(g2_sbw_wait)(struct panvk_cmd_buffer *cmdbuf, uint32_t dst,
+                                 uint32_t src, int32_t point);
 unsigned panvk_per_arch(g2_ird_mode)(void);
 #endif
 

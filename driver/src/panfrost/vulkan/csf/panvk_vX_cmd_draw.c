@@ -5479,6 +5479,9 @@ wait_finish_tiling(struct panvk_cmd_buffer *cmdbuf)
          I.shared_entry = G2_TILING_SHARED_SB;
       return;
    }
+   if (panvk_per_arch(g2_sbw_wait)(cmdbuf, PANVK_SUBQUEUE_FRAGMENT,
+                                   PANVK_SUBQUEUE_VERTEX_TILER, rel_vt_sync_point))
+      return;
 #endif
 
    cs_load64_to(b, vt_sync_addr, cs_subqueue_ctx_reg(b),

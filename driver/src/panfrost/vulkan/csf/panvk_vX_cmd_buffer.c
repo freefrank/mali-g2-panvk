@@ -90,6 +90,10 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
    }
 }
 
+#if PAN_ARCH == 15
+static void g2_sbw_drain(struct panvk_cmd_buffer *cmdbuf);
+#endif
+
 /**
  * Write all sync point updates to seqno registers and reset the relative sync
  * points to 0.
@@ -97,6 +101,9 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
 static void
 flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
 {
+#if PAN_ARCH == 15
+   g2_sbw_drain(cmdbuf);
+#endif
    for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
       struct cs_builder *b = panvk_get_cs_builder(cmdbuf, i);
 
@@ -123,6 +130,7 @@ flush_sync_points(struct panvk_cmd_buffer *cmdbuf)
       cmdbuf->state.cs[i].relative_sync_point = 0;
 #if PAN_ARCH == 15
    memset(&cmdbuf->state.g2_quiet, 0, sizeof(cmdbuf->state.g2_quiet));
+   memset(&cmdbuf->state.g2_sbw, 0, sizeof(cmdbuf->state.g2_sbw));
 #endif
 }
 
@@ -334,6 +342,27 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip, "PANVK_G2_BARRIER_SKIP", 0)
 /* Measurement only, unsafe: bit (i * 3 + j) drops subqueue i waiting on
  * subqueue j (0 vertex/tiler, 1 fragment, 2 compute). */
 DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_skip_pairs, "PANVK_G2_BARRIER_SKIP_PAIRS", 0)
+/* PANVK_G2_BARRIER_SB (debug.mesa.panvk.g2.barrier.sb), experiment, default 0. N > 0: a subqueue
+ * that has to wait for another one at a barrier takes a token from a shared scoreboard entry
+ * instead of waiting on the other's sync object, the way the vendor driver orders its queues
+ * (one entry per ordered pair of subqueues: SHARED_SB_INC on the source where it signalled its
+ * sync object, SHARED_SB_DEC on the waiter). A queue blocked on a sync object is taken off its
+ * hardware interface by the firmware and put back when the object changes; one blocked on a
+ * scoreboard entry stays where it is. Sync points keep their meaning: the source's relative sync
+ * point still counts its signals, only the object is no longer written, and every wait on a
+ * subqueue sync object goes through g2_sbw_wait(). A wait for a point that has no token for the
+ * waiter (PANVK_G2_QUIET_SKIP waits for older points) puts one at the source's current position.
+ * N is the most tokens left in one entry: a waiter whose waits are still deferred takes the older
+ * ones before the source puts another. Every command buffer leaves the entries empty. Errors are
+ * not handed on to the waiter. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_sb, "PANVK_G2_BARRIER_SB", 0)
+/* Probes for what the firmware accepts in SHARED_SB_INC: scoreboard slots added to every token's
+ * defer mask, and the entry used in place of 7 (compute to fragment). An immediate-mode
+ * SHARED_SB_INC with an empty mask is FATAL_CS_INVALID_INSTRUCTION on this firmware (exp125,
+ * sbprobe.sh; any non-zero mask is accepted, the vendor driver always passes 0xfffc), so a token
+ * with nothing to wait for is deferred on the load/store slot. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_sb_mask, "PANVK_G2_BARRIER_SB_MASK", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_barrier_sb_e7, "PANVK_G2_BARRIER_SB_E7", 7)
 /* Defer barrier waits of the compute subqueue until it records something, and
  * the vertex/tiler wait on the fragment subqueue until a draw could observe
  * fragment output (see panvk_cmd_buffer.h, g2_lazy). */
@@ -792,6 +821,11 @@ emit_barrier_insert_waits(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
       struct cs_index sync_addr = cs_reg64(b, tmp_regs.reg);
       struct cs_index wait_val = cs_reg64(b, tmp_regs.reg + 2);
 
+#if PAN_ARCH == 15
+      if (panvk_per_arch(g2_sbw_wait)(cmdbuf, i, j, cs_state->relative_sync_point))
+         continue;
+#endif
+
       cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
                    offsetof(struct panvk_cs_subqueue_context, syncobjs));
       cs_add_imm64(b, sync_addr, sync_addr, sizeof(struct panvk_cs_sync64) * j);
@@ -812,6 +846,128 @@ g2_cs_pos(struct cs_builder *b)
       return 0;
 
    return (uintptr_t)((uint64_t *)b->cur_chunk.buffer.cpu + b->cur_chunk.pos);
+}
+
+/* PANVK_G2_BARRIER_SB: the shared scoreboard entry of the ordered pair (source, waiter). Entry 1
+ * is the tiling one (panvk_vX_cmd_draw.c). */
+static uint32_t
+g2_sbw_entry(uint32_t src, uint32_t dst)
+{
+   const uint32_t e = 2 + src * (PANVK_SUBQUEUE_COUNT - 1) + (dst > src ? dst - 1 : dst);
+
+   return e == 7 ? debug_get_option_g2_barrier_sb_e7() : e;
+}
+
+/* dst takes every token src has put there for it. */
+static void
+g2_sbw_take(struct panvk_cmd_buffer *cmdbuf, uint32_t dst, uint32_t src)
+{
+   __typeof__(cmdbuf->state.g2_sbw) *sbw = &cmdbuf->state.g2_sbw;
+   struct cs_builder *b = &cmdbuf->state.cs[dst].builder;
+
+   if (sbw->out[src][dst] && cs_cur_block(b) != NULL)
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_BLOCK);
+   for (uint32_t n = 0; n < sbw->out[src][dst]; n++) {
+      cs_emit(b, SHARED_SB_DEC, I)
+         I.shared_entry = g2_sbw_entry(src, dst);
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_DEC);
+   }
+   sbw->out[src][dst] = 0;
+   sbw->covered[dst][src] = MAX2(sbw->covered[dst][src], sbw->tok_point[src][dst]);
+}
+
+/* src puts a token there for dst, once its scoreboard slots in defer_mask are idle. The token
+ * stands for the current relative sync point of src. */
+static void
+g2_sbw_give(struct panvk_cmd_buffer *cmdbuf, uint32_t src, uint32_t dst, uint16_t defer_mask)
+{
+   __typeof__(cmdbuf->state.g2_sbw) *sbw = &cmdbuf->state.g2_sbw;
+   struct cs_builder *b = &cmdbuf->state.cs[src].builder;
+
+   if (sbw->out[src][dst] >= debug_get_option_g2_barrier_sb()) {
+      /* dst left its waits for later: it waits for the older ones now. */
+      if (cs_cur_block(&cmdbuf->state.cs[dst].builder) == NULL &&
+          (dst != PANVK_SUBQUEUE_VERTEX_TILER || !cmdbuf->state.g2_lazy.in_render)) {
+         g2_sbw_take(cmdbuf, dst, src);
+         panvk_g2_rec_stat(PANVK_G2_REC_SBW_CAP);
+      } else {
+         panvk_g2_rec_stat(PANVK_G2_REC_SBW_OVER);
+      }
+   }
+
+   const uintptr_t before = g2_cs_pos(b);
+
+   if (cs_cur_block(b) != NULL)
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_BLOCK);
+   defer_mask |= debug_get_option_g2_barrier_sb_mask();
+   if (!defer_mask)
+      defer_mask = SB_MASK(LS);
+   if (src == PANVK_SUBQUEUE_COMPUTE && dst == PANVK_SUBQUEUE_FRAGMENT)
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_E7);
+   cs_emit(b, SHARED_SB_INC, I) {
+      I.sb_mask = defer_mask;
+      I.shared_entry = g2_sbw_entry(src, dst);
+      I.defer_mode = MALI_CS_SHARED_SB_INCREMENT_DEFER_MODE_DEFER_IMMEDIATE;
+   }
+   /* Outside a barrier this is the only thing recorded on src: whoever remembered where src
+    * stood (a quiet source, compute owing nothing) still finds it there. */
+   if (before && !sbw->in_barrier) {
+      const uintptr_t after = g2_cs_pos(b);
+
+      if (cmdbuf->state.g2_quiet.pos[src] == before)
+         cmdbuf->state.g2_quiet.pos[src] = after;
+      if (cmdbuf->state.g2_last_barrier.pos[src] == before)
+         cmdbuf->state.g2_last_barrier.pos[src] = after;
+      if (src == PANVK_SUBQUEUE_COMPUTE && cmdbuf->state.g2_lazy.compute_pos == before)
+         cmdbuf->state.g2_lazy.compute_pos = after;
+   }
+   sbw->out[src][dst]++;
+   sbw->tok_point[src][dst] = cmdbuf->state.cs[src].relative_sync_point;
+   panvk_g2_rec_stat(PANVK_G2_REC_SBW_TOKEN);
+}
+
+bool
+panvk_per_arch(g2_sbw_wait)(struct panvk_cmd_buffer *cmdbuf, uint32_t dst,
+                            uint32_t src, int32_t point)
+{
+   __typeof__(cmdbuf->state.g2_sbw) *sbw = &cmdbuf->state.g2_sbw;
+
+   if (!debug_get_option_g2_barrier_sb())
+      return false;
+
+   if (point <= sbw->covered[dst][src]) {
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_COVERED);
+      return true;
+   }
+
+   if (sbw->tok_point[src][dst] < point) {
+      /* src signalled that point for somebody else. A token put where src stands now, once
+       * its jobs are done, says at least as much. */
+      struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+
+      g2_sbw_give(cmdbuf, src, dst, dev->csf.sb.all_iters_mask);
+      panvk_g2_rec_stat(PANVK_G2_REC_SBW_ONDEMAND);
+   }
+   g2_sbw_take(cmdbuf, dst, src);
+   return true;
+}
+
+/* Every command buffer leaves the entries empty: one recorded on its own, a secondary, or the
+ * same one executed again starts from nothing. Deferred waits are flushed before this, so
+ * usually nothing is left. */
+static void
+g2_sbw_drain(struct panvk_cmd_buffer *cmdbuf)
+{
+   __typeof__(cmdbuf->state.g2_sbw) *sbw = &cmdbuf->state.g2_sbw;
+
+   for (uint32_t src = 0; src < PANVK_SUBQUEUE_COUNT; src++) {
+      for (uint32_t dst = 0; dst < PANVK_SUBQUEUE_COUNT; dst++) {
+         if (!sbw->out[src][dst])
+            continue;
+         panvk_g2_rec_stat(PANVK_G2_REC_SBW_END);
+         g2_sbw_take(cmdbuf, dst, src);
+      }
+   }
 }
 
 static bool
@@ -915,16 +1071,20 @@ panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
          panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, frag);
 
       lazy->suppress = true;
-      cs_load64_to(fb, sync_addr, cs_subqueue_ctx_reg(fb),
-                   offsetof(struct panvk_cs_subqueue_context, syncobjs));
-      cs_add_imm64(fb, sync_addr, sync_addr,
-                   sizeof(struct panvk_cs_sync64) * frag);
-      cs_move64_to(fb, add_val, 1);
-      panvk_instr_sync64_add(cmdbuf, frag, true, MALI_CS_SYNC_SCOPE_CSG,
-                             add_val, sync_addr,
-                             cs_defer(dev->csf.sb.all_iters_mask,
-                                      SB_ID(DEFERRED_SYNC)));
       int32_t point = ++cmdbuf->state.cs[frag].relative_sync_point;
+      if (debug_get_option_g2_barrier_sb()) {
+         g2_sbw_give(cmdbuf, frag, i, dev->csf.sb.all_iters_mask);
+      } else {
+         cs_load64_to(fb, sync_addr, cs_subqueue_ctx_reg(fb),
+                      offsetof(struct panvk_cs_subqueue_context, syncobjs));
+         cs_add_imm64(fb, sync_addr, sync_addr,
+                      sizeof(struct panvk_cs_sync64) * frag);
+         cs_move64_to(fb, add_val, 1);
+         panvk_instr_sync64_add(cmdbuf, frag, true, MALI_CS_SYNC_SCOPE_CSG,
+                                add_val, sync_addr,
+                                cs_defer(dev->csf.sb.all_iters_mask,
+                                         SB_ID(DEFERRED_SYNC)));
+      }
       lazy->sync_point[i][frag] = MAX2(lazy->sync_point[i][frag], point);
       memset(&cmdbuf->state.g2_quiet, 0, sizeof(cmdbuf->state.g2_quiet));
       panvk_g2_rec_stat(PANVK_G2_REC_OWED_EMIT);
@@ -939,6 +1099,10 @@ panvk_per_arch(g2_flush_lazy_waits)(struct panvk_cmd_buffer *cmdbuf,
       struct cs_index sync_addr = cs_reg64(b, tmp_regs.reg);
       struct cs_index wait_val = cs_reg64(b, tmp_regs.reg + 2);
 
+      if (panvk_per_arch(g2_sbw_wait)(cmdbuf, i, j, lazy->sync_point[i][j])) {
+         panvk_g2_rec_stat(PANVK_G2_REC_LAZY_EMIT + i);
+         continue;
+      }
       cs_load64_to(b, sync_addr, cs_subqueue_ctx_reg(b),
                    offsetof(struct panvk_cs_subqueue_context, syncobjs));
       cs_add_imm64(b, sync_addr, sync_addr, sizeof(struct panvk_cs_sync64) * j);
@@ -1095,6 +1259,8 @@ g2_quiet_emit_extra(struct cs_builder *b, struct panvk_cmd_buffer *cmdbuf,
    for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++) {
       if (!plan->extra[i][x])
          continue;
+      if (panvk_per_arch(g2_sbw_wait)(cmdbuf, i, x, plan->extra[i][x]))
+         continue;
 
       struct cs_index sync_addr = cs_reg64(b, tmp_regs.reg);
       struct cs_index wait_val = cs_reg64(b, tmp_regs.reg + 2);
@@ -1201,6 +1367,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    }
    const bool g2_suppress = cmdbuf->state.g2_lazy.suppress;
    cmdbuf->state.g2_lazy.suppress = true;
+   cmdbuf->state.g2_sbw.in_barrier++;
    const bool g2_adjacent = g2_dedup_flushes(cmdbuf, &deps);
 #endif
    for (uint32_t i = 0; i < PANVK_SUBQUEUE_COUNT; i++) {
@@ -1315,6 +1482,18 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
               (debug_get_option_g2_lazy_waits() && !g2_conditional_barrier)) &&
              cmdbuf->state.g2_lazy.mask[i])
             panvk_per_arch(g2_flush_lazy_waits)(cmdbuf, i);
+
+         if (debug_get_option_g2_barrier_sb()) {
+            /* One token for every subqueue this barrier makes wait for i, whether it waits
+             * now or leaves the wait for later. */
+            ++cs_state->relative_sync_point;
+            for (uint32_t k = 0; k < PANVK_SUBQUEUE_COUNT; k++) {
+               if (k != i && (deps.dst[k].wait_subqueue_mask & BITFIELD_BIT(i)))
+                  g2_sbw_give(cmdbuf, i, k, deps.g2_signal_defer_sb[i]);
+            }
+            g2_signaled |= BITFIELD_BIT(i);
+            continue;
+         }
 #else
          assert(deps.src[i].wait_sb_mask);
 #endif
@@ -1341,6 +1520,13 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
       struct cs_index tmp_regs = cs_scratch_reg_tuple(b, 0, 4);
 
       if (deps.dst[i].conditional) {
+#if PAN_ARCH == 15
+         /* The tokens are there whether or not the condition holds. */
+         if (debug_get_option_g2_barrier_sb()) {
+            emit_barrier_insert_waits(b, cmdbuf, &deps, i, tmp_regs);
+            continue;
+         }
+#endif
          assert(deps.dst[i].cond_value.reg >= tmp_regs.reg + tmp_regs.size ||
                 deps.dst[i].cond_value.reg + deps.dst[i].cond_value.size <=
                    tmp_regs.reg);
@@ -1376,6 +1562,7 @@ emit_barrier_csf(struct panvk_cmd_buffer *cmdbuf, struct panvk_cs_deps deps)
    cmdbuf->state.g2_lazy.compute_pos =
       g2_cs_pos(&cmdbuf->state.cs[PANVK_SUBQUEUE_COMPUTE].builder);
    cmdbuf->state.g2_lazy.suppress = g2_suppress;
+   cmdbuf->state.g2_sbw.in_barrier--;
 #endif
 }
 

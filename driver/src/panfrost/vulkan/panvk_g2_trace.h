@@ -51,6 +51,19 @@ enum panvk_g2_rec_stat {
    PANVK_G2_REC_NOATEST,
    PANVK_G2_REC_NOATEST_A2C,
    PANVK_G2_REC_NOATEST_LATE,
+   /* PANVK_G2_BARRIER_SB: tokens put in a shared scoreboard entry at a signal, tokens taken,
+    * tokens put there when a wait found none for its sync point, waits an earlier take already
+    * covered, takes forced by the cap, tokens left over the cap, puts or takes recorded inside a
+    * command stream block, and tokens taken when the command buffer ends. */
+   PANVK_G2_REC_SBW_TOKEN,
+   PANVK_G2_REC_SBW_DEC,
+   PANVK_G2_REC_SBW_ONDEMAND,
+   PANVK_G2_REC_SBW_COVERED,
+   PANVK_G2_REC_SBW_CAP,
+   PANVK_G2_REC_SBW_OVER,
+   PANVK_G2_REC_SBW_BLOCK,
+   PANVK_G2_REC_SBW_END,
+   PANVK_G2_REC_SBW_E7,
    PANVK_G2_REC_COUNT,
 };
 

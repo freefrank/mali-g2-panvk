@@ -1638,6 +1638,13 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
                      rec[PANVK_G2_REC_DISPATCH] / secs, rec[PANVK_G2_REC_DRAW] / secs,
                      rec[PANVK_G2_REC_DRAW_WRITES] / secs, rec[PANVK_G2_REC_NOATEST] / secs,
                      rec[PANVK_G2_REC_NOATEST_A2C] / secs, rec[PANVK_G2_REC_NOATEST_LATE] / secs);
+      panvk_g2_trace("sbwstat per_s token=%.0f dec=%.0f ondemand=%.0f covered=%.0f cap=%.2f "
+                     "over=%.2f block=%.2f end=%.0f e7=%.1f",
+                     rec[PANVK_G2_REC_SBW_TOKEN] / secs, rec[PANVK_G2_REC_SBW_DEC] / secs,
+                     rec[PANVK_G2_REC_SBW_ONDEMAND] / secs, rec[PANVK_G2_REC_SBW_COVERED] / secs,
+                     rec[PANVK_G2_REC_SBW_CAP] / secs, rec[PANVK_G2_REC_SBW_OVER] / secs,
+                     rec[PANVK_G2_REC_SBW_BLOCK] / secs, rec[PANVK_G2_REC_SBW_END] / secs,
+                     rec[PANVK_G2_REC_SBW_E7] / secs);
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
       extwait = extwaits = max_extwait = 0;
