@@ -518,6 +518,24 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
   本机 `taskset 40` 绑到 CPU6，对应 `policy4`。换设备需核对核心和频率文件。`FSRUN_RECORD_KHZ` 可省略，此时两个频率字段均为 0。新旧版交错运行，每次跳过前 16 个 pass，按 `thread_ns / draws` 比较每次绘制的纳秒数。采频时只保留 `start_khz` 和 `end_khz` 相等的样本，按频率分组，端点相同仍可能在循环内变频。
 
   每个负载单独保存标准输出，每次调用前向日志写一行 `old` 或 `new`，相邻两次各用一个版本。开启采频时用 `python3 tools/analysis/fsrun_record.py coord.log --passes 96 --skip 16` 复算。每档列出两个版本的中位数和相邻进程的配对变化。配对统计要求双方在该档各有至少 4 个样本，可用 `--min-samples` 调整。
+
+  **只读 SSBO 的录制开销（2.72 §108）。** 在仓库根目录设定输出目录 `DIR`，运行 `python3 tools/fixtures/fsrun_draw_reads.py "$DIR"`。脚本用 `glslangValidator` 和 `spirv-val` 生成并验证 0、4、24 个只读缓冲区的三对顶点和片元程序。将 6 个 `.spv` 放到平板同一目录，令 `DIR` 指向该目录，`OLD` 和 `NEW` 指向两版 glibc 驱动库，在新日志目录运行。
+
+  ```sh
+  export PANVK_G2_RECORD_THREAD=0 MESA_SHADER_CACHE_DISABLE=true FSRUN_ROBUST=1
+  export FSRUN_RECORD=1 FSRUN_VS_SHARED=1 FSRUN_PASSES=80 FSRUN_DRAWS=1536
+  export FSRUN_RECORD_KHZ=/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq
+  for n in 0 4 24; do
+    export FSRUN_VS="$DIR/r$n.vert.spv"
+    for m in old new new old new old old new new old old new old new new old; do
+      case "$m" in old) driver=$OLD ;; new) driver=$NEW ;; esac
+      echo "$m" >>"r$n.log"
+      taskset 40 "$ld" --library-path "$L" "$FSRUN" "$driver" "$DIR/r$n.frag.spv" 32 16 1 >>"r$n.log"
+    done
+  done
+  ```
+
+  分别用 `python3 tools/analysis/fsrun_record.py "r$n.log" --passes 80 --skip 16` 汇总三份日志。
 - 缓冲越界：`vulkan_robust <驱动> [范围字节] [dynamic 0|1]`，`miss` 和 `spill` 必须是 0；`tools/device/robust.sh` 跑各种组合。改动边界检查或缓冲访问后跑。编译用 `tools/robust-build.sh`（同时编 `vulkan_bufbench`）。
 - 缓冲访问和分支的耗时：`su -c sh bufbench.sh <标签[:环境变量=值...]>... vendor`，锁 979.2 MHz，退出时还原频率。`hash` 在不同驱动和设置间必须相同。全部跑完要几分钟，用 `setsid nohup` 放后台，不要让 adb 的超时打断它。`BUFBENCH_DUMP=<目录>` 只把每个用例的 pipeline cache 写到那里。
 - 厂商驱动的硬件光流：`vulkan_optflow <驱动> [宽 高 r8|rgba8 网格 档位 [次数 [dx dy]]]`（`tools/optflow-build.sh`，自动找 WSL 里的 NDK），驱动用 `/vendor/lib64/hw/vulkan.mali.so`，要 `LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/egl:/system/lib64`。默认填好 `costFormat`（厂商驱动不填就返回 -3，`OF_FILL=none` 复现）；档位用 2（MEDIUM），1 是 -3。默认的次数是同一对图连续算多次取平均，要单次耗时就把次数设成 1。其他开关见源码开头（2.70 §14）。
