@@ -8,7 +8,7 @@
  *
  * usage: vulkan_fsrun <driver.so> <shader.spv> <w> <h> <frames> [rt0 VkFormat [rt1 ...]]
  *   Fragment: colour targets default to 97 (R16G16B16A16_SFLOAT). The shader may only read
- *   gl_FragCoord (no varyings); images must be 2D.
+ *   gl_FragCoord (no varyings) unless paired with a matching vertex shader.
  *   Compute defaults: storage images are w x h, the first one is hashed, and each pass
  *   dispatches ceil(w / local x) by ceil(h / local y) groups.
  * Descriptors: every variable in every descriptor set (0..7) is reflected. One layout is made per
@@ -17,11 +17,12 @@
  *   Setting FSRUN_SET restricts the run to that one set, as before.
  * Environment (b<N> is the binding number; the per-binding variables apply to binding N of any set,
  * and FSRUN_..._s<S>b<N> applies to binding N of set S only and wins when both are present):
- *   FSRUN_TEX_SIZE=WxH        size of every sampled image (default: the target size)
+ *   FSRUN_TEX_SIZE=WxH        size of sampled 2D images (default: the target size)
  *   FSRUN_TEX_SIZE_b<N>=WxH   override one sampled or storage 2D image's size
+ *   FSRUN_TEX_SIZE_b<N>=WxHxD required with FSRUN_TEX_FILE for an uncompressed sampled 3D image
  *   FSRUN_OUTPUT=s<S>b<N>     select a compute storage image or file-backed SSBO for readback
  *   FSRUN_RESET_s<S>b<N>=1    restore this file-backed SSBO before each repeat (e.g. counters)
- *   FSRUN_TEX_FILE_b<N>=file  raw tightly packed mip 0 of a single 2D image
+ *   FSRUN_TEX_FILE_b<N>=file  tightly packed mip 0 of one image, x fastest and z slices consecutive
  *   FSRUN_FIRST_LAYER_b<N>=1  repeat one raw layer across a sampled 2D array. Use only when
  *                             the shader reads layer zero or all layers are identical.
  *   FSRUN_GROUPS=XxY          explicit compute group counts, independent of output size
@@ -31,7 +32,8 @@
  *   FSRUN_STREAM=1            reuse the pipeline, read one run command per line until EOF
  *   FSRUN_WINDOW=1            print submit loop bounds in CLOCK_MONOTONIC_RAW ns
  *   FSRUN_TEX_FORMAT_b<N>=F   VkFormat of that image: 97 RGBA16F (default), 100 R32F, 37 RGBA8,
- *                             109 RGBA32F, 103 RG32F, 126 D32F, 131-146 BC1-BC7 (random blocks; the mode
+ *                             109 RGBA32F, 103 RG32F, 123 RGB9E5 (raw only), 126 D32F,
+ *                             131-146 BC1-BC7 (random blocks; the mode
  *                             setting does not apply, width and height must be multiples of 4)
  *   FSRUN_TEX_MODE_b<N>=M     0 smooth pattern plus noise in [0.05, 0.95] (default), 1 constant
  *                             0.5, 2 depth-like: ramp across x with steps
@@ -39,6 +41,7 @@
  *   FSRUN_SSBO_b<N>=file      storage buffer bytes, descriptor range equals file size
  *   FSRUN_TEX_STORAGE_b<N>=1  add STORAGE usage to this sampled image, e.g. for layout tests
  *   FSRUN_NEAREST_b<N>=1      nearest filtering for a non-comparison sampler (default linear)
+ *   FSRUN_ANISO_b<N>=N        set maxAnisotropy on a linear non-comparison sampler (1 to device limit)
  *   FSRUN_SHADOW_b<N>=1       separate sampler with linear LESS_OR_EQUAL and opaque white border
  *   FSRUN_DYN_UBO=off         uniform buffers are UNIFORM_BUFFER_DYNAMIC: the contents start at
  *                             byte off of the buffer and off is the dynamic offset
@@ -59,9 +62,13 @@
  *   FSRUN_VS=file             vertex shader to use in place of the built-in full-screen
  *                             triangle, for a fragment shader that reads varyings (for example
  *                             fixtures/fsrun_vary16.vert: a vec4 at each of locations 0-15)
+ *   FSRUN_VS_ENTRY=name       custom vertex entry point (default main)
  *   FSRUN_VS_SHARED=1         also expose the fragment shader's reflected layout to FSRUN_VS
  *   FSRUN_VERTICES=n          vertex count per draw for a custom VS (default 3)
  *   FSRUN_PASSES=n            render passes or ordered compute dispatches per submission
+ *   FSRUN_ORDERED=1           order successive colour writes between graphics passes
+ *   FSRUN_SAMPLES=1|2|4|8     colour samples per pixel without sample shading or depth.
+ *                             Resolve target 0 only for readback, outside the timed passes.
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
@@ -206,19 +213,20 @@ env_sb(const char *prefix, uint32_t set, uint32_t binding)
 }
 
 static int
-parse_extent(const char *s, uint32_t *x, uint32_t *y)
+parse_extent(const char *s, uint32_t *x, uint32_t *y, uint32_t *z)
 {
-   char *end;
-   errno = 0;
-   unsigned long a = strtoul(s, &end, 10);
-   if (*s < '0' || *s > '9' || *end != 'x' || !a || a > UINT32_MAX || errno)
-      return 0;
-   s = end + 1;
-   unsigned long b = strtoul(s, &end, 10);
-   if (*s < '0' || *s > '9' || *end || !b || b > UINT32_MAX || errno)
-      return 0;
-   *x = a;
-   *y = b;
+   uint32_t *dims[] = {x, y, z};
+   const unsigned count = z ? 3 : 2;
+   for (unsigned i = 0; i < count; i++) {
+      char *end;
+      errno = 0;
+      unsigned long n = strtoul(s, &end, 10);
+      if (*s < '0' || *s > '9' || !n || n > UINT32_MAX || errno ||
+          *end != (i + 1 < count ? 'x' : '\0'))
+         return 0;
+      *dims[i] = n;
+      s = end + 1;
+   }
    return 1;
 }
 
@@ -254,7 +262,8 @@ bytes_per_texel(VkFormat f)
 {
    switch (f) {
    case VK_FORMAT_R8_UNORM: return 1;
-   case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_B10G11R11_UFLOAT_PACK32: return 4;
+   case VK_FORMAT_R8G8B8A8_SNORM: case VK_FORMAT_B10G11R11_UFLOAT_PACK32:
+   case VK_FORMAT_E5B9G9R9_UFLOAT_PACK32: return 4;
    case VK_FORMAT_R16G16B16A16_SNORM: return 8;
    case VK_FORMAT_R32G32_UINT: return 8;
    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
@@ -345,7 +354,7 @@ struct binding {
    uint32_t set, binding, count;
    VkDescriptorType type;
    uint32_t size; /* buffers */
-   uint32_t dim, arrayed, depth; /* images: SPIR-V Dim (1 2D, 3 Cube), Arrayed, Depth */
+   uint32_t dim, arrayed, depth; /* images: SPIR-V Dim (1 2D, 2 3D, 3 Cube), Arrayed, Depth */
 };
 
 static unsigned
@@ -394,7 +403,7 @@ main(int argc, char **argv)
    const uint64_t bda_bytes = bda ? strtoull(getenv("FSRUN_BDA"), NULL, 10) : 0;
    if (bda && !bda_bytes) { fprintf(stderr, "FSRUN_BDA: size must be above zero\n"); return 1; }
    uint32_t tex_w = w, tex_h = h;
-   if (getenv("FSRUN_TEX_SIZE") && !parse_extent(getenv("FSRUN_TEX_SIZE"), &tex_w, &tex_h)) {
+   if (getenv("FSRUN_TEX_SIZE") && !parse_extent(getenv("FSRUN_TEX_SIZE"), &tex_w, &tex_h, NULL)) {
       fprintf(stderr, "FSRUN_TEX_SIZE requires positive WxH\n");
       return 2;
    }
@@ -430,7 +439,7 @@ main(int argc, char **argv)
    }
    if (!entry) { fprintf(stderr, "no fragment or compute entry point\n"); return 1; }
    uint32_t gx = 0, gy = 0;
-   if (getenv("FSRUN_GROUPS") && (!compute || !parse_extent(getenv("FSRUN_GROUPS"), &gx, &gy))) {
+   if (getenv("FSRUN_GROUPS") && (!compute || !parse_extent(getenv("FSRUN_GROUPS"), &gx, &gy, NULL))) {
       fprintf(stderr, "FSRUN_GROUPS requires a compute shader and positive XxY\n");
       return 2;
    }
@@ -440,8 +449,13 @@ main(int argc, char **argv)
       return 2;
    }
    const int shared_vs = getenv("FSRUN_VS_SHARED") && atoi(getenv("FSRUN_VS_SHARED"));
-   if ((shared_vs || getenv("FSRUN_VERTICES")) && (compute || !getenv("FSRUN_VS"))) {
-      fprintf(stderr, "FSRUN_VS_SHARED and FSRUN_VERTICES require a graphics pipeline with FSRUN_VS\n");
+   const char *vs_entry = getenv("FSRUN_VS_ENTRY");
+   if ((shared_vs || getenv("FSRUN_VERTICES") || vs_entry) && (compute || !getenv("FSRUN_VS"))) {
+      fprintf(stderr, "Custom vertex options require a graphics pipeline with FSRUN_VS\n");
+      return 2;
+   }
+   if (vs_entry && !*vs_entry) {
+      fprintf(stderr, "FSRUN_VS_ENTRY cannot be empty\n");
       return 2;
    }
    const VkShaderStageFlags stage = compute ? VK_SHADER_STAGE_COMPUTE_BIT :
@@ -495,8 +509,12 @@ main(int argc, char **argv)
          case OpTypeImage:
          case OpTypeSampledImage: {
             const uint32_t *it = (t[0] & 0xffff) == OpTypeSampledImage ? &spv[def[t[2]]] : t;
-            if ((it[3] != 1 && it[3] != 3) || it[6]) {
-               fprintf(stderr, "binding %u: only 2D and cube images, single sampled\n", b->binding);
+            if (it[3] < 1 || it[3] > 3 || it[6]) {
+               fprintf(stderr, "binding %u: only 2D, 3D and cube images, single sampled\n", b->binding);
+               return 1;
+            }
+            if (it[3] == 2 && (it[4] == 1 || it[5] || it[7] != 1 || b->count != 1)) {
+               fprintf(stderr, "binding %u: only a single sampled 3D colour image is supported\n", b->binding);
                return 1;
             }
             b->dim = it[3]; b->depth = it[4] == 1; b->arrayed = it[5];
@@ -555,6 +573,7 @@ main(int argc, char **argv)
    CHECK(create(&instance_info, NULL, &instance));
    LOAD(vkEnumeratePhysicalDevices);
    LOAD(vkGetPhysicalDeviceProperties);
+   LOAD(vkGetPhysicalDeviceImageFormatProperties);
    LOAD(vkGetPhysicalDeviceMemoryProperties);
    LOAD(vkGetPhysicalDeviceFeatures);
    LOAD(vkCreateDevice);
@@ -609,6 +628,7 @@ main(int argc, char **argv)
    DLOAD(vkCmdBindDescriptorSets); DLOAD(vkCmdPushConstants); DLOAD(vkCmdBeginRenderPass);
    DLOAD(vkCmdEndRenderPass); DLOAD(vkCmdDraw); DLOAD(vkCmdClearAttachments); DLOAD(vkCmdSetViewport); DLOAD(vkCmdSetScissor);
    DLOAD(vkCmdPipelineBarrier); DLOAD(vkCmdCopyImageToBuffer); DLOAD(vkCmdCopyBufferToImage);
+   DLOAD(vkCmdResolveImage);
    DLOAD(vkCreateFence); DLOAD(vkResetFences); DLOAD(vkQueueSubmit); DLOAD(vkWaitForFences);
    DLOAD(vkCreateComputePipelines); DLOAD(vkCmdDispatch); DLOAD(vkCmdDispatchIndirect);
 
@@ -623,12 +643,13 @@ main(int argc, char **argv)
       VkDeviceMemory mem_; CHECK(vkAllocateMemory(device, &ai_, NULL, &mem_)); \
       CHECK(vkBindBufferMemory(device, buf, mem_, 0)); \
       CHECK(vkMapMemory(device, mem_, 0, VK_WHOLE_SIZE, 0, (void **)&mapped)); } while (0)
-#define IMAGE(img, view, fmt, iw, ih, use) \
-   IMAGE_EX(img, view, fmt, iw, ih, use, 1, 0, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT)
-#define IMAGE_EX(img, view, fmt, iw, ih, use, layers, cflags, vtype, aspect) do { \
+#define IMAGE(img, view, fmt, iw, ih, use, ns) \
+   IMAGE_EX(img, view, fmt, iw, ih, 1, use, 1, 0, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, ns)
+#define IMAGE_EX(img, view, fmt, iw, ih, depth, use, layers, cflags, vtype, aspect, ns) do { \
       VkImageCreateInfo ii_ = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .flags = (cflags), \
-         .imageType = VK_IMAGE_TYPE_2D, .format = (fmt), .extent = {(iw), (ih), 1}, .mipLevels = 1, \
-         .arrayLayers = (layers), .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL, \
+         .imageType = (vtype) == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D, \
+         .format = (fmt), .extent = {(iw), (ih), (depth)}, .mipLevels = 1, \
+         .arrayLayers = (layers), .samples = (ns), .tiling = VK_IMAGE_TILING_OPTIMAL, \
          .usage = (use)}; \
       CHECK(vkCreateImage(device, &ii_, NULL, &img)); \
       VkMemoryRequirements req_; vkGetImageMemoryRequirements(device, img, &req_); \
@@ -704,15 +725,34 @@ main(int argc, char **argv)
    }
 
    /* Colour targets. */
+   VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+   const char *sample_count = getenv("FSRUN_SAMPLES");
+   if (sample_count) {
+      if (!*sample_count || sample_count[1] || !strchr("1248", *sample_count) ||
+          compute || !n_rt || (*sample_count != '1' && getenv("FSRUN_DEPTH"))) {
+         fprintf(stderr, "FSRUN_SAMPLES needs 1, 2, 4 or 8, colour targets and no multisampled depth\n");
+         return 2;
+      }
+      samples = (VkSampleCountFlagBits)(*sample_count - '0');
+   }
    VkImage rt[MAX_RT];
    VkImageView rt_view[MAX_RT];
    VkAttachmentDescription att[MAX_RT];
    VkAttachmentReference ref[MAX_RT];
    for (uint32_t i = 0; i < n_rt; i++) {
-      IMAGE(rt[i], rt_view[i], rt_format[i], w, h,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-            VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
-      att[i] = (VkAttachmentDescription){.format = rt_format[i], .samples = VK_SAMPLE_COUNT_1_BIT,
+      VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (samples == VK_SAMPLE_COUNT_1_BIT) {
+         usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
+      } else {
+         VkImageFormatProperties limits;
+         if (vkGetPhysicalDeviceImageFormatProperties(physical, rt_format[i], VK_IMAGE_TYPE_2D,
+               VK_IMAGE_TILING_OPTIMAL, usage, 0, &limits) != VK_SUCCESS || !(limits.sampleCounts & samples)) {
+            fprintf(stderr, "Unsupported sample count %u for format %u\n", samples, rt_format[i]);
+            return 2;
+         }
+      }
+      IMAGE(rt[i], rt_view[i], rt_format[i], w, h, usage, samples);
+      att[i] = (VkAttachmentDescription){.format = rt_format[i], .samples = samples,
          .loadOp = getenv("FSRUN_CCLEAR") && atoi(getenv("FSRUN_CCLEAR")) == 2 ? VK_ATTACHMENT_LOAD_OP_LOAD :
                    getenv("FSRUN_DSCLEAR") || getenv("FSRUN_CCLEAR") ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -752,9 +792,9 @@ main(int argc, char **argv)
    memcpy(view_all, rt_view, sizeof(rt_view[0]) * n_rt);
    if (with_depth) {
       VkImage depth_image;
-      IMAGE_EX(depth_image, view_all[n_rt], VK_FORMAT_D32_SFLOAT, w, h,
+      IMAGE_EX(depth_image, view_all[n_rt], VK_FORMAT_D32_SFLOAT, w, h, 1,
                VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 1, 0, VK_IMAGE_VIEW_TYPE_2D,
-               VK_IMAGE_ASPECT_DEPTH_BIT);
+               VK_IMAGE_ASPECT_DEPTH_BIT, VK_SAMPLE_COUNT_1_BIT);
       att_all[n_rt] = (VkAttachmentDescription){.format = VK_FORMAT_D32_SFLOAT,
          .samples = VK_SAMPLE_COUNT_1_BIT,
          .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -866,12 +906,39 @@ main(int argc, char **argv)
       struct binding *b = &bindings[i];
       VkDescriptorImageInfo *dii = calloc(b->count, sizeof(*dii));
       VkDescriptorBufferInfo *dbi = calloc(b->count, sizeof(*dbi));
+      VkSampler anisotropic = VK_NULL_HANDLE;
+      const char *aniso = env_sb("FSRUN_ANISO", b->set, b->binding);
+      if (aniso && (b->type == VK_DESCRIPTOR_TYPE_SAMPLER || b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+         const char *filter = env_sb("FSRUN_NEAREST", b->set, b->binding);
+         const char *compare = env_sb("FSRUN_SHADOW", b->set, b->binding);
+         if (b->depth || (filter && atoi(filter)) || (compare && !strcmp(compare, "1"))) {
+            fprintf(stderr, "set %u binding %u: FSRUN_ANISO needs a linear non-comparison sampler\n",
+                    b->set, b->binding);
+            return 2;
+         }
+         char *end;
+         errno = 0;
+         float ratio = strtof(aniso, &end);
+         if (!features.samplerAnisotropy || *aniso < '0' || *aniso > '9' || *end || errno ||
+             !isfinite(ratio) || ratio < 1.0f || ratio > props.limits.maxSamplerAnisotropy) {
+            fprintf(stderr, "set %u binding %u: FSRUN_ANISO requires samplerAnisotropy and a value from 1 to %g\n",
+                    b->set, b->binding, props.limits.maxSamplerAnisotropy);
+            return 2;
+         }
+         VkSamplerCreateInfo ai = sci;
+         ai.compareEnable = VK_FALSE;
+         ai.anisotropyEnable = VK_TRUE;
+         ai.maxAnisotropy = ratio;
+         CHECK(vkCreateSampler(device, &ai, NULL, &anisotropic));
+      }
       for (uint32_t e = 0; e < b->count; e++) {
          /* Past 16 elements of one array the first ones are reused. */
          if (e >= 16) { dii[e] = dii[e - 16]; dbi[e] = dbi[e - 16]; continue; }
          dii[e] = (VkDescriptorImageInfo){.sampler = b->depth ? sampler_cmp : sampler};
-         if (!b->depth && (b->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
-                           b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
+         if (anisotropic) {
+            dii[e].sampler = anisotropic;
+         } else if (!b->depth && (b->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                                  b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
             const char *filter = env_sb("FSRUN_NEAREST", b->set, b->binding);
             const char *compare = env_sb("FSRUN_SHADOW", b->set, b->binding);
             if (compare && !strcmp(compare, "1")) {
@@ -906,9 +973,11 @@ main(int argc, char **argv)
             uint32_t mode = v ? strtoul(v, NULL, 10) : b->depth ? 2 : 0;
             /* Cube: six square faces of 256; arrays: four layers. Every layer gets the same texels. */
             const int cube = b->dim == 3;
+            const int volume = b->dim == 2;
             const uint32_t layers = (cube ? 6 : 1) * (b->arrayed ? (cube ? 2 : 4) : 1);
-            const VkImageViewType vtype = cube ? (b->arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
-                                               : (b->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
+            const VkImageViewType vtype = volume ? VK_IMAGE_VIEW_TYPE_3D
+               : cube ? (b->arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
+                      : (b->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
             const VkImageAspectFlags aspect = f == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
                                                                         : VK_IMAGE_ASPECT_COLOR_BIT;
             const uint32_t bc = bc_block_bytes(f);
@@ -916,6 +985,7 @@ main(int argc, char **argv)
             VkImage image;
             const int target = compute && b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
             uint32_t tw = target ? w : cube ? 256 : tex_w, th = target ? h : cube ? 256 : tex_h;
+            uint32_t td = 1;
             const char *extent = env_sb("FSRUN_TEX_SIZE", b->set, b->binding);
             const char *file = env_sb("FSRUN_TEX_FILE", b->set, b->binding);
             const char *first = env_sb("FSRUN_FIRST_LAYER", b->set, b->binding);
@@ -931,8 +1001,15 @@ main(int argc, char **argv)
                fprintf(stderr, "set %u binding %u: depth storage images unsupported\n", b->set, b->binding);
                return 2;
             }
-            if ((extent && (cube || !parse_extent(extent, &tw, &th))) ||
-                tw > props.limits.maxImageDimension2D || th > props.limits.maxImageDimension2D ||
+            if (volume && (!extent || !file || bc || extra || f == VK_FORMAT_D32_SFLOAT)) {
+               fprintf(stderr, "set %u binding %u: 3D sampling requires WxHxD and uncompressed colour texels\n",
+                       b->set, b->binding);
+               return 2;
+            }
+            const uint32_t max_dim = volume ? props.limits.maxImageDimension3D : props.limits.maxImageDimension2D;
+            if ((extent && (cube || !parse_extent(extent, &tw, &th, volume ? &td : NULL))) ||
+                tw > max_dim || th > max_dim || td > max_dim ||
+                (volume && tw > SIZE_MAX / th / td / bytes_per_texel(f)) ||
                 (bc && (tw % 4 || th % 4)) ||
                 (file && ((layers != 1 && !repeat_layer) || b->count != 1))) {
                fprintf(stderr, "set %u binding %u: invalid image size or raw image shape\n", b->set, b->binding);
@@ -941,16 +1018,17 @@ main(int argc, char **argv)
             if (!file && !target && (f == VK_FORMAT_R8_UNORM || f == VK_FORMAT_R8G8B8A8_SNORM ||
                                       f == VK_FORMAT_R16G16B16A16_SNORM ||
                                       f == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                                      f == VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 ||
                                       f == VK_FORMAT_R32G32_UINT)) {
                fprintf(stderr, "set %u binding %u: format %u requires raw texels\n", b->set, b->binding, f);
                return 2;
             }
-            IMAGE_EX(image, dii[e].imageView, f, tw, th,
+            IMAGE_EX(image, dii[e].imageView, f, tw, th, td,
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   extra |
                   (b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                       ? VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT : 0),
-                  layers, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, vtype, aspect);
+                  layers, cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, vtype, aspect, VK_SAMPLE_COUNT_1_BIT);
             if (target && !out_image) {
                char key[32];
                snprintf(key, sizeof(key), "s%ub%u", b->set, b->binding);
@@ -962,7 +1040,7 @@ main(int argc, char **argv)
                }
             }
             const VkDeviceSize layer_bytes = bc ? (VkDeviceSize)(tw / 4) * (th / 4) * bc
-                                                : (VkDeviceSize)tw * th * bytes_per_texel(f);
+                                                : (VkDeviceSize)tw * th * td * bytes_per_texel(f);
             BUFFER(staging, texels, layer_bytes * layers, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
             uint32_t seed = b->binding + e + (only_set ? 0 : 16 * b->set);
             if (file) {
@@ -989,7 +1067,7 @@ main(int argc, char **argv)
             vkCmdPipelineBarrier(cmds[0], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  0, 0, NULL, 0, NULL, 1, &to_dst);
             VkBufferImageCopy region = {.imageSubresource = {aspect, 0, 0, layers},
-               .imageExtent = {tw, th, 1}};
+               .imageExtent = {tw, th, td}};
             vkCmdCopyBufferToImage(cmds[0], staging, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
             VkImageMemoryBarrier to_read = to_dst;
             to_read.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -1069,7 +1147,7 @@ main(int argc, char **argv)
    CHECK(vkCreateShaderModule(device, &fmi, NULL, &fs));
    VkPipelineShaderStageCreateInfo stages[2] = {
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-       .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = "main"},
+       .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = vs_entry ? vs_entry : "main"},
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = entry}};
    VkPipelineVertexInputStateCreateInfo vis = {
@@ -1085,7 +1163,7 @@ main(int argc, char **argv)
       .polygonMode = VK_POLYGON_MODE_FILL, .cullMode = VK_CULL_MODE_NONE, .lineWidth = 1.0f};
    VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+      .rasterizationSamples = samples};
    VkPipelineColorBlendAttachmentState cba[MAX_RT];
    for (uint32_t i = 0; i < n_rt; i++)
       cba[i] = (VkPipelineColorBlendAttachmentState){.colorWriteMask = 0xf};
@@ -1165,7 +1243,16 @@ main(int argc, char **argv)
          vkCmdDispatch(cmds[1], gx ? gx : (w + local[0] - 1) / local[0],
                        gy ? gy : (h + local[1] - 1) / local[1], 1);
    }
+   const int ordered = getenv("FSRUN_ORDERED") && atoi(getenv("FSRUN_ORDERED"));
    for (uint32_t p = 0; p < passes && !compute; p++) {
+      if (p && ordered) {
+         const VkMemoryBarrier order = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT};
+         vkCmdPipelineBarrier(cmds[1], VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                              1, &order, 0, NULL, 0, NULL);
+      }
       VkClearValue clears[MAX_RT + 1];
       memset(clears, 0, sizeof(clears));
       clears[n_rt].depthStencil.depth = 1.0f;
@@ -1233,6 +1320,27 @@ main(int argc, char **argv)
       vkCmdPipelineBarrier(cmds[2], compute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
                                             : VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                            VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &to_copy, 0, NULL, 0, NULL);
+      if (samples != VK_SAMPLE_COUNT_1_BIT) {
+         VkImage resolved;
+         VkImageView resolved_view;
+         IMAGE(resolved, resolved_view, out_format, out_w, out_h,
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_SAMPLE_COUNT_1_BIT);
+         VkImageMemoryBarrier dst = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+            .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = resolved, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+         vkCmdPipelineBarrier(cmds[2], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 0, NULL, 0, NULL, 1, &dst);
+         VkImageResolve resolve = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
+            .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .extent = {out_w, out_h, 1}};
+         vkCmdResolveImage(cmds[2], out_image, VK_IMAGE_LAYOUT_GENERAL, resolved, VK_IMAGE_LAYOUT_GENERAL, 1, &resolve);
+         to_copy.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+         vkCmdPipelineBarrier(cmds[2], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                              0, 1, &to_copy, 0, NULL, 0, NULL);
+         out_image = resolved;
+      }
       VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
          .imageExtent = {out_w, out_h, 1}};
       vkCmdCopyImageToBuffer(cmds[2], out_image, VK_IMAGE_LAYOUT_GENERAL, readback, 1, &region);
