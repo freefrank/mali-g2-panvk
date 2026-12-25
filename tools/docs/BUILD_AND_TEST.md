@@ -616,6 +616,24 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**计算纹理跨通道复用（2.72 §114）。** [check_dispatch.py](../analysis/check_dispatch.py) 已包含 [13 项 NIR 检查](../analysis/check_guarded_channels.c)。在仓库根目录执行 `python3 tools/fixtures/fsrun_guarded_channels.py "$DIR"`，同步输出目录后，从该目录按下例对照 Linux 默认值和位 10。仅 `channels` 应复用采样，其余用例分别改变坐标、条件、纹理句柄或插入写入。
+
+```sh
+(
+  set -e
+  . ./env.sh
+  export MESA_SHADER_CACHE_DISABLE=true FSRUN_PASSES=1
+  for c in channels coord condition handle write
+  do
+    for vn in 900 1924
+    do
+      PAN_G2_GCM_VN="$vn" FSRUN_DUMP="$c-$vn.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 32 1
+      cmp "$c-$vn.raw" "$c.bin"
+    done
+  done
+)
+```
+
 **共享读取与循环外提（2.72 §111）。** 在仓库根目录执行 `python3 tools/fixtures/fsrun_shared_loop.py "$DIR"`，生成 6 份 SPIR-V、输入与 CPU 参考。同步后将 `DIR` 指向平板上的目录，`DRIVER` 用 glibc 库绝对路径。对照旧值和实际默认值。
 
 ```sh
