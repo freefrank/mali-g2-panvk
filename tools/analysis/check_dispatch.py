@@ -68,6 +68,9 @@ def main():
         exe = Path(tmp) / "check_shared_loop"
         build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_shared_limit"
+        build_test(args.build.resolve(), exe, "nir")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_guarded_channels"
         build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)

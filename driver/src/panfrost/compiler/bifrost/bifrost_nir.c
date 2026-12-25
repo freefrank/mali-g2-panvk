@@ -1004,6 +1004,72 @@ g2_opt_cbuf_addr(nir_shader *nir)
    return progress;
 }
 
+static void
+g2_replace_offset(nir_builder *b, nir_alu_instr *cmp, uint32_t k, nir_def *remaining)
+{
+   b->cursor = nir_before_instr(&cmp->instr);
+   nir_src_rewrite(&cmp->src[0].src, nir_imm_int(b, k));
+   nir_src_rewrite(&cmp->src[1].src, remaining);
+}
+
+static bool
+g2_share_limit(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_create(impl);
+   bool progress = false;
+   nir_alu_instr *first = NULL;
+   nir_def *base = NULL, *limit = NULL, *remaining = NULL;
+   uint32_t first_k = 0;
+   struct hash_table ht;
+   _mesa_pointer_hash_table_init(&ht, NULL);
+   nir_metadata_require(impl, nir_metadata_dominance);
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op != nir_op_ult_pan || alu->def.num_components != 1)
+            continue;
+
+         nir_def *sum = alu->src[0].src.ssa, *bound = alu->src[1].src.ssa;
+         nir_scalar x;
+         uint32_t k;
+         if (sum->num_components != 1 || bound->num_components != 1 ||
+             sum->bit_size != 32 || nir_src_is_const(alu->src[1].src) ||
+             !list_is_singular(&sum->uses) ||
+             !g2_iadd_const(nir_get_scalar(sum, 0), &x, &k) ||
+             x.def->num_components != 1 || !k)
+            continue;
+
+         unsigned zeros = nir_def_num_lsb_zero(&ht, x);
+         if (k > BITFIELD_MASK(zeros))
+            continue;
+
+         if (!first || base != x.def || limit != bound ||
+             !nir_block_dominates(first->instr.block, block)) {
+            base = x.def;
+            limit = bound;
+            first = alu;
+            first_k = k;
+            remaining = NULL;
+            continue;
+         }
+
+         if (!remaining) {
+            b.cursor = nir_before_instr(&first->instr);
+            remaining = nir_usub_sat(&b, limit, base);
+            g2_replace_offset(&b, first, first_k, remaining);
+         }
+         g2_replace_offset(&b, alu, k, remaining);
+         progress = true;
+      }
+   }
+   _mesa_hash_table_fini(&ht, NULL);
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 static bool
 g2_cf_list_is_empty(struct exec_list *list)
 {
@@ -1831,6 +1897,14 @@ bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
          NIR_PASS(_, nir, nir_opt_dead_cf);
       NIR_PASS(_, nir, nir_opt_dce);
       NIR_PASS(_, nir, nir_opt_cse);
+   }
+
+   if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE &&
+       (pan_g2_gcm_vn() & BITFIELD_BIT(11)) && !bi_use_kraid(nir, arch)) {
+      bool shared = false;
+      NIR_PASS(shared, nir, g2_share_limit);
+      if (shared)
+         NIR_PASS(_, nir, nir_opt_dce);
    }
 
    /* Backend scheduler is purely local, so do some global optimizations
