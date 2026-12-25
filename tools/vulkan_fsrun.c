@@ -65,6 +65,9 @@
  *   FSRUN_VS_ENTRY=name       custom vertex entry point (default main)
  *   FSRUN_VS_SHARED=1         also expose the fragment shader's reflected layout to FSRUN_VS
  *   FSRUN_VERTICES=n          vertex count per draw for a custom VS (default 3)
+ *   FSRUN_VERTEX_FILE=file    tightly packed float32 attributes for exactly FSRUN_VERTICES
+ *   FSRUN_VERTEX_COMPONENTS=3,2,4  components per location from 0, 1..4 each, up to 16
+ *                             locations. Set both vertex options together with FSRUN_VS.
  *   FSRUN_PASSES=n            render passes or ordered compute dispatches per submission
  *   FSRUN_ORDERED=1           order successive colour writes between graphics passes
  *   FSRUN_SAMPLES=1|2|4|8     colour samples per pixel without sample shading or depth.
@@ -118,6 +121,7 @@
 #define MAX_BINDINGS 64
 #define MAX_SETS 8
 #define MAX_RT 8
+#define MAX_VERTEX_ATTRS 16
 
 enum { OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23,
        OpTypeMatrix = 24, OpTypeImage = 25, OpTypeSampler = 26, OpTypeSampledImage = 27,
@@ -450,13 +454,52 @@ main(int argc, char **argv)
    }
    const int shared_vs = getenv("FSRUN_VS_SHARED") && atoi(getenv("FSRUN_VS_SHARED"));
    const char *vs_entry = getenv("FSRUN_VS_ENTRY");
-   if ((shared_vs || getenv("FSRUN_VERTICES") || vs_entry) && (compute || !getenv("FSRUN_VS"))) {
+   const char *vertex_file = getenv("FSRUN_VERTEX_FILE");
+   const char *components = getenv("FSRUN_VERTEX_COMPONENTS");
+   if ((shared_vs || getenv("FSRUN_VERTICES") || vs_entry || vertex_file || components) &&
+       (compute || !getenv("FSRUN_VS") || !*getenv("FSRUN_VS"))) {
       fprintf(stderr, "Custom vertex options require a graphics pipeline with FSRUN_VS\n");
       return 2;
    }
    if (vs_entry && !*vs_entry) {
       fprintf(stderr, "FSRUN_VS_ENTRY cannot be empty\n");
       return 2;
+   }
+   uint32_t vertices = 3;
+   if (getenv("FSRUN_VERTICES")) {
+      const char *s = getenv("FSRUN_VERTICES");
+      char *end;
+      unsigned long long n = strtoull(s, &end, 10);
+      if (*s < '0' || *s > '9' || *end || !n || n > UINT32_MAX) {
+         fprintf(stderr, "FSRUN_VERTICES requires a positive 32-bit integer\n");
+         return 2;
+      }
+      vertices = n;
+   }
+   VkVertexInputBindingDescription vertex_binding = {.inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
+   VkVertexInputAttributeDescription attrs[MAX_VERTEX_ATTRS];
+   uint32_t attr_count = 0;
+   if (vertex_file || components) {
+      if (!vertex_file || !*vertex_file || !components || !*components) {
+         fprintf(stderr, "FSRUN_VERTEX_FILE and FSRUN_VERTEX_COMPONENTS must be set together\n");
+         return 2;
+      }
+      static const VkFormat formats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+         VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+      for (const char *s = components; ; s += 2) {
+         if (attr_count == MAX_VERTEX_ATTRS || *s < '1' || *s > '4' || (s[1] && s[1] != ',')) {
+            fprintf(stderr, "FSRUN_VERTEX_COMPONENTS requires 1..%u comma-separated values in 1..4\n",
+                    MAX_VERTEX_ATTRS);
+            return 2;
+         }
+         unsigned n = *s - '0';
+         attrs[attr_count] = (VkVertexInputAttributeDescription){
+            .location = attr_count, .format = formats[n - 1], .offset = vertex_binding.stride};
+         attr_count++;
+         vertex_binding.stride += n * sizeof(float);
+         if (!s[1])
+            break;
+      }
    }
    const VkShaderStageFlags stage = compute ? VK_SHADER_STAGE_COMPUTE_BIT :
       VK_SHADER_STAGE_FRAGMENT_BIT | (shared_vs ? VK_SHADER_STAGE_VERTEX_BIT : 0);
@@ -763,17 +806,6 @@ main(int argc, char **argv)
    }
    const int with_depth = getenv("FSRUN_DEPTH") != NULL && !compute;
    const uint32_t draws = getenv("FSRUN_DRAWS") ? strtoul(getenv("FSRUN_DRAWS"), NULL, 10) : 1;
-   uint32_t vertices = 3;
-   if (getenv("FSRUN_VERTICES")) {
-      const char *s = getenv("FSRUN_VERTICES");
-      char *end;
-      unsigned long long n = strtoull(s, &end, 10);
-      if (*s < '0' || *s > '9' || *end || !n || n > UINT32_MAX) {
-         fprintf(stderr, "FSRUN_VERTICES requires a positive 32-bit integer\n");
-         return 2;
-      }
-      vertices = n;
-   }
    const int record = getenv("FSRUN_RECORD") && atoi(getenv("FSRUN_RECORD"));
    if (record && compute) {
       fprintf(stderr, "FSRUN_RECORD requires a graphics pipeline\n");
@@ -1150,8 +1182,33 @@ main(int argc, char **argv)
        .stage = VK_SHADER_STAGE_VERTEX_BIT, .module = vs, .pName = vs_entry ? vs_entry : "main"},
       {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
        .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .module = fs, .pName = entry}};
+   VkBuffer vertex_buffer = VK_NULL_HANDLE;
    VkPipelineVertexInputStateCreateInfo vis = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+   if (vertex_file) {
+      const VkDeviceSize bytes = (VkDeviceSize)vertices * vertex_binding.stride;
+      FILE *file = fopen(vertex_file, "rb");
+      if (!file) { perror(vertex_file); return 1; }
+      if (bytes > SIZE_MAX || fseeko(file, 0, SEEK_END) ||
+          (VkDeviceSize)ftello(file) != bytes || fseeko(file, 0, SEEK_SET)) {
+         fprintf(stderr, "FSRUN_VERTEX_FILE must contain exactly %u vertices of %u bytes each\n",
+                 vertices, vertex_binding.stride);
+         fclose(file);
+         return 2;
+      }
+      BUFFER(buffer, mapped, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+      if (fread(mapped, 1, bytes, file) != bytes || fgetc(file) != EOF || ferror(file)) {
+         fprintf(stderr, "Cannot read exact vertex data from %s\n", vertex_file);
+         fclose(file);
+         return 1;
+      }
+      fclose(file);
+      vertex_buffer = buffer;
+      vis.vertexBindingDescriptionCount = 1;
+      vis.pVertexBindingDescriptions = &vertex_binding;
+      vis.vertexAttributeDescriptionCount = attr_count;
+      vis.pVertexAttributeDescriptions = attrs;
+   }
    VkPipelineInputAssemblyStateCreateInfo ias = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
       .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
@@ -1222,6 +1279,11 @@ main(int argc, char **argv)
       dispatch_buffer = buffer;
    }
    CHECK(vkBeginCommandBuffer(cmds[1], &cbbi));
+   if (vertex_file) {
+      DLOAD(vkCmdBindVertexBuffers);
+      const VkDeviceSize offset = 0;
+      vkCmdBindVertexBuffers(cmds[1], 0, 1, &vertex_buffer, &offset);
+   }
    for (uint32_t p = 0; p < passes && compute; p++) {
       if (p) {
          const VkMemoryBarrier order = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
