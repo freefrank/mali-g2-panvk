@@ -35,7 +35,7 @@ Policy marker: biblioklept
 | HSR 对有 discard 的片元 | `PANVK_G2_HSR_DISCARD`（0） | 剔除约 3.9 万图元，但 GPU_ACTIVE +9–12%，帧率无收益 | 2.23 |
 | ZS 深度预载模式 | `PANVK_G2_ZS_PRELOAD`（**1**，2.55 起） | 计数器的 quad 和线程减少，帧率不变（LOR 28.10 / 29.80 对 28.22 / 28.52，2.12）。DDR 锁频重测设 1：每帧 GPU_ACTIVE −4.8%，片元线程、quad、late-ZS 测试数都落在原厂值上（2.27） | 2.12、2.27 |
 | 写深度 shader 保留 early kill | `PANVK_G2_ZS_EXP`（v15 Linux 1，Android 0） | exp439a 重视角短测值 1 减少约 31% 片元线程。exp440a 收紧条件，exp464a Android 版 0/1 各通过 1728 个平板深度用例 | 2.72 §16–§18、§53 |
-| push constant 指针常量预载进 FAU | `PAN_G2_BDA_PUSH`（Linux **133**，Android **5**。低四位均为 5，另开位 1 加顶点，2.69 测过无额外收益） | 锁 DDR 后 `=5` 是 −7.1%（LS 读 59 → 23 M，片元 −9%，tiler +0.44 M），两个构建上重复。2.19 的三个问题修了两个（旧值、分支外读取，2.37），每 draw 重拷没动，默认关。原厂对应的做法是 pilot 程序（2.27） | 2.13、2.27、2.28、2.29、2.37 |
+| push constant 指针常量预载进 FAU | `PAN_G2_BDA_PUSH`（Linux **197**，Android **5**，其他 **133**。低四位均为 5，另开位 1 加顶点，2.69 测过无额外收益） | 锁 DDR 后 `=5` 是 −7.1%（LS 读 59 → 23 M，片元 −9%，tiler +0.44 M），两个构建上重复。2.19 的三个问题修了两个（旧值、分支外读取，2.37），每次绘制重新拷贝的选项仍默认关闭。原厂对应的做法是 pilot 程序（2.27） | 2.13、2.27、2.28、2.29、2.37 |
 | `x * frag_w * (1/frag_w)` 折成 `x` | `PAN_G2_FOLD_FRAG_W`（**1**，2.61 起） | TOTK 每 quad `GPU_ACTIVE` −2.2%，指令 −4.4%，FMA −8.3%；LOR 的 shader 不命中 | 2.61 |
 | 三输入按位逻辑按真值表重建 | `PAN_G2_LUT3`（**1**，2.61 起） | TOTK CVT −2%，时间在噪声内；逐位精确，回放里没有变长的 | 2.61 |
 | 不发 `ATEST` | `PAN_G2_NO_ATEST`（0） | TOTK 指令 −1%，时间看不出 | 2.61 |
@@ -68,7 +68,7 @@ Policy marker: biblioklept
 
 Android 上的属性名由环境变量名转换而来：全部小写，`_` 换成 `.`，再加 `debug.mesa.` 前缀，例如 `PANVK_G2_HSR` → `debug.mesa.panvk.g2.hsr`。
 
-“默认”列是代码里的默认值（2026-12-14 核对）。非 0 的默认值都是经 A/B 确认的默认路径，不是“不改变行为”的实验开关。驱动侧：`SHARED_SB`、`DISPATCH_NOSIG`、`QUIET_SKIP=3`、`PASS_NOSIG=3`、`IRD=59`、`EMPTY_CLEAR=2`、`BARRIER_SB=3`、`INV_BY_STAGE`、`MEM_GROUP=10`、`EXPERIMENTAL`、`ZS_GUARD`、`ZS_PRELOAD`、`TIB_SIZE=65536`、`AFBC_CRC`、`CRC_INTERSECT`、`UNUSED_ATT=3`、`ANB_CRC`、`WSI_AFBC`、`BDA_WIDEN_TRACK`、`KBASE_MAX_INFLIGHT=2`、`KBASE_INFLIGHT_FRAMES=2`、`KBASE_FRAME_FENCE`。编译器侧：`BDA_PUSH=5`、`UBO_PUSH=7`、`GCM_VN=4`、`UNIFORM_IF=8`、`FUSE_CSEL`、`PRELOAD_DIRECT`、`IDVS_SPEC`、`FOLD_FRAG_W`、`LUT3`、`TEX_SIZE_FAU=3`、`EMPTY_IF`、`ISEL=131327`、`MEDIUMP=1`、`AFBC_R32=5`、`AFBC_YTR`、`RESCHED`。
+“默认”列是代码里的默认值（2026-12-14 核对）。非 0 的默认值都是经 A/B 确认的默认路径，不是“不改变行为”的实验开关。驱动侧：`SHARED_SB`、`DISPATCH_NOSIG`、`QUIET_SKIP=3`、`PASS_NOSIG=3`、`IRD=59`、`EMPTY_CLEAR=2`、`BARRIER_SB=3`、`INV_BY_STAGE`、`MEM_GROUP=10`、`EXPERIMENTAL`、`ZS_GUARD`、`ZS_PRELOAD`、`TIB_SIZE=65536`、`AFBC_CRC`、`CRC_INTERSECT`、`UNUSED_ATT=3`、`ANB_CRC`、`WSI_AFBC`、`BDA_WIDEN_TRACK`、`KBASE_MAX_INFLIGHT=2`、`KBASE_INFLIGHT_FRAMES=2`、`KBASE_FRAME_FENCE`。编译器侧：`BDA_PUSH`（Linux 197，Android 5，其他 133，2026-12-25 更新）、`UBO_PUSH=7`、`GCM_VN=4`、`UNIFORM_IF=8`、`FUSE_CSEL`、`PRELOAD_DIRECT`、`IDVS_SPEC`、`FOLD_FRAG_W`、`LUT3`、`TEX_SIZE_FAU=3`、`EMPTY_IF`、`ISEL=131327`、`MEDIUMP=1`、`AFBC_R32=5`、`AFBC_YTR`、`RESCHED`。
 
 | 开关 | 默认 | 含义 |
 | --- | --- | --- |
@@ -217,11 +217,11 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_UNIFORM_IF` | **8**（2.55 起） | N：条件 uniform、分支体至少 N 条指令的 if 不拍平，进编译器 key。LOR（DDR 锁频）每帧 GPU_ACTIVE −4.4%（2.26）；TOTK 的 `7a11f887` 因此留了 12 个同条件的小分支，单独跑慢 18%（2.60） |
 | `PAN_G2_UNIFORM_SELECT` | 0 | N：只喂给 uniform 条件选择（`bcsel`）的计算，至少能省 N 条时移进分支；同一个 uniform 字上的几个选择合用一个整字测试，进编译器 key。对付 Xenos 纹理解码（每张贴图 4 个通道都算 gamma 再选）。设 4：LOR 50 个片元着色器的顶层 NIR −28%，溢出回填 1102 → 642；`fixtures/fsrun_usel.frag` 24 组常量逐像素一致，单独跑快 20–40%。游戏里锁 979.2 MHz 每帧周期反而多 2.8%（2.70 §7） |
 | `PAN_G2_HOIST` | 0 | 位 0 片元、位 1 其它阶段：分支里重复的 uniform 值提到入口块再合并，进编译器 key。LOR 上无收益（2.15） |
-| `PAN_G2_BDA_PUSH` | Linux **133**，Android **5**（exp477b 起，2.55–exp477a 均为 5） | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取（只限无条件读取的首尾字节之间），位 3 去掉这个范围限制（只用于测量）。会写内存的 shader 不提升。LOR 锁 DDR 后 `=5` 是 −7.1%（2.28，范围规则之前测的）；旧值和分支外读取已修（2.37）。配套的屏障加宽只在建过 `SHADER_DEVICE_ADDRESS` buffer 的设备上生效（2.58） |
-| `PAN_G2_BDA_PUSH` 位 4 | 关（exp449a 起） | 16，Linux 133 → 149，Android 5 → 21。v15 的 `SHADDX.s64/u64` 可直接从同一 uniform 槽读取源 0 的完整 64 位基址。要求低、高字顺序正确，源 1 为 SSA，且通过 FAU 校验。开关已计入编译缓存键（2.72 §32） |
-| `PAN_G2_BDA_PUSH` 位 5 | 关（exp452c 起） | 32，Linux 133 → 165，Android 5 → 37。独立于位 4。v15 计算着色器在 `va_optimize` 后复用支配当前指令的工作组共享内存（WLS）基址低字。最多跟踪 16 个基址，起始偏移须在基址所在块定义，后续至少复用 3 次。仅匹配非饱和 32 位加法，立即数差按模 2³² 计算，高字和访存指令偏移不变（2.72 §35） |
-| `PAN_G2_BDA_PUSH` 位 6 | 关（exp476a 起） | 64，Linux 133 → 197，Android 5 → 69。v15 计算着色器中，若唯一共享变量是 32 位标量二维数组，且每个线程只读写自己的一行，将 `a[线程][元素]` 转为 `a[元素][线程]`。首维须等于固定工作组线程数，索引直接取 `gl_LocalInvocationIndex`。两维均至少为 2。排除显式布局或步长、别名、初始化、整行复制和指针转换。大小和对齐不变（2.72 §70） |
-| `PAN_G2_BDA_PUSH` 位 7 | Linux 开，Android 关（exp477b 起） | 128，5 → 133。仅 v15 计算着色器。FAU 空间不足时按常量使用次数降序确定预载阈值，能全部放下时跳过排序。回退时设为 5，并确认 `PAN_G2_ISEL` 位 11 关闭。两项都计入编译缓存键（2.72 §72） |
+| `PAN_G2_BDA_PUSH` | Linux **197**，Android **5**，其他 **133**（exp496a 起，Linux 在 exp477b–exp495a 为 133，2.55–exp477a 均为 5） | push constant 指针常量预载进 FAU：位 0 片元、位 1 顶点、位 2 允许分支里的读取（只限无条件读取的首尾字节之间），位 3 去掉这个范围限制（只用于测量）。会写内存的 shader 不提升。LOR 锁 DDR 后 `=5` 是 −7.1%（2.28，范围规则之前测的）；旧值和分支外读取已修（2.37）。配套的屏障加宽只在建过 `SHADER_DEVICE_ADDRESS` buffer 的设备上生效（2.58） |
+| `PAN_G2_BDA_PUSH` 位 4 | 关（exp449a 起） | 16，Linux 197 → 213，Android 5 → 21。v15 的 `SHADDX.s64/u64` 可直接从同一 uniform 槽读取源 0 的完整 64 位基址。要求低、高字顺序正确，源 1 为 SSA，且通过 FAU 校验。开关已计入编译缓存键（2.72 §32） |
+| `PAN_G2_BDA_PUSH` 位 5 | 关（exp452c 起） | 32，Linux 197 → 229，Android 5 → 37。独立于位 4。v15 计算着色器在 `va_optimize` 后复用支配当前指令的工作组共享内存（WLS）基址低字。最多跟踪 16 个基址，起始偏移须在基址所在块定义，后续至少复用 3 次。仅匹配非饱和 32 位加法，立即数差按模 2³² 计算，高字和访存指令偏移不变（2.72 §35） |
+| `PAN_G2_BDA_PUSH` 位 6 | Linux 开，Android 和其他平台关（exp496a 起） | 64，Linux 仅关闭位 6 设 133，Android 仅打开位 6 设 69。v15 计算着色器中，若唯一共享变量是 32 位标量二维数组，且每个线程只读写自己的一行，将 `a[线程][元素]` 转为 `a[元素][线程]`。首维须等于固定工作组线程数，索引直接取 `gl_LocalInvocationIndex`。两维均至少为 2。排除显式布局或步长、别名、变量自带的常量或指针初始化、整行复制和指针转换。工作组整体清零仍在转置后执行。大小和对齐不变，开关计入编译缓存键（2.72 §70、§102） |
+| `PAN_G2_BDA_PUSH` 位 7 | 非 Android 开，Android 关（exp477b 起） | 128，Android 5 → 133。仅 v15 计算着色器。FAU 空间不足时按常量使用次数降序确定预载阈值，能全部放下时跳过排序。Linux 仅关闭位 7 设 69，位 6 和 7 都关闭设 5，并确认 `PAN_G2_ISEL` 位 11 关闭。两项都计入编译缓存键（2.72 §72、§102） |
 | `PANVK_G2_BDA_WIDEN_TRACK` | **1**（2.63 起，`ea91cc8`） | 屏障加宽只在源可能写到被预载 buffer 时做：设备记粘性标志 `g2_ubo_storage_seen`，transfer 按目标用途（`g2_xfer_dst`）判断，compute 和写内存的片元 shader 同理。`bufwstat` 行有 `ubobufs=`。属性 `debug.mesa.panvk.g2.bda.widen.track`，回退设 0（2.63 §2、§14） |
 | `PANVK_G2_BDA_WIDEN_ALWAYS` | 0 | 1 = 屏障加宽对所有设备生效（2.58 之前的行为），只用于对照 |
 | `PANVK_G2_SKIP_CLEAN_SITES` | 0（exp197 起，只用于测量，**不安全**） | 延后的 VT←FRAG（位 = 发出点：0 signal、1 builder、2 pass 开始、3 draw、4 命令缓冲结束）/ COMPUTE←FRAG（位 8 + 发出点）在被等片元工作没碰全局内存时取消。全开约 −2.6%（2.69 §87）。位 16（exp224）：VT 侧改看“前面的片元写过全局内存”，draw 只在顶点 shader 也碰全局内存时才等；位 17：signal 和命令缓冲结束处一律取消；位 18（exp226，要同时开位 16）：缓冲从不让 draw 等；位 19（exp229，单独开安全）：片元令牌不在屏障处发，真要等时才发；位 20（exp229，不安全）：顶点 shader 读贴图从不让 draw 等；位 21（exp230，不安全）：位 17 里只管 signal 的那一半。`SKIP_PAIRS=4` 加位 16–19 为 −8.6%（§132） |
