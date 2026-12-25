@@ -44,6 +44,7 @@
 
 #include "kmod/pan_kmod.h"
 #include "util/os_file.h"
+#include "util/u_debug.h"
 #include "util/u_printf.h"
 #include "pan_props.h"
 #include "git_sha1.h"
@@ -246,6 +247,10 @@ panvk_meta_init(struct panvk_device *device)
 
    device->meta.use_stencil_export = true;
    device->meta.use_rect_list_pipeline = true;
+#if PAN_ARCH == 15
+   device->meta.use_single_layer_2d_blit =
+      debug_get_bool_option("PANVK_G2_BLIT_LAYER_ZERO", false);
+#endif
    device->meta.max_bind_map_buffer_size_B = 64 * 1024;
    device->meta.cmd_bind_map_buffer = panvk_meta_cmd_bind_map_buffer;
 #if PAN_ARCH >= 10

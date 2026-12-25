@@ -181,6 +181,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_EMPTY_CLEAR` | **2**（2.67 起） | 位 0：只用于测量，零 draw、只清整张线性颜色图的 pass 不跑（之后的 LOAD 会读到旧内容）。位 1：只对 Android 交换链图（无 STORAGE / INPUT_ATTACHMENT 用途），清屏 pass 不跑，下一个覆盖整图的 LOAD + STORE pass 改成 CLEAR；遇到别的布局的图像屏障、别的用法、`ExecuteCommands`、`EndCommandBuffer` 时补发 `CmdClearColorImage`。位 2：只用于测试，不限交换链 |
 | `PANVK_G2_ANB_CRC` | **1**（2.68 起） | 1：Android 交换链图像用单独的 BO 放 CRC 表，开 transaction elimination（带 STORAGE usage 的不开）；2：带 STORAGE 也开，只用于测量。LOR 上无收益（2.21） |
 | `PANVK_G2_WSI_AFBC` | **1**（2.69 起；Linux 版 **0**，2.72） | 交换链（以及 Android 16 loader 用来定交换链 usage 的 `android_ahb_image_usage`）不再带 `MALI_GRALLOC_USAGE_NO_AFBC`，按 gralloc 报的布局导入（含 XRing gralloc 的 `0x0800000000000071`），不能用就拒绝。0 恢复 linear |
+| `PANVK_G2_BLIT_LAYER_ZERO` | **0** | 1 让 v15 对单层二维彩色 blit 直接使用视图内第 0 层。只影响符合条件的区域，多层、3D 和 resolve 保持原路径。Android 对照耗时上升，仅供[实验](BUILD_AND_TEST.md#检查单层和多层-blit)（2.72 §121） |
 | `MESA_VK_WSI_DEBUG=wayland` | 关 | 按 Wayland 交换链记录前 N 次提交（N 为图像数），之后每逢提交序号为 256 的倍数时记录。仅诊断，不启用线性交换链或显示缓冲申请。字段见[交帧检查](BUILD_AND_TEST.md#检查-droiddeck-线性显示缓冲)（2.72 §120） |
 | `PANVK_G2_WL_LINEAR` | **0** | 1 允许 kbase v15 的 Wayland 交换链省去 PRIME 中转。仅当合成器公布 `droiddeck_ahb_v1`、主设备号为 0、仅提供 LINEAR 修饰符且格式为 RGBA8 或 BGRA8 的 UNORM / SRGB 时生效。保留原同步，其他情况沿用原设备判断（2.72 §119） |
 | `PANVK_G2_DISPLAY_BUFFERS` | **0** | 1 在 Linux 非 Android 的 kbase v15 上向同 UID 的独立服务申请 AHardwareBuffer。限单独分配、仅导出 dma-buf 的线性 RGBA8 UNORM / SRGB 二维图，单平面、单层、单级、单采样、零偏移，用作颜色附件、存储图像或 WSI 传输目标。WSI 要求隐式同步时不用此路径。每图一个连接，随内存释放。拒绝、超时、回复异常、导入失败或不适用时走原分配路径。BGRA 不换通道（2.72 §119） |

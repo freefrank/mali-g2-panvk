@@ -119,6 +119,7 @@ struct vk_meta_device {
    bool use_stencil_export;
 
    bool use_rect_list_pipeline;
+   bool use_single_layer_2d_blit;
 
    struct {
       /* Optimal workgroup size for each possible chunk size. This should be

@@ -819,7 +819,8 @@ vk_meta_blit_image(struct vk_command_buffer *cmd,
       dst_rect.layer = dst_z_layer[0];
       uint32_t dst_layer_count = dst_z_layer[1] - dst_z_layer[0];
 
-      key.single_layer_2d = key.dim == GLSL_SAMPLER_DIM_2D &&
+      key.single_layer_2d = meta->use_single_layer_2d_blit &&
+                            key.dim == GLSL_SAMPLER_DIM_2D &&
                             dst_image->image_type == VK_IMAGE_TYPE_2D &&
                             src_subres.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
                             src_subres.layerCount == 1 && dst_layer_count == 1;
