@@ -192,11 +192,17 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 2. `0.sf` 出现后立即并行以应用 UID 运行 [`python3 live_frames.py sample "$RUN" "$LIVE" "$PID" "$COUNTER"`](../analysis/live_frames.py)。`$COUNTER` 指向 `counter_timeline`。默认切换槽 6 的间接计算任务，exp475a 起加 `--slot 7` 改测跳过零实例间接绘制。exp478a 起加 `--slot 8` 对照 varying 着色时机（0 为 Deferred，1 为 Early）。每次开始录制命令缓冲时读取一次，两档均按 Deferred 跟踪依赖。其余槽保持默认。所选槽按 `01101001` 切换，每段过渡 0.45 秒、计时 2 秒，结束恢复原值。`slot.json` 记录槽号，旧目录默认为 6。若两用户目录分开，汇总前将上屏记录放到 `$RUN/win`。
 3. 两端采完后在平板或电脑运行 `python3 live_frames.py read "$RUN" --fixed-view`。除上屏历史重叠、顺序和计数器覆盖外，固定视角还按段检查每次上屏的计算和片元作业数。任一项的八段中位数至少为 1 且有段偏离该值超过 20%，整轮拒绝，防止把合成器刷新当成游戏帧。移动视角时省略此参数。按窗口内完整上屏间隔归一，分别取每档四段的中位数。测槽 8 时核对位置与 varying 的 warp 数、等待位置着色的周期、可见 DVS 图元数、DVS warp 数和指令缓存供给不足的周期，同时比较 tiler 活跃周期和外存读写量（2.72 §74）。正常退出后还原临时库和游戏配置。
 
-**检查刷新率（2.72 §76）。** 验证 60 fps 时用 `python3 live_frames.py read "$RUN" --fixed-view --target-fps 60 >summary.json`。工具逐份读取 `win/*.sf` 首行的刷新周期，允许整纳秒取整误差。其余检查通过后，若任一份低于 60 Hz，仍写出完整摘要，再以状态码 1 退出。`refresh.min_hz` 给出最低刷新率，`period_ns_counts` 按周期统计份数，`below_target` 列出不达标的文件。省略 `--target-fps` 时沿用原输出。通过此检查只说明采样时报告的刷新率足够，还须核对各段实际上屏间隔及长帧。比较两档性能时也要核对刷新率是否中途切换。
+**只读采样频率。** 在 `sample` 或 `steady` 命令末尾加 `--devfreq`，采样器在计时窗口内约每 100 ms 读取一次 `/sys/class/devfreq/` 下 `gpufreq_core`、`gpufreq_top` 和 `ddr_devfreq` 的 `cur_freq`，写入 `$RUN/devfreq.json`，不改调频设置。`read` 自动读取此文件，只统计各窗口第一次和最后一次实际上屏之间的记录。`runs[].devfreq_hz_counts` 按频率（Hz）列出采样次数，不可读的域留空。瞬时读数不能证明整个窗口持续运行在该频率。
+
+**检查刷新率（2.72 §76）。** 验证 60 fps 时用 `python3 live_frames.py read "$RUN" --fixed-view --target-fps 60 >summary.json`。工具逐份读取 `win/*.sf` 首行的刷新周期，允许整纳秒取整误差。其余检查通过后，若任一份低于 60 Hz，仍写出完整摘要，再以状态码 1 退出。`refresh.min_hz` 给出最低刷新率，`period_ns_counts` 按周期统计份数，`below_target` 列出不达标的文件。省略 `--target-fps` 时不输出 `refresh`。通过此检查只说明采样时报告的刷新率足够，还须核对各段实际上屏间隔及长帧。比较两档性能时也要核对刷新率是否中途切换。
+
+`refresh.cadence` 按 `mode` 汇总各计时窗口内部相邻两次上屏的间隔，排除过渡段，不跨窗口计算。每档 `fps` 为总间隔数除以这些间隔的总时长（秒），同时报告超过 20 ms 的比例 `over20_pct`、P99 `p99_ms` 和最大间隔 `max_ms`。仅当所有上屏记录报告同一刷新周期时，才输出 `refresh_intervals`，把每个间隔四舍五入到最近的整数个刷新周期后计数。
 
 ### 固定编译参数跨进程对照
 
-每档重启游戏，核对渲染进程的驱动映射和环境变量。保持画质和镜头一致，每轮新建 `$RUN`，无需 `PANVK_G2_LIVE`。按上节以 shell 用户运行 `sh live_present.sh "$RUN/win" "$LAYER"`。出现 `0.sf` 后立即以应用 UID 并行运行 `python3 live_frames.py steady "$RUN" "$PID" "$COUNTER"`。采样器核对进程启动时间，八段均保持同一配置。
+每档重启游戏，核对渲染进程的驱动映射和环境变量。保持画质和镜头一致，每轮新建 `$RUN`，无需 `PANVK_G2_LIVE`。按上节以 shell 用户运行 `sh live_present.sh "$RUN/win" "$LAYER"`。出现 `0.sf` 后立即以应用 UID 并行运行 `python3 live_frames.py steady "$RUN" "$PID" "$COUNTER"`。需要对照 GPU 和内存频率时在命令末尾加 `--devfreq`。采样器核对进程启动时间，八段均保持同一配置。
+
+两种采样方式默认都汇总每帧 `GPU_ITER_ACTIVE`（`gpu_iter_active_per_frame`）、短读取次数（`ls_read_short_per_frame`），以及 LSC 读取、外存读取和写入的传输计数（`lsc_read_beats_per_frame`、`lsc_external_read_beats_per_frame`、`lsc_write_beats_per_frame`）。还会统计每帧计算 warp（`compute_warps_per_frame`）、纹理输入（`tex_input_flits_per_frame`）、纹理获取停顿（`tex_tfch_stalled_per_frame`）和 L2 外存读地址通道停顿（`l2_ar_stalled_per_frame`）。这些字段可从旧记录复算，无需开启频率采样。
 
 两端结束后将上屏记录放到该轮的 `$RUN/win`，运行 `python3 live_frames.py read "$RUN" --fixed-view --target-fps 60 >"$RUN/summary.json"`。`medians[0]` 汇总八段。每三角形的位置等待须先在 `runs` 各段计算 `position_wait_per_frame / triangles_per_present`，再取中位数。三角形数为零时该指标无定义。
 
