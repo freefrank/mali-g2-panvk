@@ -1466,6 +1466,11 @@ bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
    if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE &&
        (pan_g2_gcm_vn() & BITFIELD_BIT(6)) && !bi_use_kraid(nir, arch))
       NIR_PASS(_, nir, g2_short_circuit_gather);
+   if (arch == 15 && nir->info.stage == MESA_SHADER_FRAGMENT &&
+       nir->info.fs.uses_discard && !bi_use_kraid(nir, arch)) {
+      const nir_opt_peephole_select_options opts = {.limit = 0, .discard_ok = true};
+      NIR_PASS(_, nir, nir_opt_peephole_select, &opts);
+   }
    NIR_PASS(_, nir, pan_nir_lower_bool_to_bitsize);
    NIR_PASS(_, nir, nir_lower_alu_width, bi_vectorize_filter, &arch);
    NIR_PASS(_, nir, nir_opt_vectorize, bi_vectorize_filter, &arch);
