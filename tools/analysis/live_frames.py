@@ -198,6 +198,25 @@ def cadence(mode, intervals_ns, periods):
     return result
 
 
+def longest_interval(t, gaps, counts, a, b):
+    """Report work observed between two presents, including background GPU work."""
+    i = gaps.index(max(gaps))
+    start, end = t[i:i+2]
+    # Interpolate MONOTONIC_RAW across the window. Compare doubled timestamps
+    # to assign whole counter samples by midpoint, just as for the window.
+    def raw2(stamp):
+        return 2*a[1] + 2*(stamp-a[0])*(b[1]-a[1]) // (b[0]-a[0])
+
+    lo, hi = raw2(start), raw2(end)
+    rows = [r for r in counts if lo < r[0] < hi]
+    result = dict(start_ns=start, end_ns=end, duration_ms=(end-start)/1e6, samples=len(rows))
+    keys = ("gpu_per_frame", "compute_jobs_per_present", "fragment_jobs_per_present")
+    for name, key in zip(("gpu_cycles", "compute_jobs", "fragment_jobs"), keys):
+        column = tuple(COUNTERS).index(key) + 1
+        result[name] = sum(r[column] for r in rows) if rows else None
+    return result
+
+
 def summarize(folder, *, fixed_view=False, target_fps=None):
     periods = None
     if target_fps is not None:
@@ -220,6 +239,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         raise ValueError("Invalid counter timestamps")
     runs = []
     intervals = {mode: [] for mode in order}
+    longest = []
     freq_file = folder / "devfreq.json"
     readings = json.loads(freq_file.read_text()) if freq_file.exists() else None
     last = times[0]
@@ -238,6 +258,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         gaps = [r-l for l, r in zip(t, t[1:])]
         if periods is not None:
             intervals[mode].extend(gaps)
+            longest.append(longest_interval(t, gaps, counts, a, b))
         d = sorted(gap / 1e6 for gap in gaps)
         n = len(d)
         runs.append(dict(mode=mode, intervals=n, fps=n*1e9/(t[-1]-t[0]),
@@ -269,6 +290,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
                                  period_ns_counts=Counter(map(str, periods.values())),
                                  below_target=[name for name, ns in periods.items() if ns > limit])
         result["refresh"]["cadence"] = [cadence(mode, gaps, periods) for mode, gaps in intervals.items()]
+        result["refresh"]["longest_intervals"] = longest
     return result
 
 

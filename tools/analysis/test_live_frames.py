@@ -78,6 +78,27 @@ class LiveFramesTest(unittest.TestCase):
         self.assertAlmostEqual(c["fps"], 5e9 / sum(ticks))
         self.assertAlmostEqual(c["max_ms"], 41.666666)
 
+    def test_longest_interval_keeps_gpu_work_in_present_gap(self):
+        path = self.win / "0.sf"
+        lines = [line for line in path.read_text().splitlines()
+                 if line not in ("0 31 0", "0 41 0", "0 51 0")]
+        path.write_text("\n".join(lines))
+        result = live.summarize(self.d, target_fps=60)
+        gaps = result["refresh"]["longest_intervals"]
+        self.assertEqual(len(gaps), 8)
+        self.assertEqual(gaps[0], dict(start_ns=21, end_ns=61, duration_ms=40/1e6,
+                                       samples=4, gpu_cycles=400, compute_jobs=40, fragment_jobs=8))
+        self.assertEqual(gaps[1]["samples"], 1)
+        self.assertEqual(result["runs"][0]["intervals"], 5)
+        with self.assertRaisesRegex(ValueError, "fixed view"):
+            live.summarize(self.d, fixed_view=True, target_fps=60)
+
+    def test_short_gap_without_counter_sample_has_unknown_work(self):
+        gap = live.longest_interval([1, 2], [1], [(2005,)], [0, 1000], [10, 1010])
+        self.assertEqual(gap["samples"], 0)
+        self.assertIsNone(gap["gpu_cycles"])
+        self.assertIsNone(gap["compute_jobs"])
+
     def test_devfreq_excludes_transitions_and_allows_unavailable_domains(self):
         readings = [[n + t, {"gpufreq_top": hz}] for n in range(0, 800, 100)
                     for t, hz in [(10, 1), (21, 2), (31, 2), (50, 3), (99, 4)]]
