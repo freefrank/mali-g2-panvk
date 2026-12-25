@@ -475,6 +475,7 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
   ```
 
   计时只跑 `0.spv 1024 768 160`，设 `FSRUN_WINDOW=1 FSRUN_PASSES=4 FSRUN_TEX_SIZE=256x256`，新旧交错配成 6 对。每行 `FSRUN_WINDOW` 前加 `guard old` 或 `guard new`，保留对应的 `FSRUN_RESULT`。用 `python3 fsrun_summary.py runs.log perf.bin --graphics --paired-baseline old` 汇总同期 `counter_timeline` 计数。每帧的提交加等待时间和每个 pass 的计数分开看。
+- **纹理读取与寄存器压力（2.72 §88）**。在仓库根目录执行 `glslangValidator -V -DSTRIDE=3 -DLIVE=15 -DSECOND=3 -DCHANNELS=wxyz tools/fixtures/fsrun_tex_pressure.frag -o p3-15.spv`。文件名 `pA-B` 对应上述四个宏取值 `A B 3 wxyz`，`qA-B-C` 取 `A B C wxyz`，`wA-B-C` 取 `A B C xyzx`。按此生成 `p1-14 p3-15 p9-15 q1-13-7 q3-14-5 q5-12-2 w3-12-1`。沿用上面的比图命令，把循环列表换成这七个名称，取消 `FSRUN_TEX_MODE_b1`，设 `FSRUN_TEX_SIZE=256x256`。只对 `p3-15 q3-14-5 w3-12-1` 分别测 `640 384 80`（3 个 pass）和 `1024 768 140`（4 个 pass），各交错 6 对，汇总时将 `guard` 换成对应名称。
 - **绘制录制计时（2.72 §78）**。用片元 SPIR-V，关闭驱动录制线程。`FSRUN_RECORD=1` 只计每个 pass 的 `vkCmdDraw` 循环消耗的调用线程 CPU 时间，录完即退出，不提交这些绘制。平板 glibc 示例中，`$ld` 和 `$L` 分别是加载器和库目录。
 
   ```sh
