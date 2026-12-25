@@ -2460,8 +2460,12 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
     * descriptor-level bounds check Mali HW does for native buffer
     * loads/stores is bypassed. Insert software bounds checks here for SSBO
     * accesses when robust storage buffer access is requested. */
-   if (panvk_ssbo_robustness(rs) != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) {
+   const bool robust_ssbo =
+      panvk_ssbo_robustness(rs) != VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT;
+   if (robust_ssbo)
       NIR_PASS(_, nir, nir_lower_robust_access, is_robust_ssbo_intr, NULL);
+
+   if (robust_ssbo || (PAN_ARCH == 15 && stage == MESA_SHADER_COMPUTE)) {
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
    }
