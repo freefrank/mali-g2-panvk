@@ -55,13 +55,23 @@ static struct dag *
 create_dag(bi_context *ctx, bi_block *block, void *memctx,
            struct sched_node ***nodes_out, unsigned *count_out, bool relaxed)
 {
-   unsigned count = 0;
-   bi_foreach_instr_in_block(block, I)
+   unsigned count = 0, messages = 0;
+   bi_foreach_instr_in_block(block, I) {
+      if (I->op == BI_OPCODE_JUMP || bi_get_opcode_props(I)->branch)
+         break;
+      if (relaxed)
+         messages += bi_get_opcode_props(I)->message != BIFROST_MESSAGE_NONE;
       count++;
+   }
+
+   if (relaxed && (count < 3 || count > 4096 || messages < 2))
+      return NULL;
+
+   struct sched_node *storage = rzalloc_array(memctx, struct sched_node, count);
    struct sched_node **nodes = ralloc_array(memctx, struct sched_node *, count);
    unsigned n = 0;
 
-   struct dag *dag = dag_create(ctx);
+   struct dag *dag = dag_create(memctx);
 
    struct sched_node **last_write =
       calloc(ctx->ssa_alloc, sizeof(struct sched_node *));
@@ -85,7 +95,7 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
 
       assert(I->branch_target == NULL);
 
-      struct sched_node *node = rzalloc(memctx, struct sched_node);
+      struct sched_node *node = &storage[n];
       node->instr = I;
       node->index = n;
       nodes[n++] = node;
@@ -284,6 +294,33 @@ td_max_pressure(bi_block *block, struct sched_node **order, unsigned n, unsigned
    return max_pressure;
 }
 
+static unsigned **
+td_users(struct sched_node **nodes, unsigned n, unsigned *deps,
+         unsigned *nr_users, void *memctx)
+{
+   size_t total = 0;
+   for (unsigned i = 0; i < n; ++i) {
+      deps[i] = util_dynarray_num_elements(&nodes[i]->dag.edges, struct dag_edge);
+      total += nodes[i]->dag.parent_count;
+   }
+
+   unsigned **users = ralloc_array(memctx, unsigned *, n);
+   unsigned *data = ralloc_array(memctx, unsigned, MAX2(total, 1));
+   for (unsigned i = 0; i < n; ++i) {
+      users[i] = data;
+      data += nodes[i]->dag.parent_count;
+   }
+
+   for (unsigned i = 0; i < n; ++i) {
+      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
+         unsigned c = ((struct sched_node *)e->child)->index;
+         assert(nr_users[c] < nodes[c]->dag.parent_count);
+         users[c][nr_users[c]++] = i;
+      }
+   }
+   return users;
+}
+
 /* Top-down list scheduling that always takes the ready instruction freeing the most registers,
  * in program order among equals. The greedy bottom-up pass cannot pull a long chain (a
  * texture fetch and the ALU work decoding it) down next to a distant consumer, because every
@@ -293,24 +330,9 @@ static struct sched_node **
 td_schedule(bi_block *block, struct sched_node **nodes, unsigned n, unsigned *uses_left,
             void *memctx)
 {
-   unsigned *deps = rzalloc_array(memctx, unsigned, n);
+   unsigned *deps = ralloc_array(memctx, unsigned, n);
    unsigned *nr_users = rzalloc_array(memctx, unsigned, n);
-   for (unsigned i = 0; i < n; ++i) {
-      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
-         deps[i]++;
-         nr_users[((struct sched_node *)e->child)->index]++;
-      }
-   }
-   unsigned **users = ralloc_array(memctx, unsigned *, n);
-   unsigned *fill = rzalloc_array(memctx, unsigned, n);
-   for (unsigned i = 0; i < n; ++i)
-      users[i] = ralloc_array(memctx, unsigned, MAX2(nr_users[i], 1));
-   for (unsigned i = 0; i < n; ++i) {
-      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
-         unsigned c = ((struct sched_node *)e->child)->index;
-         users[c][fill[c]++] = i;
-      }
-   }
+   unsigned **users = td_users(nodes, n, deps, nr_users, memctx);
 
    bool *ready = rzalloc_array(memctx, bool, n);
    for (unsigned i = 0; i < n; ++i)
@@ -606,40 +628,18 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
    struct sched_node **nodes;
    unsigned n;
 
-   create_dag(ctx, block, memctx, &nodes, &n, true);
-   if (n < 3 || n > 4096)
+   if (!create_dag(ctx, block, memctx, &nodes, &n, true))
       return;
 
-   unsigned *deps = rzalloc_array(memctx, unsigned, n);
+   unsigned *deps = ralloc_array(memctx, unsigned, n);
    unsigned *deps_left = ralloc_array(memctx, unsigned, n);
    unsigned *nr_users = rzalloc_array(memctx, unsigned, n);
-   unsigned *fill = rzalloc_array(memctx, unsigned, n);
-   unsigned **users = ralloc_array(memctx, unsigned *, n);
+   unsigned **users = td_users(nodes, n, deps, nr_users, memctx);
    unsigned *height = rzalloc_array(memctx, unsigned, n);
    unsigned *earliest = rzalloc_array(memctx, unsigned, n);
    unsigned *finish = rzalloc_array(memctx, unsigned, n);
    bool *ready = rzalloc_array(memctx, bool, n);
    struct sched_node **order = ralloc_array(memctx, struct sched_node *, n);
-   unsigned messages = 0;
-
-   for (unsigned i = 0; i < n; ++i) {
-      messages += bi_get_opcode_props(nodes[i]->instr)->message != BIFROST_MESSAGE_NONE;
-      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
-         deps[i]++;
-         nr_users[((struct sched_node *)e->child)->index]++;
-      }
-   }
-   if (messages < 2)
-      return;
-
-   for (unsigned i = 0; i < n; ++i)
-      users[i] = ralloc_array(memctx, unsigned, MAX2(nr_users[i], 1));
-   for (unsigned i = 0; i < n; ++i) {
-      util_dynarray_foreach(&nodes[i]->dag.edges, struct dag_edge, e) {
-         unsigned c = ((struct sched_node *)e->child)->index;
-         users[c][fill[c]++] = i;
-      }
-   }
 
    /* Dependences point back in program order, so the users of a node come after it */
    for (unsigned i = n; i-- > 0;) {
