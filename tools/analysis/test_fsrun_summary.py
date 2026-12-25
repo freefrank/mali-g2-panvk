@@ -76,6 +76,19 @@ class FsrunSummaryTest(unittest.TestCase):
             with self.subTest(size=len(data)), self.assertRaises(ValueError):
                 summarize(log("0", 0, 20).splitlines(), io.BytesIO(data))
 
+    def test_window_totals_preserve_all_blocks_and_original_summary(self):
+        lines = (log("warm 0", 0, 10) + log("gi 0", 10, 30) + log("gi 1", 40, 50))
+        data = b"".join(RECORD.pack(t, t + 10, *(t + i for i in range(512)))
+                        for t in range(0, 50, 10))
+        args = dict(skip=1, paired_baseline="0")
+        compact = summarize(lines.splitlines(), io.BytesIO(data), window_totals=True, **args)
+        a, b = compact.pop("windows")
+        self.assertEqual(compact, summarize(lines.splitlines(), io.BytesIO(data), **args))
+        self.assertEqual((a["samples"], b["samples"]), (2, 1))
+        self.assertEqual(a["counters"], [30 + 2 * i for i in range(512)])
+        self.assertEqual(b["counters"], list(range(40, 552)))
+        self.assertEqual(a["totals"]["ITER_COMP_ACTIVE"], 94)
+
     def test_interleaved_pairs_with_reversal_and_short_tail(self):
         lines = (log("a 0", 0, 10) + log("b 0", 10, 20) +
                  log("a 1", 20, 30, us=15) + log("b 2", 30, 40, us=8) +
@@ -97,6 +110,9 @@ class FsrunSummaryTest(unittest.TestCase):
         self.assertEqual(b["dropped_pairs"], 1)
         self.assertEqual([r["runs"] for r in result["medians"]], [2, 2, 1, 1])
         self.assertEqual(result["medians"][-1]["submit_us"], 8)
+        detailed = summarize(lines, io.BytesIO(data), paired_baseline="0", window_totals=True)
+        self.assertEqual([r["start"] for r in detailed.pop("windows")], [0, 10, 20, 30, 40, 60])
+        self.assertEqual(detailed, result)
 
     def test_pairing_rejects_invalid_or_unusable_runs(self):
         a, b = log("0", 0, 10), log("1", 10, 20)

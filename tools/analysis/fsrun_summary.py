@@ -5,6 +5,7 @@ import re
 import statistics
 import struct
 from collections import defaultdict
+from operator import add
 from pathlib import Path
 
 
@@ -98,8 +99,12 @@ def paired_runs(runs, baseline, end):
     return kept, comparisons
 
 
-def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False):
+def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False,
+              window_totals=False):
     runs = windows(lines, skip, graphics)
+    if window_totals:
+        for run in runs:
+            run["counters"] = [0] * 512
     index = samples = 0
     previous = None
     while data := stream.read(RECORD.size):
@@ -120,8 +125,11 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False):
             continue
         run = runs[index]
         run["samples"] += 1
-        for name, offset in COUNTERS.items():
-            run["totals"][name] += row[offset]
+        if window_totals:
+            run["counters"] = list(map(add, run["counters"], row[2:]))
+        else:
+            for name, offset in COUNTERS.items():
+                run["totals"][name] += row[offset]
     if previous is None or (paired_baseline is None and previous < runs[-1]["end"]):
         raise ValueError("Sampling ended too early")
 
@@ -132,6 +140,10 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False):
     for run in runs:
         if not run["samples"]:
             raise ValueError(f"No samples in window starting at {run['start']}")
+        if window_totals:
+            # Keep the four hardware blocks in XML order, without timestamps.
+            run["totals"] = {name: run["counters"][offset - 2]
+                             for name, offset in COUNTERS.items()}
         groups[run["case"], run["mode"]].append(run)
     results = []
     for (case, mode), group in sorted(groups.items()):
@@ -142,6 +154,8 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False):
         row["per_pass" if graphics else "per_dispatch"] = counts
         results.append(row)
     summary["medians"] = results
+    if window_totals:
+        summary["windows"] = sorted(runs, key=lambda r: r["start"])
     return summary
 
 
@@ -154,13 +168,16 @@ def main():
     parser.add_argument("--skip", type=int, default=0, help="discard leading warmup runs")
     parser.add_argument("--paired-baseline", metavar="MODE",
                         help="pair successive runs per case, dropping pairs past counter end")
+    parser.add_argument("--window-totals", action="store_true",
+                        help="include 512 raw counter totals for each retained window in compact JSON")
     args = parser.parse_args()
     if args.skip < 0:
         parser.error("--skip must be nonnegative")
     try:
         with args.log.open(encoding="utf-8") as log, args.counters.open("rb") as stream:
-            print(json.dumps(summarize(log, stream, args.skip, args.paired_baseline,
-                                       graphics=args.graphics), indent=2))
+            summary = summarize(log, stream, args.skip, args.paired_baseline,
+                                graphics=args.graphics, window_totals=args.window_totals)
+            print(json.dumps(summary, indent=None if args.window_totals else 2))
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))
 
