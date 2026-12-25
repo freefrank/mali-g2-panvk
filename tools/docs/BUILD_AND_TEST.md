@@ -236,6 +236,8 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    `summary.json` 的 `fragment_coverage` 排除绘制数不匹配的区间，按作业序号和片元哈希列出平均通过样本最多的 16 组。先核对 `measured_draws`、`unavailable_draws`、`missing_draws`、`untagged_draws`。某组在一个区间内缺任一绘制的计数，就对该组排除整个区间，未出现该组的完整区间计零。查看每组的 `measured_intervals` 和 `mean_passed_samples`。该诊断会改变绘制状态，不能用于测帧率或按样本比例分配 GPU 耗时。
 
+   在装有 `libxxhash.so.0` 的 WSL 中，从仓库根目录执行 `python3 tools/analysis/frame_programs.py tools/work/tg/night491/raw/frames.json "$(cat tools/work/tg/exp491a.dir)/batch"`，缓存目录中每个 `.bin` 对应一条以文件名标识的顶点和片元配对管线（2.72 §96）。[脚本](../analysis/frame_programs.py)把按顶点哈希找到的候选与按片元哈希及机器码长度找到的候选取交集，无片元程序时仅匹配顶点哈希，不依赖绘制顺序，结果可能不唯一。
+
    保留平板上的原始 trace 和 `meta.json` 所列的计数器文件。断线后用 `report` 重新解析同一段，工具按已记录的起止字节读取，允许日志继续增长。加 `--archive` 才将压缩包写入 `shots/`，取回后比对 `archive_sha256`。包内含逐帧的 `frames.json`、`events.log`、`counters.bin`、摘要和元数据。可用 `python tools/analysis/frame_capture.py read events.log` 离线查看。确认不再复用之后可清理对应的临时计数器和压缩包。
 
    分组范围是相邻的主机 present，异步录制可能跨提交。只统计有两端边界的区间，先查摘要的 `missing_gpu`、`missing_deps`、`draw_mismatches` 和计数器丢样。时长按 GPU 时间戳频率换算，同组取区间并集。`compute_by_hash_ms` 是各着色器的独立跨度，彼此可重叠。解压原始文件可继续用 `cnttl.py`、`pprofcs.py` 等工具。单进程单设备一份日志，避免环形槽复用和多进程时间戳混淆。
