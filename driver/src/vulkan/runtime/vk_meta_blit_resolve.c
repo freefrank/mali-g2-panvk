@@ -38,6 +38,7 @@ struct vk_meta_blit_key {
    VkResolveModeFlagBits resolve_mode;
    VkResolveModeFlagBits stencil_resolve_mode;
    bool stencil_as_discard;
+   bool single_layer_2d;
    VkFormat dst_format;
    VkImageAspectFlags aspects;
 };
@@ -227,23 +228,28 @@ build_blit_shader(const struct vk_meta_blit_key *key)
    nir_def *src_coord_xy = nir_ffma_weak(b, out_coord_xy, xy_scale, xy_off);
 
    nir_def *z_xform = nir_load_struct_field(b, push_deref, 1);
-   nir_def *z_off = nir_channel(b, z_xform, 0);
-   nir_def *z_scale = nir_channel(b, z_xform, 1);
+   nir_def *src_coord_z;
+   if (key->single_layer_2d) {
+      src_coord_z = nir_imm_float(b, 0.0f);
+   } else {
+      nir_def *z_off = nir_channel(b, z_xform, 0);
+      nir_def *z_scale = nir_channel(b, z_xform, 1);
 
-   nir_def *out_layer = nir_load_layer_id(b);
-   /* Add 0.5 to get center-pixel sampling. */
-   nir_def *out_coord_z = nir_fadd_imm(b, nir_u2f32(b, out_layer), 0.5);
-   nir_def *src_coord_z = nir_ffma_weak(b, out_coord_z, z_scale, z_off);
+      nir_def *out_layer = nir_load_layer_id(b);
+      /* Add 0.5 to get center-pixel sampling. */
+      nir_def *out_coord_z = nir_fadd_imm(b, nir_u2f32(b, out_layer), 0.5);
+      src_coord_z = nir_ffma_weak(b, out_coord_z, z_scale, z_off);
 
-   /* We use center-pixel coordinates for the transform calculation but
-    * texelFetch() will round the array index to the nearest integer.
-    * Subtract 0.5 to re-center on zero.  It's important that we add 0.5 and
-    * then subtract it back off again because, even if our source is a 2D
-    * array image, z_scale may still be -1.0.  If we don't add and subtract
-    * 0.5, we'll end up off by a pixel.
-    */
-   if (key->dim != GLSL_SAMPLER_DIM_3D)
-      src_coord_z = nir_fadd_imm(b, src_coord_z, -0.5);
+      /* We use center-pixel coordinates for the transform calculation but
+       * texelFetch() will round the array index to the nearest integer.
+       * Subtract 0.5 to re-center on zero.  It's important that we add 0.5 and
+       * then subtract it back off again because, even if our source is a 2D
+       * array image, z_scale may still be -1.0.  If we don't add and subtract
+       * 0.5, we'll end up off by a pixel.
+       */
+      if (key->dim != GLSL_SAMPLER_DIM_3D)
+         src_coord_z = nir_fadd_imm(b, src_coord_z, -0.5);
+   }
 
    nir_def *src_coord;
    if (key->dim == GLSL_SAMPLER_DIM_1D) {
@@ -812,6 +818,11 @@ vk_meta_blit_image(struct vk_command_buffer *cmd,
 
       dst_rect.layer = dst_z_layer[0];
       uint32_t dst_layer_count = dst_z_layer[1] - dst_z_layer[0];
+
+      key.single_layer_2d = key.dim == GLSL_SAMPLER_DIM_2D &&
+                            dst_image->image_type == VK_IMAGE_TYPE_2D &&
+                            src_subres.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT &&
+                            src_subres.layerCount == 1 && dst_layer_count == 1;
 
       do_blit(cmd, meta,
               src_image, src_format, src_image_layout, src_subres,
