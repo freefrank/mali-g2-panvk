@@ -14,7 +14,9 @@ COUNTERS = {
     "GPU_ACTIVE": 6, "ITER_COMP_ACTIVE": 34, "EXEC_CORE_ACTIVE": 412,
     "ITER_FRAG_ACTIVE": 50, "TILER_ACTIVE": 134, "TRIANGLES": 136,
     "POS_SHADER_WARPS": 151, "PRIMASSY_POS_SHADER_WAIT": 194,
+    "L2_EXT_READ_BEATS": 290, "L2_EXT_AR_STALL": 291,
     "EXEC_INSTR_FMA": 413, "EXEC_INSTR_CVT": 414, "EXEC_STARVE_ICACHE": 418,
+    "TEX_MSGI_NUM_FLITS": 421, "TEX_DFCH_CLK_STALLED": 422, "TEX_TFCH_CLK_STALLED": 423,
     "TEX_TFCH_STARVED_PENDING_DATA_FETCH": 424, "BEATS_RD_TEX": 444,
     "BEATS_RD_TEX_EXT": 445, "EXEC_MSG_STALLED_TEX": 498, "EXEC_MSG_STALLED_LSC": 502,
 }
@@ -99,8 +101,59 @@ def paired_runs(runs, baseline, end):
     return kept, comparisons
 
 
+def paired_metrics(runs, baseline, graphics):
+    """Pool retained pairs across fsrun_pair's case@N sessions."""
+    groups = defaultdict(list)
+    for i in range(0, len(runs), 2):
+        a, b = runs[i:i+2]
+        first = a["mode"]
+        if b["mode"] == baseline:
+            a, b = b, a
+        case = re.sub(r"@[1-9][0-9]*$", "", a["case"])
+        groups[case].append((first, a, b))
+
+    results = []
+    for case, pairs in sorted(groups.items()):
+        variants = {b["mode"] for _, a, b in pairs}
+        workloads = {(a["frames"], a["passes"], a["hash"]) for _, a, b in pairs}
+        if len(variants) != 1 or len(workloads) != 1:
+            raise ValueError(f"Different variants, outputs or workloads across sessions for {case}")
+        quiet = [(first, a, b) for first, a, b in pairs
+                 if not (a["totals"]["ITER_FRAG_ACTIVE"] or b["totals"]["ITER_FRAG_ACTIVE"])]
+        row = dict(case=case, baseline=baseline, variant=variants.pop(), pairs=len(pairs),
+                   metrics=metric_changes(pairs))
+        if not graphics:
+            row["no_fragment_pairs"] = len(quiet)
+            if 0 < len(quiet) < len(pairs):
+                row["no_fragment_metrics"] = metric_changes(quiet)
+        results.append(row)
+    return results
+
+
+def metric_changes(pairs):
+    metrics = {}
+    for key in ("submit_us", *COUNTERS):
+        changes = []
+        by_first = defaultdict(list)
+        for first, a, b in pairs:
+            x, y = ((r["submit_us"] if key == "submit_us" else r["totals"][key])
+                    for r in (a, b))
+            if x:
+                change = 100 * (y - x) / x
+                changes.append(change)
+                by_first[first].append(change)
+        if changes:
+            metrics[key] = dict(pairs=len(changes), lower=sum(d < 0 for d in changes),
+                                median_pct=round(statistics.median(changes), 2),
+                                by_first={m: round(statistics.median(ds), 2)
+                                          for m, ds in by_first.items()})
+    return metrics
+
+
 def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False,
-              window_totals=False):
+              window_totals=False, metrics=False):
+    if metrics and paired_baseline is None:
+        raise ValueError("--paired-metrics requires --paired-baseline")
     runs = windows(lines, skip, graphics)
     if window_totals:
         for run in runs:
@@ -154,6 +207,8 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False,
         row["per_pass" if graphics else "per_dispatch"] = counts
         results.append(row)
     summary["medians"] = results
+    if metrics:
+        summary["paired_metrics"] = paired_metrics(runs, paired_baseline, graphics)
     if window_totals:
         summary["windows"] = sorted(runs, key=lambda r: r["start"])
     return summary
@@ -168,6 +223,9 @@ def main():
     parser.add_argument("--skip", type=int, default=0, help="discard leading warmup runs")
     parser.add_argument("--paired-baseline", metavar="MODE",
                         help="pair successive runs per case, dropping pairs past counter end")
+    parser.add_argument("--paired-metrics", action="store_true",
+                        help="pool case@N sessions and report median paired percent changes "
+                             "and counts of lower values, excluding zero baselines per metric")
     parser.add_argument("--window-totals", action="store_true",
                         help="include 512 raw counter totals for each retained window in compact JSON")
     args = parser.parse_args()
@@ -176,7 +234,8 @@ def main():
     try:
         with args.log.open(encoding="utf-8") as log, args.counters.open("rb") as stream:
             summary = summarize(log, stream, args.skip, args.paired_baseline,
-                                graphics=args.graphics, window_totals=args.window_totals)
+                                graphics=args.graphics, window_totals=args.window_totals,
+                                metrics=args.paired_metrics)
             print(json.dumps(summary, indent=None if args.window_totals else 2))
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))

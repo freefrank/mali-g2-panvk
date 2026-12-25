@@ -114,6 +114,54 @@ class FsrunSummaryTest(unittest.TestCase):
         self.assertEqual([r["start"] for r in detailed.pop("windows")], [0, 10, 20, 30, 40, 60])
         self.assertEqual(detailed, result)
 
+    def test_metrics_pool_sessions_by_pair_not_by_run(self):
+        lines = (log("x@1 ref", 0, 10, us=100) + log("x@1 alt", 10, 20, us=80) +
+                 log("x@2 alt", 20, 30, us=30) + log("x@2 ref", 30, 40, us=20) +
+                 log("x@2 ref", 40, 50, us=4) + log("x@2 alt", 50, 60, us=1) +
+                 log("x@2 ref", 60, 70) + log("x@2 alt", 70, 90)).splitlines()
+        data = b"".join(sample(i * 10, value) for i, value in enumerate([30, 15, 12, 6, 0, 6, 6, 1]))
+        for detail in (False, True):
+            result = summarize(lines, io.BytesIO(data), paired_baseline="ref", metrics=True,
+                               window_totals=detail)
+            row, = result["paired_metrics"]
+            self.assertEqual((row["case"], row["variant"], row["pairs"]), ("x", "alt", 3))
+            self.assertEqual(row["metrics"]["submit_us"],
+                             dict(pairs=3, lower=2, median_pct=-20, by_first={"ref": -47.5, "alt": 50}))
+            self.assertEqual(row["metrics"]["ITER_COMP_ACTIVE"],
+                             dict(pairs=2, lower=1, median_pct=25, by_first={"ref": -50, "alt": 100}))
+            self.assertNotIn("GPU_ACTIVE", row["metrics"])
+            self.assertEqual(result["pairs"][1]["dropped_pairs"], 1)
+
+    def test_metrics_report_fragment_overlap_without_discarding_pairs(self):
+        text = (log("ref", 0, 10) + log("alt", 10, 20, us=15) +
+                log("alt", 20, 30, us=8) + log("ref", 30, 40))
+        rows = [[t, t + 10] + [0] * 512 for t in range(0, 40, 10)]
+        rows[1][50] = 1
+        data = b"".join(RECORD.pack(*r) for r in rows)
+        for graphics in (False, True):
+            lines = text.replace("rt=0", f"rt={int(graphics)}").splitlines()
+            result = summarize(lines, io.BytesIO(data), paired_baseline="ref",
+                               graphics=graphics, metrics=True)
+            row, = result["paired_metrics"]
+            self.assertEqual(row["metrics"]["submit_us"]["median_pct"], 15)
+            if graphics:
+                self.assertNotIn("no_fragment_pairs", row)
+            else:
+                self.assertEqual(row["no_fragment_pairs"], 1)
+                self.assertEqual(row["no_fragment_metrics"]["submit_us"]["median_pct"], -20)
+
+    def test_metrics_reject_mixed_sessions(self):
+        text = (log("x@1 ref", 0, 10) + log("x@1 alt", 10, 20) +
+                log("x@2 ref", 20, 30) + log("x@2 alt", 30, 40))
+        data = b"".join(sample(t, 1) for t in range(0, 40, 10))
+        with self.assertRaisesRegex(ValueError, "requires"):
+            summarize(text.splitlines(), io.BytesIO(data), metrics=True)
+        for change in [("x@2 alt", "x@2 other"), ("abc", "def"), ("frames=2", "frames=1")]:
+            first, second = text.split("x@2 ref")
+            mixed = first + "x@2 ref" + second.replace(*change)
+            with self.assertRaisesRegex(ValueError, "across sessions"):
+                summarize(mixed.splitlines(), io.BytesIO(data), paired_baseline="ref", metrics=True)
+
     def test_pairing_rejects_invalid_or_unusable_runs(self):
         a, b = log("0", 0, 10), log("1", 10, 20)
         data = sample(0, 1) + sample(10, 1)
