@@ -334,18 +334,18 @@ td_schedule(bi_block *block, struct sched_node **nodes, unsigned n, unsigned *us
    unsigned *nr_users = rzalloc_array(memctx, unsigned, n);
    unsigned **users = td_users(nodes, n, deps, nr_users, memctx);
 
-   bool *ready = rzalloc_array(memctx, bool, n);
+   BITSET_WORD *ready = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    for (unsigned i = 0; i < n; ++i)
-      ready[i] = deps[i] == 0;
+      if (!deps[i])
+         BITSET_SET(ready, i);
 
    struct sched_node **order = ralloc_array(memctx, struct sched_node *, n);
    td_count_uses(block, uses_left, false);
    for (unsigned k = 0; k < n; ++k) {
       signed best_delta = INT32_MAX;
       unsigned best = n;
-      for (unsigned i = 0; i < n; ++i) {
-         if (!ready[i])
-            continue;
+      unsigned i;
+      BITSET_FOREACH_SET(i, ready, n) {
          signed d = td_delta(nodes[i]->instr, uses_left, block->ssa_live_out);
          if (d < best_delta) {
             best_delta = d;
@@ -353,13 +353,13 @@ td_schedule(bi_block *block, struct sched_node **nodes, unsigned n, unsigned *us
          }
       }
       assert(best < n);
-      ready[best] = false;
+      BITSET_CLEAR(ready, best);
       order[k] = nodes[best];
       td_retire(nodes[best]->instr, uses_left);
       for (unsigned u = 0; u < nr_users[best]; ++u) {
          unsigned p = users[best][u];
          if (--deps[p] == 0)
-            ready[p] = true;
+            BITSET_SET(ready, p);
       }
    }
    return order;
@@ -638,7 +638,7 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
    unsigned *height = rzalloc_array(memctx, unsigned, n);
    unsigned *earliest = rzalloc_array(memctx, unsigned, n);
    unsigned *finish = rzalloc_array(memctx, unsigned, n);
-   bool *ready = rzalloc_array(memctx, bool, n);
+   BITSET_WORD *ready = rzalloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    struct sched_node **order = ralloc_array(memctx, struct sched_node *, n);
 
    /* Dependences point back in program order, so the users of a node come after it */
@@ -667,23 +667,23 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
    for (unsigned attempt = 0; attempt < tries; ++attempt) {
       const signed aim = room - (signed)(attempt * 3);
 
+      memset(ready, 0, BITSET_BYTES(n));
       for (unsigned i = 0; i < n; ++i) {
          deps_left[i] = deps[i];
-         ready[i] = deps[i] == 0;
+         if (!deps[i])
+            BITSET_SET(ready, i);
          earliest[i] = 0;
       }
       td_count_uses(block, uses_left, false);
       signed pressure = 0;
-      unsigned t = 0;
+      unsigned t = 0, new_time = 0;
 
       for (unsigned k = 0; k < n; ++k) {
          unsigned best = n, stall = n, tight = n;
          signed tight_delta = INT32_MAX;
 
-         for (unsigned i = 0; i < n; ++i) {
-            if (!ready[i])
-               continue;
-
+         unsigned i;
+         BITSET_FOREACH_SET(i, ready, n) {
             const signed d = td_delta(nodes[i]->instr, uses_left, block->ssa_live_out);
 
             if (d < tight_delta || (d == tight_delta && earliest[i] < earliest[tight])) {
@@ -708,25 +708,26 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
 
          t = MAX2(t, earliest[best]);
          const unsigned done = t + lat_of(nodes[best]->instr);
+         new_time = MAX2(new_time, done);
          t++;
 
-         ready[best] = false;
+         BITSET_CLEAR(ready, best);
          order[k] = nodes[best];
          pressure += td_delta(nodes[best]->instr, uses_left, block->ssa_live_out);
+         if (pressure > room)
+            break;
+
          td_retire(nodes[best]->instr, uses_left);
          for (unsigned u = 0; u < nr_users[best]; ++u) {
             unsigned p = users[best][u];
             earliest[p] = MAX2(earliest[p], done);
             if (--deps_left[p] == 0)
-               ready[p] = true;
+               BITSET_SET(ready, p);
          }
       }
 
-      const unsigned new_time = lat_measure(order, n, finish);
-      const signed new_max = td_max_pressure(block, order, n, uses_left);
-
       /* At least half a round trip, and no more registers than allowed */
-      if (new_time + LAT_MESSAGE / 2 <= old_time && new_max <= room) {
+      if (pressure <= room && new_time + LAT_MESSAGE / 2 <= old_time) {
          found = true;
          break;
       }
