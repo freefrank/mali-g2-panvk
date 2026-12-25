@@ -421,16 +421,15 @@ g2_track_image_hits2(struct panvk_device *dev, struct panvk_g2_view_cache *vc,
  * waited for everything before this command buffer yet. Buffers it reads are not listed. */
 static inline void
 g2_track_early(struct panvk_device *dev, struct panvk_g2_view_cache *vc, struct g2_track *t,
-               const struct panvk_descriptor_state *ds, const struct panvk_g2_mem_info *m,
+               const struct panvk_descriptor_state *ds, const struct panvk_shader_desc_info *desc,
                bool reads_images)
 {
+   const struct panvk_g2_mem_info *m = &desc->g2_mem;
    if (!m->valid || m->unknown_r) {
       t->early_all |= G2_EARLY_SHADER;
       return;
    }
-   t->early_w |= m->unknown_w;
-   for (uint32_t k = 0; k < m->count && !t->early_w; k++)
-      t->early_w = m->use[k].write;
+   t->early_w |= !desc->g2_no_buffer_writes;
    if (!reads_images || t->early_img.all)
       return;
    if (m->img_unknown || !dev->g2_views.ht) {
@@ -438,14 +437,19 @@ g2_track_early(struct panvk_device *dev, struct panvk_g2_view_cache *vc, struct 
       return;
    }
 
+   if (!m->img_count)
+      return;
+
    g2_track_views_begin(dev, vc);
    for (uint32_t k = 0; k < m->img_count; k++) {
       uint64_t lo, hi;
 
       if (g2_track_view(dev, vc, ds, m, k, &lo, &hi))
          g2_ranges_add(&t->early_img, lo, hi);
-      else
+      else {
          t->early_img.all = true;
+         return;
+      }
    }
 }
 

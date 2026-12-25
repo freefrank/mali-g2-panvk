@@ -6550,8 +6550,8 @@ g2_track_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_draw_info *dra
    /* The wait, if any, comes before the draw and is for everything still pending in need. */
    if (t->open & ~(cmdbuf->state.g2_lazy.mask[PANVK_SUBQUEUE_VERTEX_TILER] & need)) {
       g2_track_early(to_panvk_device(cmdbuf->vk.base.device), &cmdbuf->g2_view_cache, t,
-                     &cmdbuf->state.gfx.desc_state,
-                     &cmdbuf->state.gfx.vs.shader->desc_info.g2_mem, vs->info.reads_images);
+                     &cmdbuf->state.gfx.desc_state, &cmdbuf->state.gfx.vs.shader->desc_info,
+                     vs->info.reads_images);
       if (opts & 1024)
          g2_track_early_reads(cmdbuf, &d);
    }
