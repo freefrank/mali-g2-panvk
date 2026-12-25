@@ -314,6 +314,23 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    cmp second reference-s0b15.bin
    ```
 
+   **体积光与深度图（2.72 §109）。** 沿用 §55 的捕获、提交 197402 和命令缓冲 192919，改为派发 196970，重新导出到空的 `dr` 目录，`SPV` 指向原体积光模块。确认该模块始终读取数组第 0 层后才用 `--first-layer` 复制首层。两个 `--depth` 只提取 D32 深度面，`s0b8` 用线性、小于等于比较和不透明白色边界。
+
+   ```sh
+   python3 "$REPO/tools/analysis/gfxr_fsrun.py" dr/*_dr.json 196970 vol \
+     --depth s0b10 --depth s0b12 --first-layer s0b10
+   (
+     set -e
+     cd vol
+     . ./env.sh
+     export FSRUN_SHADOW_s0b8=1 FSRUN_ROBUST=1 FSRUN_PASSES=1
+     FSRUN_DUMP=actual "$FSRUN" /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so "$SPV" "$TARGET_W" "$TARGET_H" 1
+     cmp actual reference.bin
+   )
+   ```
+
+   平板计时用同一输入和原模块，设 `FSRUN_PASSES=55`、帧数 1。每个窗口重新初始化存储图，窗口内后续派发会读取前一次输出。核对原帧时只派发一次。
+
    **回读 SSBO（2.72 §62）。** 例如 `python3 "$REPO/tools/analysis/gfxr_fsrun.py" dr/*_dr.json 193058 case --buffer-output s0b9`。加载生成的 `env.sh` 后照上例运行。`FSRUN_OUTPUT=s0b9` 选择由文件初始化的 SSBO，派发后参考为 `reference.bin`，另设 `FSRUN_OUTPUT=s0b16` 可核对 `reference-s0b16.bin`。此模式拒绝别名缓冲区和混合存储图输出。若原采样图也带 STORAGE 用途，按绑定补 `FSRUN_TEX_STORAGE_b<N>=1`。
 
    脚本给前后内容有变化的 SSBO 自动设置重置。若原遮罩全零，换输入后要手动给计数器设 `FSRUN_RESET_s0b9=1`，在相邻提交之间恢复文件内容。`FSRUN_PASSES` 为正整数，默认 1。每批多次计算派发时，相邻派发间有写到读写的屏障，批内不重置。先核对累计写入不会越界，计时时区分每批提交加等待和每次派发计数。
@@ -571,6 +588,24 @@ cmp result.bin ref/1-0.raw
 ```sh
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
+
+**计算循环不变量（2.72 §109）。** 在仓库根目录指定新目录 `DIR`，执行 `python3 tools/fixtures/fsrun_loop_alu.py "$DIR" --steps 8` 生成并验证 30 个固定 8 次迭代的用例。将输出放入平板目录并将 `DIR` 指向该目录，`DRIVER` 指向 glibc 库。下例先比对两档的单次输出。
+
+```sh
+(
+  set -e
+  export FSRUN_GROUPS=1024x1 FSRUN_ROBUST=1 FSRUN_PASSES=1 MESA_SHADER_CACHE_DISABLE=true
+  export FSRUN_OUTPUT=s0b0 FSRUN_SSBO_s0b0="$DIR/zero.bin" FSRUN_UBO_s0b1="$DIR/params8.bin"
+  unset PAN_G2_GCM_VN
+  for i in iter0-20 iter5-20; do
+    PAN_G2_GCM_VN=4 FSRUN_DUMP="$i-old.bin" vulkan_fsrun "$DRIVER" "$DIR/$i.comp.spv" 256 256 1
+    FSRUN_DUMP="$i-new.bin" vulkan_fsrun "$DRIVER" "$DIR/$i.comp.spv" 256 256 1
+    cmp "$i-old.bin" "$i-new.bin"
+  done
+)
+```
+
+计时改用 `FSRUN_PASSES=380`，去掉 `FSRUN_DUMP`，按 §101 分 4 组交错 12 对。动态循环另用空目录生成，省略 `--steps`，分别换用 `params0.bin` 和 `params1.bin` 核对跳过循环和执行一次的结果。
 
 **方向滤波（2.72 §106）。** 在仓库根目录编译 [fsrun_directional_filter.comp](../fixtures/fsrun_directional_filter.comp)，默认 32 个抽头。横向、纵向、斜向分别用 `STEP/YSTEP` 为 `1/0`、`0/1`、`9/2`。下例用 §55 捕获的 `im14`，可换成同样紧排的 640×368 RGBA16F 纹理。
 
