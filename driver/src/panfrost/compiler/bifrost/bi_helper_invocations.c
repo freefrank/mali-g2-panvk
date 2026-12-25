@@ -42,9 +42,12 @@
  */
 
 static bool
-bi_has_skip_bit(enum bi_opcode op)
+bi_has_skip_bit(enum bi_opcode op, unsigned arch)
 {
    switch (op) {
+   case BI_OPCODE_TEX_FETCH:
+   case BI_OPCODE_TEX_GATHER:
+      return arch == 15;
    case BI_OPCODE_TEX_SINGLE:
    case BI_OPCODE_TEXC:
    case BI_OPCODE_TEXC_DUAL:
@@ -277,7 +280,7 @@ bi_analyze_helper_requirements(bi_context *ctx)
    /* Set the execute bits */
 
    bi_foreach_instr_global(ctx, I) {
-      if (!bi_has_skip_bit(I->op))
+      if (!bi_has_skip_bit(I->op, ctx->arch))
          continue;
 
       bool exec = false;
