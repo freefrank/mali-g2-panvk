@@ -5959,18 +5959,20 @@ g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *
 }
 
 static bool
-g2_compute_gcm_better(const struct valhall_stats *orig, const struct valhall_stats *alt)
+g2_compute_gcm_better(const struct valhall_stats *orig, const struct valhall_stats *alt,
+                      bool loop_hoist)
 {
-   return alt->instrs < orig->instrs && alt->code_size <= orig->code_size &&
+   return (loop_hoist ? alt->instrs <= orig->instrs : alt->instrs < orig->instrs) &&
+          alt->code_size <= orig->code_size &&
           alt->cycles <= orig->cycles && alt->ls <= orig->ls && alt->t <= orig->t &&
-          (alt->ls < orig->ls || alt->t < orig->t);
+          (loop_hoist || alt->ls < orig->ls || alt->t < orig->t);
 }
 
 /* gcm_nir: the same shader with value numbering turned on in global code
  * motion, or NULL. Merging equal values from sibling blocks makes them live across more of the
  * shader, which on some shaders costs a register step or new spills. */
 void
-bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir,
+bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
                        const struct pan_compile_inputs *inputs,
                        struct util_dynarray *binary, struct pan_shader_info *info,
                        enum bi_idvs_mode idvs)
@@ -6241,7 +6243,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir,
       if (!other->g2_lcra_gave_up && !other->spills && !other->fills &&
           other->info.work_reg_count <= ctx->info.work_reg_count &&
           other->info.tls_size <= ctx->info.tls_size && alt.size <= binary->size &&
-          g2_compute_gcm_better(&orig.stats.valhall, &stats->valhall)) {
+          g2_compute_gcm_better(&orig.stats.valhall, &stats->valhall, loop_hoist)) {
          ralloc_free(ctx);
          ctx = other;
          nir = gcm_nir;
@@ -6338,7 +6340,7 @@ bi_compile_variant(nir_shader *nir,
                    struct util_dynarray *binary, struct pan_shader_info *info,
                    enum bi_idvs_mode idvs)
 {
-   bi_compile_variant_gcm(nir, NULL, inputs, binary, info, idvs);
+   bi_compile_variant_gcm(nir, NULL, false, inputs, binary, info, idvs);
 }
 
 /* Find all predecessors of b that are dominated by b. */

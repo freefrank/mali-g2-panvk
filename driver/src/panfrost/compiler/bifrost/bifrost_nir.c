@@ -3012,6 +3012,39 @@ bi_try_compute_gcm(nir_shader *nir, unsigned arch, unsigned gcm_vn)
    return false;
 }
 
+static unsigned
+bi_single_loop_alu(nir_shader *nir, bool check_trip_count)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_loop *loop = NULL;
+   nir_foreach_block(block, impl) {
+      nir_loop *next = nir_block_get_following_loop(block);
+      if (next) {
+         if (loop)
+            return 0;
+         loop = next;
+      }
+   }
+   if (!loop)
+      return 0;
+
+   unsigned alu = 0;
+   nir_foreach_block_in_cf_node(block, &loop->cf_node) {
+      nir_foreach_instr(instr, block)
+         alu += instr->type == nir_instr_type_alu;
+   }
+   if (check_trip_count) {
+      if (alu < 100)
+         return 0;
+      nir_metadata_require(impl, nir_metadata_loop_analysis,
+                           nir->options->force_indirect_unrolling,
+                           nir->options->force_indirect_unrolling_sampler);
+      if (!loop->info || !loop->info->exact_trip_count_known || loop->info->max_trip_count < 4)
+         return 0;
+   }
+   return alu;
+}
+
 void
 bifrost_compile_shader_nir(nir_shader *nir,
                            const struct pan_compile_inputs *inputs,
@@ -3063,10 +3096,18 @@ bifrost_compile_shader_nir(nir_shader *nir,
    const bool is_fs = nir->info.stage == MESA_SHADER_FRAGMENT;
    const bool force_vn = gcm_vn & (is_fs ? 1 : 2);
    nir_shader *gcm_nir = NULL;
+   bool loop_hoist = false;
 
-   if (!force_vn && ((is_fs && (gcm_vn & 4)) || bi_try_compute_gcm(nir, arch, gcm_vn)) &&
-       !inputs->is_blend && !bi_use_kraid(nir, arch))
-      gcm_nir = nir_shader_clone(NULL, nir);
+   if (!force_vn && !inputs->is_blend && !bi_use_kraid(nir, arch)) {
+      if ((is_fs && (gcm_vn & 4)) || bi_try_compute_gcm(nir, arch, gcm_vn)) {
+         gcm_nir = nir_shader_clone(NULL, nir);
+      } else if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE &&
+                 (gcm_vn & BITFIELD_BIT(7)) && !nir->info.internal &&
+                 !nir->info.uses_control_barrier && bi_single_loop_alu(nir, true)) {
+         loop_hoist = true;
+         gcm_nir = nir_shader_clone(NULL, nir);
+      }
+   }
 
    bi_optimize_late_gcm(nir, arch, force_vn);
 
@@ -3082,14 +3123,29 @@ bifrost_compile_shader_nir(nir_shader *nir,
    bi_scalarize_consts_and_phis(nir, arch);
 
    if (gcm_nir) {
-      bi_optimize_late_gcm(gcm_nir, arch, true);
+      if (loop_hoist) {
+         const nir_shader_compiler_options *saved = gcm_nir->options;
+         nir_shader_compiler_options options = *saved;
+         options.max_gcm_loop_pressure = 3 * BI_MAX_REGS;
+         gcm_nir->options = &options;
+         bi_optimize_late_gcm(gcm_nir, arch, false);
+         gcm_nir->options = saved;
+      } else {
+         bi_optimize_late_gcm(gcm_nir, arch, true);
+      }
       if (tex_dual)
          NIR_PASS(_, gcm_nir, pan_nir_g2_fuse_tex_dual);
       bi_scalarize_consts_and_phis(gcm_nir, arch);
 
       unsigned orig = bi_count_nir_instrs(nir);
       unsigned alt = bi_count_nir_instrs(gcm_nir);
-      if (is_fs ? alt * 20 > orig * 19 : alt >= orig) {
+      bool discard = is_fs ? alt * 20 > orig * 19 : alt >= orig;
+      if (loop_hoist) {
+         unsigned before = bi_single_loop_alu(nir, false);
+         unsigned after = bi_single_loop_alu(gcm_nir, false);
+         discard = !after || after + 8 > before || alt > orig;
+      }
+      if (discard) {
          ralloc_free(gcm_nir);
          gcm_nir = NULL;
       }
@@ -3129,7 +3185,7 @@ bifrost_compile_shader_nir(nir_shader *nir,
          bi_compile_variant(nir, inputs, binary, info, BI_IDVS_VARYING);
       }
    } else {
-      bi_compile_variant_gcm(nir, gcm_nir, inputs, binary, info, BI_IDVS_NONE);
+      bi_compile_variant_gcm(nir, gcm_nir, loop_hoist, inputs, binary, info, BI_IDVS_NONE);
    }
 
    /* Based on the provided info, dump the binary/-ies. */
