@@ -16,7 +16,12 @@ def slugs(path):
     for line in path.read_text(encoding='utf-8').splitlines():
         if line.startswith('```'):
             fence = not fence
-        if fence or not line.startswith('#'):
+        if fence:
+            continue
+        anchor = re.fullmatch(r"""\s*<a\s+(?:id|name)=(["'])([^"']+)\1></a>\s*""", line)
+        if anchor:
+            out.add(anchor[2])
+        if not line.startswith('#'):
             continue
         t = line.lstrip('#').strip().lower()
         t = re.sub(r'[^\w\- ]', '', t).replace(' ', '-')
