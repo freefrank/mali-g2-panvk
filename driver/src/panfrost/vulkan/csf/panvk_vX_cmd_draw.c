@@ -579,6 +579,7 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_pass_prof, "PANVK_G2_PASS_PROF", 0)
 #define PPROF_SLOTS 32768
 #define PPROF_DUMP 24576
 #define PPROF_DRAWS 2048
+#define PPROF_COVERAGE 65536
 
 enum { PPROF_FRAG_BEGIN, PPROF_FRAG_END, PPROF_VT_BEGIN, PPROF_VT_END, PPROF_TS_COUNT };
 
@@ -594,6 +595,8 @@ struct g2_pprof {
    /* PANVK_G2_PASS_PROF=2: the last draws, for g2_pprof_dump_draws(). 3 also makes every draw wait
     * for the vertex work before it and stores the time and the arguments of the draw before. */
    struct panvk_priv_bo *draw_bo;
+   struct panvk_priv_bo *coverage_bo;
+   uint32_t next_coverage, dumped_coverage;
    uint32_t next_draw;
    struct {
       uint32_t slot, hash, bytes, instrs, ls, attribs, flags;
@@ -680,6 +683,12 @@ panvk_per_arch(device_init_pprof)(struct panvk_device *dev)
    if (debug_get_option_g2_pass_prof() == 3)
       panvk_priv_bo_create(dev, PPROF_DRAWS * sizeof(struct g2_pprof_draw_gpu), 0,
                            VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &prof->draw_bo);
+   if (panvk_g2_profile_pid && debug_get_option_g2_pass_prof() == 4) {
+      const size_t size = PPROF_COVERAGE * sizeof(uint64_t);
+      if (panvk_priv_bo_create(dev, size, 0, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE,
+                               &prof->coverage_bo) == VK_SUCCESS)
+         memset(prof->coverage_bo->addr.host, 0, size);
+   }
    prof->last_ns = os_time_get_nano();
    dev->g2_pprof = prof;
    panvk_g2_cpu_marks = true;
@@ -693,6 +702,7 @@ panvk_per_arch(device_finish_pprof)(struct panvk_device *dev)
       return;
    panvk_priv_bo_unref(dev->g2_pprof->bo);
    panvk_priv_bo_unref(dev->g2_pprof->draw_bo);
+   panvk_priv_bo_unref(dev->g2_pprof->coverage_bo);
    vk_free(&dev->vk.alloc, dev->g2_pprof);
    dev->g2_pprof = NULL;
 }
@@ -735,6 +745,21 @@ panvk_per_arch(g2_pprof_dump)(const struct panvk_device *dev)
       }
    }
    panvk_g2_trace_block(text, length);
+   if (prof->coverage_bo) {
+      const uint64_t *samples = prof->coverage_bo->addr.host;
+      const uint32_t stop = MIN2(p_atomic_read(&prof->next_coverage), PPROF_COVERAGE);
+      length = 0;
+      for (uint32_t i = prof->dumped_coverage; i < stop; i++) {
+         length += snprintf(text + length, sizeof(text) - length,
+                            " coverage %u %" PRIu64 "\n", i + 1, p_atomic_read(&samples[i]));
+         if (length > (int)sizeof(text) - 64) {
+            panvk_g2_trace_block(text, length);
+            length = 0;
+         }
+      }
+      panvk_g2_trace_block(text, length);
+      prof->dumped_coverage = stop;
+   }
    if (!panvk_g2_profile_pid && debug_get_option_g2_pass_prof() >= 2)
       g2_pprof_dump_draws(prof);
    panvk_g2_cpu_mark_dump();
@@ -775,15 +800,16 @@ g2_pprof_stamp(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b, unsigned w
 
 /* PANVK_G2_PASS_PROF=2 and 3. Flags: 1 stores memory, 2 stores a position only, 4 the shaded varyings
  * come with the vertices. */
-static void
+static uint64_t
 g2_pprof_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant *vs,
               const struct panvk_shader_variant *fs, const struct panvk_draw_info *draw)
 {
    const struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct g2_pprof *prof = dev->g2_pprof;
    if (likely(!prof) || !panvk_g2_recording() || debug_get_option_g2_pass_prof() < 2)
-      return;
+      return 0;
 
+   uint64_t sample_addr = 0;
    const uint32_t i = (p_atomic_inc_return(&prof->next_draw) - 1) % PPROF_DRAWS;
    __typeof__(prof->draw[0]) *d = &prof->draw[i];
    d->slot = g2_pprof_slot(cmdbuf);
@@ -796,15 +822,32 @@ g2_pprof_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant
               cmdbuf->state.g2_idvs_early_hw << 2;
    d->draw = *draw;
    if (panvk_g2_profile_pid) {
+      char suffix[32] = {0};
+      if (debug_get_option_g2_pass_prof() == 4) {
+         uint32_t id = 0;
+         if (prof->coverage_bo && !dev->g2_fsprof &&
+             cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+             cmdbuf->state.gfx.occlusion_query.mode == MALI_OCCLUSION_MODE_DISABLED &&
+             !cmdbuf->state.gfx.occlusion_query.syncobj &&
+             !cmdbuf->state.gfx.poly.last &&
+             p_atomic_read(&prof->next_coverage) < PPROF_COVERAGE) {
+            const uint32_t n = p_atomic_inc_return(&prof->next_coverage);
+            if (n <= PPROF_COVERAGE) {
+               id = n;
+               sample_addr = prof->coverage_bo->addr.dev + (n - 1) * sizeof(uint64_t);
+            }
+         }
+         snprintf(suffix, sizeof(suffix), " sample=%u", id);
+      }
       const uint32_t hash = fs && fs->bin_ptr ? _mesa_hash_data(fs->bin_ptr, fs->bin_size) : 0;
       panvk_g2_trace("draw slot=%u vs=%08x bytes=%u flags=%u indirect=%u count=%u instances=%u "
-                     "fs=%08x fbytes=%u fregs=%u ftls=%u finstrs=%u ftex=%u",
+                     "fs=%08x fbytes=%u fregs=%u ftls=%u finstrs=%u ftex=%u%s",
                      d->slot, d->hash, d->bytes, d->flags, !!draw->indirect.buffer_dev_addr,
                      draw->indirect.buffer_dev_addr ? draw->indirect.draw_count : draw->vertex.count,
                      draw->indirect.buffer_dev_addr ? 0 : draw->instance.count, hash,
                      fs ? fs->bin_size : 0, fs ? fs->info.work_reg_count : 0,
                      fs ? fs->info.tls_size : 0, fs ? fs->info.stats.valhall.instrs : 0,
-                     fs ? (unsigned)fs->info.stats.valhall.t : 0);
+                     fs ? (unsigned)fs->info.stats.valhall.t : 0, suffix);
    }
 
    if (prof->draw_bo) {
@@ -820,6 +863,7 @@ g2_pprof_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_variant
       now.signal_slot = SB_ID(DEFERRED_SYNC);
       cs_store_state(b, addr, 0, MALI_CS_STATE_TIMESTAMP, now);
    }
+   return sample_addr;
 }
 
 /* The fragment job of the slot is recorded. */
@@ -5231,7 +5275,7 @@ g2_skip_unused_attachments(struct panvk_cmd_buffer *cmdbuf, struct g2_unused_att
 
 static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf,
-             const struct panvk_draw_info *draw)
+             const struct panvk_draw_info *draw, uint64_t sample_addr)
 {
 #if PAN_ARCH == 15
    {
@@ -5421,8 +5465,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
       struct g2_fsprof *prof =
          to_panvk_device(cmdbuf->vk.base.device)->g2_fsprof;
       const bool profile_draw = prof && occlusion_mode == MALI_OCCLUSION_MODE_DISABLED;
-      if (profile_draw)
+      if (profile_draw || sample_addr)
          occlusion_mode = MALI_OCCLUSION_MODE_COUNTER;
+      if (sample_addr)
+         cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
 #endif
       prepare_dcd(cmdbuf, fs, occlusion_mode, &earlyzs);
 
@@ -5435,7 +5481,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
          return result;
 
 #if PAN_ARCH == 15
-      if (prof) {
+      if (sample_addr) {
+         cs_move64_to(b, cs_sr_reg64(b, IDVS, OQ), sample_addr);
+         cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
+      } else if (prof) {
          const uint64_t addr = profile_draw ? g2_fsprof_slot(prof, fs, draw)
                                            : cmdbuf->state.gfx.occlusion_query.ptr;
          cs_move64_to(b, cs_sr_reg64(b, IDVS, OQ), addr);
@@ -6828,6 +6877,7 @@ g2_draw_probes_enabled(void)
 static void
 panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 {
+   uint64_t sample_addr = 0;
    const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
    const bool gs = cmdbuf->state.gfx.poly.last != NULL;
    VkResult result;
@@ -6989,7 +7039,7 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       if (unlikely(panvk_g2_diagnostics)) {
          panvk_g2_rec_stat(PANVK_G2_REC_DRAW);
          cmdbuf->state.g2_pprof.draws++;
-         g2_pprof_draw(cmdbuf, vs, fs_var, &draw);
+         sample_addr = g2_pprof_draw(cmdbuf, vs, fs_var, &draw);
          if (fs_var && fs_var->info.fs.g2_no_atest) {
             panvk_g2_rec_stat(PANVK_G2_REC_NOATEST);
             if (cmdbuf->vk.dynamic_graphics_state.ms.alpha_to_coverage_enable)
@@ -7071,7 +7121,7 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       patch_vs_attribs(cmdbuf, &draw, PANVK_SUBQUEUE_VERTEX_TILER);
    }
 
-   result = prepare_draw(cmdbuf, &draw);
+   result = prepare_draw(cmdbuf, &draw, sample_addr);
    if (result != VK_SUCCESS)
       return;
 

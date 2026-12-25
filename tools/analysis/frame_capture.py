@@ -152,6 +152,8 @@ def counter_profile(gpu, shaders, freq, counters, fragments=None):
 
 def analyze(text, pid=None, *, counters=None, profile=None):
     gpu = {"pprof": {}, "pprofcs": {}}
+    coverage = {}
+    sample_ids = set()
     shaders = {}
     shapes = {}
     fragments = {}
@@ -160,6 +162,15 @@ def analyze(text, pid=None, *, counters=None, profile=None):
     processes = set()
     frequencies = set()
     for line in text.splitlines():
+        if line.startswith(" coverage "):
+            m = re.fullmatch(r" coverage (\d+) (\d+)", line)
+            if not m or not 1 <= int(m[1]) <= 65536:
+                raise ValueError("Malformed coverage record")
+            idx = int(m[1])
+            if idx in coverage:
+                raise ValueError(f"Repeated coverage ID {idx}")
+            coverage[idx] = int(m[2])
+            continue
         if line.startswith((" pprof ", " pprofcs ")):
             words = line.split()
             kind = words[0]
@@ -183,6 +194,15 @@ def analyze(text, pid=None, *, counters=None, profile=None):
         if not m:
             continue
         process, stamp, message = m.groups()
+        if message.startswith("draw ") and " sample=" in message:
+            m = re.search(r" sample=(\d+)$", message)
+            if not m or int(m[1]) > 65536:
+                raise ValueError("Malformed draw sample ID")
+            if idx := int(m[1]):
+                processes.add(int(process))
+                if idx in sample_ids:
+                    raise ValueError(f"Repeated draw sample ID {idx}")
+                sample_ids.add(idx)
         if match := re.match(r"pprof(?:cs)? begin freq=(\d+)", message):
             frequencies.add(int(match[1]))
             processes.add(int(process))
@@ -225,9 +245,15 @@ def analyze(text, pid=None, *, counters=None, profile=None):
                 continue
             tagged = True
             if m := re.fullmatch(r"draw slot=(\d+) vs=([0-9a-f]{8}) .* fs=([0-9a-f]{8}) "
-                                 r"fbytes=(\d+) fregs=(\d+) ftls=(\d+) finstrs=(\d+) ftex=(\d+)", e):
-                slot, vs, fs, *stats = m.groups()
-                by_slot[int(slot)].append((vs, fs, *map(int, stats)))
+                                 r"fbytes=(\d+) fregs=(\d+) ftls=(\d+) finstrs=(\d+) ftex=(\d+)"
+                                 r"(?: sample=(\d+))?", e):
+                slot, vs, fs, *stats, sample = m.groups()
+                size, regs, tls, ins, tex = map(int, stats)
+                draw = dict(vs=vs, fs=fs if size else None, bytes=size, registers=regs,
+                            tls=tls, instructions=ins, texture=tex)
+                if sample is not None:
+                    draw.update(sample_id=int(sample), passed_samples=coverage.get(int(sample)))
+                by_slot[int(slot)].append(draw)
         for position, (slot, count) in enumerate(zip(jobs, draws), 1):
             idx = slots.get(slot)
             if idx is None:
@@ -237,13 +263,17 @@ def analyze(text, pid=None, *, counters=None, profile=None):
             records = by_slot.get(slot, [])
             if tagged and len(records) != count:
                 continue
-            hashes = tuple(sorted({row[1] for row in records if row[2]})) if records else None
+            # A completed tiler alone doesn't establish that the fragment
+            # counter has been written. Keep the ID, but discard the value.
+            start, end = gpu["pprof"][idx][:2]
+            if not 0 < start <= end:
+                for draw in records:
+                    if "sample_id" in draw:
+                        draw["passed_samples"] = None
+            hashes = tuple(sorted({row["fs"] for row in records if row["fs"]})) if records else None
             fragments[idx] = (f["seq"], (position, count, hashes))
             if records:
-                f.setdefault("fragment_draws", {})[slot] = [
-                    dict(vs=v, fs=h if size else None, bytes=size, registers=regs, tls=tls,
-                         instructions=ins, texture=tex)
-                    for v, h, size, regs, tls, ins, tex in records]
+                f.setdefault("fragment_draws", {})[slot] = records
         kinds = collections.Counter(e.split()[0] for e in events if e)
         intervals = collections.defaultdict(list)
         by_shader = collections.defaultdict(list)
@@ -318,6 +348,58 @@ COUNTERS = dict(GPU_ACTIVE=6, ITER_COMP_ACTIVE=34, ITER_FRAG_ACTIVE=50,
                 EXEC_MSG_STALLED_TEX=498, EXEC_MSG_STALLED_LSC=502)
 
 
+def fragment_coverage(frames):
+    """Rank passing samples, affected by depth tests and MSAA, not shader time."""
+    totals = collections.Counter()
+    excluded = collections.Counter()
+    stats = {}
+    counts = collections.Counter()
+    intervals = 0
+    for f in frames:
+        by_slot = f.get("fragment_draws", {})
+        if f["draws"] != f["expected_draws"] or sum(map(len, by_slot.values())) != f["draws"]:
+            continue
+        intervals += 1
+        # Absent groups count as zero. If even one draw of a group lacks a
+        # measurement, exclude its entire interval, including partial sums.
+        partial = collections.Counter()
+        missing = set()
+        for position, slot in enumerate(f["job_slots"], 1):
+            for draw in by_slot.get(slot, by_slot.get(str(slot), [])):
+                key = position, draw["fs"]
+                if draw.get("passed_samples") is None:
+                    if "sample_id" not in draw:
+                        counts["untagged"] += 1
+                    elif not draw["sample_id"]:
+                        counts["unavailable"] += 1
+                    else:
+                        counts["missing"] += 1
+                    missing.add(key)
+                    continue
+                counts["measured"] += 1
+                if draw["fs"] is not None:
+                    stats[key] = draw["instructions"], draw["texture"]
+                    partial[key] += draw["passed_samples"]
+        for key in missing:
+            del partial[key]
+        excluded.update(missing)
+        totals.update(partial)
+    if not (counts["measured"] or counts["missing"] or counts["unavailable"]):
+        return None
+    rows = []
+    for key, samples in totals.items():
+        n = intervals - excluded[key]
+        instructions, texture = stats[key]
+        rows.append(dict(position=key[0], fs=key[1], measured_intervals=n,
+                         mean_passed_samples=round(samples / n, 2),
+                         instructions=instructions, texture=texture))
+    rows.sort(key=lambda r: -r["mean_passed_samples"])
+    return dict(intervals=intervals, excluded_intervals=len(frames) - intervals,
+                measured_draws=counts["measured"], missing_draws=counts["missing"],
+                unavailable_draws=counts["unavailable"], untagged_draws=counts["untagged"],
+                top=rows[:16])
+
+
 def summarize(frames, counters):
     if not counters or len(counters) % (514 * 8):
         raise ValueError("Invalid counter stream")
@@ -374,6 +456,8 @@ def summarize(frames, counters):
                     for (local, grid, indirect, precompiled), count in shape_counts.most_common(3)])
     wls = [f["wls_wait_bytes"] for f in frames if f.get("wls_wait_bytes")]
     extra = {}
+    if coverage := fragment_coverage(frames):
+        extra["fragment_coverage"] = coverage
     if wls:
         extra["wls_waits"] = dict(intervals=len(wls), count=sum(map(len, wls)),
                                   max_per_interval=max(map(len, wls)),

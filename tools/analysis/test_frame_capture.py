@@ -41,6 +41,63 @@ class ComputeSummaryTests(unittest.TestCase):
         self.assertEqual(group["jobs"][0]["shaders"], ("deadbeef",))
         self.assertEqual((group["samples"], group["tex_per_kcycle"]), (9, 70))
 
+    def test_coverage_join_after_final_boundary_and_unknowns(self):
+        tag = "fs=deadbeef fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3"
+        frame, profile = self.fragments(
+            [tag + suffix for suffix in (" sample=1", " sample=65536", " sample=0", " sample=2", "")],
+            " coverage 2 0\n coverage 1 91\n")
+        draws = [records[0] for records in frame["fragment_draws"].values()]
+        self.assertEqual([d.get("sample_id") for d in draws], [1, 65536, 0, 2, None])
+        self.assertEqual([d.get("passed_samples") for d in draws], [91, None, None, 0, None])
+        self.assertNotIn("passed_samples", draws[-1])
+        self.assertEqual(len(profile["fragment_groups"][0]["jobs"]), 5)
+        summary = summarize([frame], struct.pack("<514Q", 0, 1, *([0]*512)))
+        c = summary["fragment_coverage"]
+        self.assertEqual((c["measured_draws"], c["missing_draws"], c["unavailable_draws"],
+                          c["untagged_draws"]), (2, 1, 1, 1))
+        self.assertEqual([(r["position"], r["mean_passed_samples"]) for r in c["top"]],
+                         [(1, 91), (4, 0)])
+        self.assertEqual((c["top"][0]["instructions"], c["top"][0]["texture"]), (12, 3))
+
+    def test_coverage_groups_exclude_partial_measurements(self):
+        log = event(1, "frame_boundary 1")
+        for slot, ids in enumerate(((1, 2), (3, 4), (), (5,)), 1):
+            for i in ids:
+                log += event(slot, f"draw slot={slot} vs=01234567 bytes=128 fs=deadbeef "
+                                   f"fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3 sample={i}")
+            log += event(slot, f"pprofjob slot={slot} draws={2 if slot == 4 else len(ids)}")
+            log += f" pprof {slot} 32x16 t256 rt1 d1 p1 1 2 0 0\n"
+            log += event(slot+1, f"frame_boundary {slot+1}")
+        log += " coverage 1 40\n coverage 2 30\n coverage 3 500\n coverage 5 900\n"
+        c = self.summary(log)["fragment_coverage"]
+        self.assertEqual((c["intervals"], c["excluded_intervals"]), (3, 1))
+        row, = c["top"]
+        self.assertEqual((row["position"], row["fs"]), (1, "deadbeef"))
+        self.assertEqual((row["measured_intervals"], row["mean_passed_samples"]), (2, 35))
+
+    def test_incomplete_fragment_work_is_not_zero_coverage(self):
+        log = (event(1, "frame_boundary 1") +
+               event(1, "draw slot=1 vs=01234567 bytes=128 fs=deadbeef "
+                     "fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3 sample=1") +
+               event(1, "pprofjob slot=1 draws=1") + event(2, "frame_boundary 2") +
+               " pprof 1 32x16 t256 rt1 d1 p1 3 0 1 2\n coverage 1 0\n")
+        coverage = self.summary(log)["fragment_coverage"]
+        self.assertEqual(coverage["missing_draws"], 1)
+        self.assertEqual(coverage["top"], [])
+
+    def test_coverage_ids_are_unique_and_bounded(self):
+        tag = "fs=deadbeef fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3"
+        with self.assertRaisesRegex(ValueError, "Repeated draw sample"):
+            self.fragments([tag + " sample=1"] * 2)
+        with self.assertRaisesRegex(ValueError, "Repeated coverage"):
+            self.fragments([tag], " coverage 1 4\n coverage 1 5\n")
+        with self.assertRaisesRegex(ValueError, "Malformed draw sample"):
+            self.fragments([tag + " sample=65537"])
+        for bad in ("0 3", "65537 5", "3 -1", "1"):
+            with self.assertRaisesRegex(ValueError, "Malformed coverage"):
+                self.fragments([tag], f" coverage {bad}\n")
+        self.fragments([tag + " sample=0"] * 2)
+
     def test_legacy_and_incomplete_fragment_identities(self):
         frame, profile = self.fragments([""])
         self.assertNotIn("fragment_draws", frame)
