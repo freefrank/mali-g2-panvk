@@ -487,6 +487,11 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
   计时只跑 `0.spv 1024 768 160`，设 `FSRUN_WINDOW=1 FSRUN_PASSES=4 FSRUN_TEX_SIZE=256x256`，新旧交错配成 6 对。每行 `FSRUN_WINDOW` 前加 `guard old` 或 `guard new`，保留对应的 `FSRUN_RESULT`。用 `python3 fsrun_summary.py runs.log perf.bin --graphics --paired-baseline old` 汇总同期 `counter_timeline` 计数。每帧的提交加等待时间和每个 pass 的计数分开看。
 - **纹理读取与寄存器压力（2.72 §88）**。在仓库根目录执行 `glslangValidator -V -DSTRIDE=3 -DLIVE=15 -DSECOND=3 -DCHANNELS=wxyz tools/fixtures/fsrun_tex_pressure.frag -o p3-15.spv`。文件名 `pA-B` 对应上述四个宏取值 `A B 3 wxyz`，`qA-B-C` 取 `A B C wxyz`，`wA-B-C` 取 `A B C xyzx`。按此生成 `p1-14 p3-15 p9-15 q1-13-7 q3-14-5 q5-12-2 w3-12-1`。沿用上面的比图命令，把循环列表换成这七个名称，取消 `FSRUN_TEX_MODE_b1`，设 `FSRUN_TEX_SIZE=256x256`。只对 `p3-15 q3-14-5 w3-12-1` 分别测 `640 384 80`（3 个 pass）和 `1024 768 140`（4 个 pass），各交错 6 对，汇总时将 `guard` 换成对应名称。
+- **辅助片元的纹理读取（2.72 §94）**。在仓库根目录用 `glslangValidator -V tools/fixtures/fsrun_helpers.vert -o grid.spv` 编译网格，再用 `glslangValidator -V tools/fixtures/fsrun_helpers.frag -o fetch.spv` 编译片元。片元默认 fetch，加 `-DGATHER` 切换到 gather。两种操作分别测试默认、`-DDERIVATIVE`、`-DIMPLICIT_LOD`，各存为不同文件。默认只有第一次读取参与导数，后两种让四次读取均参与导数或隐式 LOD。
+
+  设 `FSRUN_ROBUST=1 FSRUN_TEX_SIZE=256x256 FSRUN_VS=grid.spv FSRUN_VERTICES=196608`，渲染 512×256。去掉 `FSRUN_VS` 和 `FSRUN_VERTICES` 即为全屏三角形对照。测分散读取时给默认 fetch 和 gather 各加 `-DSCATTER`，设 `FSRUN_TEX_SIZE=1024x1024`，目标用 1024×512 或 1536×768。先以 1 帧回读比图，再设 `FSRUN_PASSES=4` 按 §90、§93 配对汇总。
+
+  与 llvmpipe 逐字节对照时，给 6 个非 SCATTER 网格用例提供同一份 256×256、逐行紧排的 RGBA16F 纹理。像素 `(x,y)` 取 `(x/256, y/256, ((x*y+17)%256)/256, ((x^y)%128)/128)`，其中 `^` 为按位异或，除法用浮点。两侧均设 `FSRUN_NEAREST_s0b0=1 FSRUN_TEX_FILE_s0b0=dyadic.bin`。
 - **绘制录制计时（2.72 §78）**。用片元 SPIR-V，关闭驱动录制线程。`FSRUN_RECORD=1` 只计每个 pass 的 `vkCmdDraw` 循环消耗的调用线程 CPU 时间，录完即退出，不提交这些绘制。平板 glibc 示例中，`$ld` 和 `$L` 分别是加载器和库目录。
 
   ```sh

@@ -844,3 +844,11 @@ Policy marker: biblioklept
    - Resilio `shots/result489.tgz`、`shots/step489.tgz` 各 26650、12659 个采样点，均零丢失。解包在 `tools/work/tg/` 下同名目录。
 
 93. **平板按窗口汇总完整 GPU 计数（2026-12-25）**。`91cc79d` 为 [fsrun_summary.py](../analysis/fsrun_summary.py) 增加 `--window-totals`，WSL 13 项测试通过。平板重新汇总 §92 两批数据，将两个 JSON 打包为 `shots/brief489.tgz` 经 Resilio 回传，共 210533 字节，原始两包合计 10770022 字节。电脑从原始采样流独立复算，280 个有效窗口各 512 项计数总量全部一致。查看窗口内的时间变化仍需原始采样流。
+
+94. **辅助片元跳过无依赖的纹理读取（exp490a，2026-12-25）**。`3a0cb24` 在 `bi_has_skip_bit` 中让 v15 片元程序的 `TEX_FETCH`、`TEX_GATHER` 使用已有的辅助调用依赖分析。保留导数（含隐式 LOD）、投票、条件和 TLS 所需的读取。
+
+   - 对照 exp487a，主机 4221 份输入中 LOR 改变 8 份（20 条 fetch），TOTK 改变 9 份（18 条 fetch、7 条 gather），顶点程序不变。193 对实际 Vulkan 管线中 10 份改变（69 条 fetch）。逐一解码仅对应指令的位 39 从 0 变成 1，寄存器和 TLS 未增加。18 份诊断命令流和普通、共享各 5 组 DX12/Vulkan 录制一致。另试交换 `TEX_DUAL` 主副纹理，寄存器总写入量从 74 降至 59，但 TOTK fs-68 的 TLS 从 80 增至 96，已撤回。
+   - 平板 UID 10328、系统调频、无 root 脚本，开启 `robustBufferAccess`。两版 Linux 库首批 11 组（含 `flag`、`canopy`、`grass` 合成输入）和分散读取 4 组的所选目标均逐字节一致。默认浮点输入与 llvmpipe 参考有差异，换用可精确表示的 RGBA16F 输入及最近点采样后，6 个非 SCATTER 网格用例均与 llvmpipe 逐字节一致。
+   - 按 §90、§93 每帧 4 个 pass，以下均按 fetch / gather 排列，耗时为每帧提交加等待的配对变化中位数。局部连续读取的 512×256 网格（各 10 对、每轮 54 帧）耗时 +0.14% / +0.87%。分散读取的 1024×512 网格（各 10 对、20 帧）耗时 −13.88% / −14.05%，`BEATS_RD_TEX` −16.51% / −18.36%，`BEATS_RD_TEX_EXT` +3.89% / −14.35%。1536×768 分散网格（各 12 对、7 帧）耗时 −8.26% / −4.23%，`BEATS_RD_TEX` −9.80% / −10.45%。两种分散网格合计 44 对均更快。
+   - 1024×512 全屏三角形分散读取首轮 fetch 耗时 +2.22%（10 对），gather 末 6 对超出采样范围，已剔除。补测两项各 12 对、每轮 30 帧，耗时 +3.58% / −3.01%，`GPU_ACTIVE` −0.30% / −2.79%，`BEATS_RD_TEX_EXT` +21.15% / −9.27%。旧 `post439b` 的 275 条绘制中，按片元 SPIR-V 字节匹配，只有序号 206–210、213（各 3 顶点）及 274（90 顶点）与变动管线的片元模块相同。序号从 0 起，多个管线变体可能共用一个模块。网格收益无法外推到游戏帧率。
+   - Resilio `shots/{brief490,extra490,ctl490}.tgz` 对应 `tools/work/tg/` 下同名目录的 `brief/`、`extra/`、`ctl/`。三个原始计数流压缩保存在平板 DroidDeck 的 `files/perf490.tgz`。Linux 和 Android 构建通过，部分旧 PGO 计数丢弃，Android 仅构建。WSL 已核对源码和本地包 `panvk-mali-g2-droiddeck-exp490a-3a0cb24-9e60fe43.zip`，SHA256 为 `f8e69cbd7e3ff7c0556ee52dd7e2a0708ce405432ff9a67e6141815b378e21bf`。未常驻、未发布。
