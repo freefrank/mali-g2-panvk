@@ -477,6 +477,8 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
   脚本自动设 `FSRUN_STREAM=1`，每侧默认预热一轮。每轮复用程序与管线，重新提交初始化、工作和回读命令。对需恢复初值的文件型 SSBO 设 `FSRUN_RESET_s<S>b<N>=1`，如 `FSRUN_RESET_s0b9=1`。需要加载器时用包装脚本以 `exec` 启动测试程序，保留标准输入输出。默认等待响应 90 秒，超时退出。每对交替先后顺序，换序前插入另一进程的一轮，避免同进程连跑。预热和插入轮均校验哈希，排除在汇总外。检查 `dropped_pairs` 和 `by_first`，按先跑的版本比较配对差（new 减 old）。计算负载省略 `--graphics`。
 
+  **跨进程复测（2.72 §101）**。将上例的 `--pairs 10` 换成 `--sessions 4 --pairs 12`，总共 12 对，分 4 组，每组 3 对。`--sessions N` 默认 1，最多等于总对数。各组均分，余数由靠前的组各多测一对。每组重建并预热两个进程，组间反转启动顺序和首对先测的版本。多组时用 `用例名@1`、`用例名@2` 等分别汇总，所有组的输出哈希必须一致。先比较各组的变化方向，再看全部配对的中位数。
+
   **优先回传窗口摘要（2.72 §93）**。在平板执行 `python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old --window-totals >brief.json`，计算负载去掉 `--graphics`。将各批 JSON 打成压缩包经 Resilio 回传。按开始时间排列的 `windows` 只保留有效窗口，`counters` 去掉每条采样记录开头的两个时间戳，按 `Mali G2.xml` 的四个硬件块依次存放 512 项计数总和。各项除以同窗口的 `dispatches`（帧数 × 每帧 pass 数）即可换算为每次派发或每个 pass 的值。保留平板上的 `perf.bin`，需要分析窗口内变化时再取原始流。
 - **同条件显式纹理采样复用（2.72 §86）**。在仓库根目录依次令 `i` 为 0 至 5，执行 `glslangValidator -V -DCASE="$i" tools/fixtures/fsrun_guarded_lod.frag -o "$i.spv"`。将六个模块、Linux 版 `vulkan_fsrun` 和两版驱动 `old.so`、`new.so` 放进平板同一空目录。以应用 UID 进入该目录，设好 glibc 加载器 `$ld` 和库目录 `$L`。CASE 0 可复用，1–5 分别改变回退值、条件、坐标、通道和纹理。
 
