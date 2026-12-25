@@ -191,7 +191,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_TRACE_AFTER_S` | 0 | 诊断日志在启动多少秒后才开始写逐条事件（`submitstat`/`recstat` 不受影响）。开诊断量帧率时一定要设大（如 100000），否则逐条事件让录制慢约三倍（卡比掉到 23 fps） |
 | `PANVK_G2_TRACE_FILE` | — | 诊断日志路径；TOTK 要指向应用自己的外部目录并预先建好文件（见 `tools/work/chain-rec.sh`） |
 | `PANVK_G2_LIVE` | 空 | 仅测量用，指定应用可读写的映射文件。64 个 int32，槽号从 0 开始，−1 沿用原值。槽 0 覆盖 `ZS_EXP`，槽 4 控制 `VT_TRACK` 位 14，槽 5 选择采集进程。槽 6、7 以 0/1 分别控制 `INDIRECT_REG_TASK`、`INDIRECT_SKIP_EMPTY`，只影响新录制的命令。exp478a 起，槽 8 仅在 `PANVK_G2_IDVS_EARLY=0` 时生效，`vkBeginCommandBuffer` 读取一次，0 用 Deferred，1 用 Early，整条命令缓冲保持该模式 |
-| `PANVK_G2_TRACE_WINDOW` | 0 | 与 `PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=2`、`PANVK_G2_LIVE` 和预建的 `PANVK_G2_TRACE_FILE` 配合。槽 5 写目标 PID 记录连续事件及 present 边界，写 0 暂停，写负 PID 导出 GPU 时间戳，结束后恢复原值。exp439b 起逐事件日志阈值从 8 MiB 提至 64 MiB，仅此模式生效。用 [frame_capture.py](../analysis/frame_capture.py) 采集及离线核对（2.72 §17） |
+| `PANVK_G2_TRACE_WINDOW` | 0 | 与 `PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=2` 或 `4`、`PANVK_G2_LIVE` 和预建的 `PANVK_G2_TRACE_FILE` 配合。槽 5 写目标 PID 记录连续事件及 present 边界，写 0 暂停，写负 PID 导出 GPU 时间戳，结束后恢复原值。exp439b 起逐事件日志阈值从 8 MiB 提至 64 MiB，仅此模式生效。用 [frame_capture.py](../analysis/frame_capture.py) 采集及离线核对（2.72 §17） |
 | `PANVK_G2_DUMP_BIN` | 0 | 1：把加载的着色器写到 `Download/panvk-bin`，用 `tools/v15_bin_stats.py` 解码（2.2） |
 | `PAN_G2_RESCHED` | 1 | 编译器的重新调度开关，进编译器 key（151c40e 修了 key 漏掉它的问题，见 2.18） |
 | `PAN_G2_SSA_SLACK` | 2 | SSA 溢出的起始余量，进编译器 key。v15 上 `PAN_G2_SPILL` 非零时，分配失败自动按 4 一级加到最多 +28（2.69 §139），不超过寄存器上限的一半 |
@@ -296,7 +296,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_HIER_MASK` | 0 | 通用选择为 0 时写的 tiler hierarchy mask；原厂 TOTK 写 0xAC（172），设 172 无收益（2.69 §59、§60） |
 | `PANVK_G2_VT_SPLIT` | 0 | 位 0：render pass 开始处 VT 只发等 COMPUTE 的等待，等 FRAG 的照 draw 规则延后。无收益（2.69 §70、§71） |
 | `PANVK_G2_BDA_WIDEN_NEVER` | 0 | 只用于测量：屏障从不为 BDA / UBO 预载加宽（不安全）。见 2.62、2.69 §67 |
-| `PANVK_G2_PASS_PROF` | 0（exp377 起） | 只用于测量，要和 `PANVK_G2_DIAGNOSTICS` 一起开：在每个渲染 pass 的 tiling 和片元作业前后写 GPU 时间戳，每 5 秒把新的（最多 24576 个，约 250 帧）写进诊断日志（`pprof` 行），用 `tools/analysis/pprof.py` 汇总。exp385 起还记 CPU 的时刻（`pprof cpu`：S 提交、R present、A 取图、W 睡过的等待），和 GPU 同一时钟，配 `tools/analysis/pprof_frames.py`、`lateframes.py`。不影响 pass 合并。合并过的 job，tiling 时间含中间的等待，是上限。exp424 起还记每个计算 dispatch（`pprofcs` 行，`tools/analysis/pprofcs.py`）；2 再加逐绘制的记录，3 再让每个绘制等前一个（会变慢） |
+| `PANVK_G2_PASS_PROF` | 0（exp377 起） | 只用于测量，要和 `PANVK_G2_DIAGNOSTICS` 一起开：在每个渲染 pass 的 tiling 和片元作业前后写 GPU 时间戳，每 5 秒把新的（最多 24576 个，约 250 帧）写进诊断日志（`pprof` 行），用 `tools/analysis/pprof.py` 汇总。exp385 起还记 CPU 的时刻（`pprof cpu`：S 提交、R present、A 取图、W 睡过的等待），和 GPU 同一时钟，配 `tools/analysis/pprof_frames.py`、`lateframes.py`。不影响 pass 合并。合并过的 job，tiling 时间含中间的等待，是上限。exp424 起还记每个计算 dispatch（`pprofcs` 行，`tools/analysis/pprofcs.py`）；2 再加逐绘制的记录，3 再让每个绘制等前一个（会变慢）。4 配合 `PANVK_G2_TRACE_WINDOW=1` 在模式 2 基础上记录每次绘制通过测试的样本，未启用模式 3 的逐绘制等待。每个设备最多分配 65536 个 64 位计数器。只测主命令缓冲，跳过已启用 `PANVK_G2_FS_PROFILE`、有应用遮挡查询或待同步查询、使用 `poly.last` 的绘制。无法分配或超限也记 `sample=0`（未测）。见 [短窗口采样](BUILD_AND_TEST.md#同一场景保留连续帧) 和 2.72 §95 |
 | `PANVK_G2_FS_PROFILE` | 0 | 片元样本采集：正值每录制 1024 个可采集 draw 检查秒数阈值，负值按录制 draw 数触发，结果在 `Download/panvk-fsprof/`（2.44、2.57） |
 | `PANVK_G2_DUMP_FS_MIN`、`PANVK_G2_DUMP_FS_COUNT` | 14000、96 | 诊断模式下导出二进制不小于 MIN 字节的片元 shader NIR，最多 COUNT 个（2.42） |
 | `BDAWRITE_PILOT` | — | `vulkan_bdawrite` 的环境变量，不是驱动属性。1 时片元 shader 做 13 种整数测试，和 `BDAWRITE_OUTSIDE` 互斥（2.42 E） |

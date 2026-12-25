@@ -208,7 +208,7 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
 先留一段无抓帧层的上屏间隔，记录驱动版本、开关、画质和视角。用下面的短窗口定位热点。需要离线查 Vulkan 调用、着色器或资源时，再给诊断会话加 GFXReconstruct。两种采集都增加开销，不能拿它们的帧率当性能成绩。保持系统调频，不运行调频脚本。
 
-1. **驱动窗口。** 在应用能写的目录准备一个新的空日志，指定 `PANVK_G2_TRACE_FILE` 和同目录的 `PANVK_G2_LIVE`（驱动可创建）。启动时设 `PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=2`、`PANVK_G2_TRACE_WINDOW=1`。要分析计算依赖需启用 `VT_TRACK` 的跟踪功能。确认 PID 对应实际加载该库的进程。示例中的路径用 Android 端看到的绝对路径。先把仓库内的 `tools/analysis/frame_capture.py` 原样放进 Resilio 的 `drv/`，工具会核对平板端脚本 SHA256。
+1. **驱动窗口。** 在应用能写的目录准备一个新的空日志，指定 `PANVK_G2_TRACE_FILE` 和同目录的 `PANVK_G2_LIVE`（驱动可创建）。启动时设 `PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=2`、`PANVK_G2_TRACE_WINDOW=1`。若需逐绘制统计通过测试的样本，将 `PANVK_G2_PASS_PROF` 改为 4，保持 `PANVK_G2_FS_PROFILE=0`，使用短窗口（2.72 §95）。要分析计算依赖需启用 `VT_TRACK` 的跟踪功能。确认 PID 对应实际加载该库的进程。示例中的路径用 Android 端看到的绝对路径。先把仓库内的 `tools/analysis/frame_capture.py` 原样放进 Resilio 的 `drv/`，工具会核对平板端脚本 SHA256。
 
    ```sh
    python tools/analysis/frame_capture.py take tools/work/snapshot --serial "$SERIAL" \
@@ -231,6 +231,10 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    `profile.fragment_groups` 还要求片元活动相关系数达到 0.7。只收同一完整 present 区间内的片元作业，排除计算或 tiler 重叠。每个样本只计一次。按同时活跃的作业组合汇总，每项含区间内从 1 开始的作业序号 `position`、绘制数 `draws` 和片元程序哈希集合 `shaders`。旧日志没有片元标识时 `shaders` 为 `null`。新日志中，某个作业的片元记录数和绘制数对不上时，排除涉及该作业的样本。用 `job_slots[position-1]` 到 `frames.json` 的 `fragment_draws` 查对应槽内各次绘制的顶点和片元哈希、片元字节数、寄存器档、TLS、静态指令数及纹理操作数。程序列表只能缩小排查范围，无法把组内等待分摊到单个着色器。
 
    两类统计各按累计采样时长最多列出 8 项，每项至少 8 个样本且核心活跃计数非零。`ms` 是采样时长，`lsc_per_kcycle` 和 `tex_per_kcycle` 分别是每千个 EXEC_CORE_ACTIVE 周期的 EXEC_MSG_STALLED_LSC 和 EXEC_MSG_STALLED_TEX 计数，不能当百分比。主机用 `python tools/analysis/frame_capture.py read events.log --counters counters.bin` 复查，两个文件均可用 gzip 压缩。
+
+   `PANVK_G2_PASS_PROF=4` 时，`frames.json` 的每条 `fragment_draws` 记录增加 `sample_id` 和 `passed_samples`，前者对应日志中的 `sample=` 和 `coverage` 编号。编号 0 表示未分配计数器。未分配、缺少回读或片元起止时间戳无效时，`passed_samples` 为 `null`。只有 `passed_samples=0` 才表示实测零个通过样本。编号按录制分配，重复提交同一命令缓冲会累加到同一计数器。
+
+   `summary.json` 的 `fragment_coverage` 排除绘制数不匹配的区间，按作业序号和片元哈希列出平均通过样本最多的 16 组。先核对 `measured_draws`、`unavailable_draws`、`missing_draws`、`untagged_draws`。某组在一个区间内缺任一绘制的计数，就对该组排除整个区间，未出现该组的完整区间计零。查看每组的 `measured_intervals` 和 `mean_passed_samples`。该诊断会改变绘制状态，不能用于测帧率或按样本比例分配 GPU 耗时。
 
    保留平板上的原始 trace 和 `meta.json` 所列的计数器文件。断线后用 `report` 重新解析同一段，工具按已记录的起止字节读取，允许日志继续增长。加 `--archive` 才将压缩包写入 `shots/`，取回后比对 `archive_sha256`。包内含逐帧的 `frames.json`、`events.log`、`counters.bin`、摘要和元数据。可用 `python tools/analysis/frame_capture.py read events.log` 离线查看。确认不再复用之后可清理对应的临时计数器和压缩包。
 
