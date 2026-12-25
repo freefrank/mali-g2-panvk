@@ -105,6 +105,34 @@ export PYTHONHOME="$X/usr" MESA_SHADER_CACHE_DISABLE=true
 
 `device` 是该 Wayland 显示端报告的主设备，`same` 是设备匹配结果，`dd` 表示公布了 `droiddeck_ahb_v1`。`native` 标记原生缓冲，`blit=0` 表示这条交换链没有 WSI 中转复制，`explicit` 与 `sync_file` 分别记录显式同步和 dma-buf 信号量状态。结合尺寸、格式、修饰符、行距和 `inode` 核对两端持有的 dma-buf。非原生缓冲或查询失败时 inode 为零。游戏到 Gamescope 与 Gamescope 到 DroidDeck 须分开检查，内层无中转不能证明外层直显。
 
+### 检查单层和多层 blit
+
+从仓库根目录构建 [vulkan_blit_layers.c](../vulkan_blit_layers.c)（2.72 §121）。`DRIVER` 指向与程序架构相同的 Vulkan 驱动库。用 llvmpipe 时同样传库路径。
+
+```sh
+cc -O2 -Idriver/include tools/vulkan_blit_layers.c -ldl -o blit_layers
+./blit_layers "$DRIVER"
+BIFROST_MESA_DEBUG=shaderdb,internal MESA_SHADER_CACHE_DISABLE=true ./blit_layers "$DRIVER"
+./blit_layers "$DRIVER" 300
+```
+
+nearest 和 linear 各用一条 BGRA8 → RGBA8 命令混合单层、双层、再单层区域，覆盖非零起始层、翻转和缩放。每种过滤检查 5 层共 4608000 个像素，预期 `bad_pixels=0`。nearest 和未写区域须精确匹配，linear 的非零参考通道容差为 1 个 UNORM 单位。
+
+省略迭代数或传 0 只核验输出。传 1–100000 时每种过滤再预热 8 次，随后仅测第一块 1280×720 单层区域。每次提交后执行 `vkQueueWaitIdle`，`submit_wait_us` 为平均耗时，首尾时间戳用 `CLOCK_MONOTONIC_RAW`。平板上按前节用 glibc 加载器运行 ARM64 版本。
+
+对照同一份 v15 驱动时，用新目录保存结果。每个进程先记一行版本标签，再追加标准输出。例子按 ABBA 顺序运行一轮。
+
+```sh
+mkdir blit-run
+for mode in 0 1 1 0; do
+    echo "$mode" >>blit-run/pairs.log
+    PANVK_G2_BLIT_LAYER_ZERO="$mode" ./blit_layers "$DRIVER" 300 >>blit-run/pairs.log || exit 1
+done
+python3 tools/analysis/blit_pairs.py blit-run 0 1 >blit-run/result.json
+```
+
+如同时运行 `counter_timeline`，把标准输出和标准错误分别保存为同目录的 `perf.bin` 和 `perf.log`。多段可依次命名为 `perf2.bin` 和 `perf2.log` 等。平板上直接用 [blit_pairs.py](../analysis/blit_pairs.py) 计算配对中位变化。比较 GPU 周期时只取两侧都完整覆盖的原始配对，拒绝丢样、重复覆盖和回读错误。计数器覆盖整机，核对 `windows` 里的 `jobs` 和 `iterations` 可发现额外绘制。
+
 ### DX12 和 Vulkan 对照
 
 [基准](../translation/measure.py) 只测离屏计算和 UAV 同步。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
