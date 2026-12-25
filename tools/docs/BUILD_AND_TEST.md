@@ -314,6 +314,31 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    cmp second reference-s0b15.bin
    ```
 
+   **独立回放全屏绘制（2.72 §110）。** 先确认原绘制是单实例、无索引、完整覆盖目标的三角形，不依赖顶点资源、插值输入、混合或深度测试，只写一个颜色目标。核对采样器、视图、常量和 SPIR-V，导出文件无法证明这些条件。以下沿用 §55 的捕获，`VSPV`、`FSPV` 分别指向原顶点和片元模块所在目录，路径均为绝对路径。在新的 WSL 目录准备 `run.json`。
+
+   ```json
+   {"SchemaVersion":"1.0","DumpingOptions":{"DumpBeforeCommand":true,"DumpAllDescriptors":true,"DumpAllImageSubresources":true,"DumpRawImages":true},"QueueSubmits":[{"Index":197402,"CommandBuffers":[{"Index":192919,"Draw":[197096],"RenderPasses":[[197086,197097]]}]}]}
+   ```
+
+   用 §55 的 `gfxrecon-replay` 命令导出到新建的 `dr`。确认 `s0b15` 的 SSBO 只读且 `s0b14` 只取 mip 0 后，再传入对应选项。保留全部图像子资源以拼齐 3D 纹理切片。
+
+   ```sh
+   python3 -B "$REPO/tools/analysis/gfxr_fsrun.py" dr/sample_dr.json 197096 post \
+     --draw --read-only-ssbo s0b15 --mip-zero s0b14
+   (
+     set -e
+     cd post
+     . ./env.sh
+     export FSRUN_VS="$VSPV/final_post-a.spv" FSRUN_VS_ENTRY=vs_main
+     export FSRUN_ROBUST=1 FSRUN_ANISO_s0b0=16 FSRUN_PASSES=1
+     FSRUN_DUMP=actual "$FSRUN" /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so \
+       "$FSPV/final_post-a.spv" "$TARGET_W" "$TARGET_H" 1 "$TARGET_FORMAT"
+     cmp actual reference.bin
+   )
+   ```
+
+   `env.sh` 给出 1280×720、格式 43 和 `FSRUN_SAMPLES=4`。单采样对照在加载后改为 1。多采样颜色在计时外的回读命令中解析。重复计时只在测试进程设 `FSRUN_ORDERED=1 PANVK_G2_PASS_MERGE=0`，用 `FSRUN_PASSES` 指定遍数，避免相邻 pass 合并。分别核对同一 GPU 上新旧输出，再比较耗时和每遍计数。
+
    **体积光与深度图（2.72 §109）。** 沿用 §55 的捕获、提交 197402 和命令缓冲 192919，改为派发 196970，重新导出到空的 `dr` 目录，`SPV` 指向原体积光模块。确认该模块始终读取数组第 0 层后才用 `--first-layer` 复制首层。两个 `--depth` 只提取 D32 深度面，`s0b8` 用线性、小于等于比较和不透明白色边界。
 
    ```sh
