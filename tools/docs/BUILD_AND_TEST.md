@@ -198,6 +198,8 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
 `refresh.cadence` 按 `mode` 汇总各计时窗口内部相邻两次上屏的间隔，排除过渡段，不跨窗口计算。每档 `fps` 为总间隔数除以这些间隔的总时长（秒），同时报告超过 20 ms 的比例 `over20_pct`、P99 `p99_ms` 和最大间隔 `max_ms`。仅当所有上屏记录报告同一刷新周期时，才输出 `refresh_intervals`，把每个间隔四舍五入到最近的整数个刷新周期后计数。
 
+指定 `--target-fps` 时，`refresh.longest_intervals` 与 `runs` 逐项对应，给出各窗最长上屏间隔的 `start_ns`、`end_ns`、`duration_ms` 和 `samples`。以采样中点严格落在间隔内为准，累加 `gpu_cycles`、`compute_jobs` 和 `fragment_jobs`，包括后台 GPU 工作。无采样时这三项为 `null`。遇长空档可对照 Wayland 图层显隐和缓冲尺寸、格式。去掉 `--fixed-view` 重算仅供诊断，不能计入通过固定视角检查的轮次（2.72 §113）。
+
 ### 固定编译参数跨进程对照
 
 每档重启游戏，核对渲染进程的驱动映射和环境变量。保持画质和镜头一致，每轮新建 `$RUN`，无需 `PANVK_G2_LIVE`。按上节以 shell 用户运行 `sh live_present.sh "$RUN/win" "$LAYER"`。出现 `0.sf` 后立即以应用 UID 并行运行 `python3 live_frames.py steady "$RUN" "$PID" "$COUNTER"`。需要对照 GPU 和内存频率时在命令末尾加 `--devfreq`。采样器核对进程启动时间，八段均保持同一配置。
