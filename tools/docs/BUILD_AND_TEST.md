@@ -620,6 +620,17 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**交错顶点属性（2.72 §116）。** 图形回放指定 `FSRUN_VS`，成对设置 `FSRUN_VERTEX_FILE` 和 `FSRUN_VERTEX_COMPONENTS`。文件按顶点紧密交错存放 float32，从 location 0 起依次列出各属性的分量数，最多 16 项，每项 1–4，无空格。长度须恰好等于顶点数 × 分量数之和 × 4 字节，`FSRUN_VERTICES` 默认 3。例中 VS 接收 vec3、vec2、vec4，每个顶点 36 字节。
+
+```sh
+FSRUN_VS=mesh.vert.spv FSRUN_VERTICES=196608 FSRUN_VERTEX_FILE=mesh.bin \
+  FSRUN_VERTEX_COMPONENTS=3,2,4 vulkan_fsrun "$DRIVER" mesh.frag.spv 128 128 1 37
+```
+
+§116 的 canopy / trunk 分别用 `3,3,3,3,3,3,1` / `3,3,3,3,1`，另设 `FSRUN_VS_ENTRY=vs_main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1`。合成输入与资源绑定见本地 `tools/work/tg/bench510/{make.py,worker.sh}`。先校验完整输出，再用 `FSRUN_PASSES=2`、每窗 6 帧、`--sessions 4 --pairs 20` 对照 `PAN_G2_LATENCY=96` 和 65632。
+
+**派发录制与追踪回归（2.72 §116）。** CPU 计时用本地 `tools/work/tg/repeat510/repeat.py` 和专用 `repeatcpu`，仅录制命令，三进程轮换先后顺序，分别测 `FSRUN_INDIRECT=0` 和 1。验证追踪时另用正常提交的回放，按 `repeat510/itest.sh` 对直接派发、间接派发、动态渲染各跑两次。关闭时取消 `MESA_GPU_TRACES` 和 `MESA_GPU_TRACEFILE`，开启时设 `MESA_GPU_TRACES=print_csv`，用 `MESA_GPU_TRACEFILE` 指定各自的 CSV 绝对路径。核对开关两档的输出哈希，跨版本比较去掉时间戳后的 dispatch / render 事件载荷及各自出现次数。
+
 **计算纹理跨通道复用（2.72 §114）。** [check_dispatch.py](../analysis/check_dispatch.py) 已包含 [13 项 NIR 检查](../analysis/check_guarded_channels.c)。在仓库根目录执行 `python3 tools/fixtures/fsrun_guarded_channels.py "$DIR"`，同步输出目录后，从该目录按下例对照 Linux 默认值和位 10。仅 `channels` 应复用采样，其余用例分别改变坐标、条件、纹理句柄或插入写入。
 
 ```sh
