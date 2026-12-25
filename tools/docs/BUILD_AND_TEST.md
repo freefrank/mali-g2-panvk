@@ -461,6 +461,15 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 - 提交顺序和 multiview：`vulkan_order <驱动> [order|view|all|lost] [次数]`（`tools/order-build.sh`），结尾要是 `ORDER_RESULT PASS`。改动提交、fence 或顶点输入寄存器后跑；`lost` 要带 `PANVK_G2_DIAGNOSTICS=1 KBASE_CSF_TEST_LOST=20`（2.69 §137）。
 - 屏障和写回相关的开关：在 8 个进程的负载下跑 `vulkan_unatt` 各模式，单跑回归看不出问题。
 - 单个 shader：`vulkan_fsrun <驱动> <spv> <宽> <高> <帧数> [格式]`，`FSRUN_PASSES`、`FSRUN_DUMP` 等见源码开头。数值检查的例子：`fixtures/fsrun_logexp.frag` 加 `fsrun_logexp.py`。原厂驱动不要跑用到 set 1 资源的 TOTK shader（GPU 缺页）。
+- **复用进程做配对测试（2.72 §90）**。在 POSIX 环境用 [fsrun_pair.py](../analysis/fsrun_pair.py) 分别启动 `old.so` 和 `new.so`。先启动 `counter_timeline`，让 `perf.bin` 覆盖所有计时窗口，采样结束后再汇总。片元示例用 §88 的 `p3-15.spv`。
+
+  ```sh
+  export FSRUN_ROBUST=1 FSRUN_TEX_SIZE=256x256 FSRUN_PASSES=4
+  python3 fsrun_pair.py --case p3-15 --pairs 10 -- /absolute/vulkan_fsrun '/path/{mode}.so' p3-15.spv 1024 768 140 >out.log
+  python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old
+  ```
+
+  脚本自动设 `FSRUN_STREAM=1`，每侧默认预热一轮。每轮复用程序与管线，重新提交初始化、工作和回读命令。对需恢复初值的文件型 SSBO 设 `FSRUN_RESET_s<S>b<N>=1`，如 `FSRUN_RESET_s0b9=1`。需要加载器时用包装脚本以 `exec` 启动测试程序，保留标准输入输出。默认等待响应 90 秒，超时退出。每对交替先后顺序，换序前插入另一进程的一轮，避免同进程连跑。预热和插入轮均校验哈希，排除在汇总外。检查 `dropped_pairs` 和 `by_first`，按先跑的版本比较配对差（new 减 old）。计算负载省略 `--graphics`。
 - **同条件显式纹理采样复用（2.72 §86）**。在仓库根目录依次令 `i` 为 0 至 5，执行 `glslangValidator -V -DCASE="$i" tools/fixtures/fsrun_guarded_lod.frag -o "$i.spv"`。将六个模块、Linux 版 `vulkan_fsrun` 和两版驱动 `old.so`、`new.so` 放进平板同一空目录。以应用 UID 进入该目录，设好 glibc 加载器 `$ld` 和库目录 `$L`。CASE 0 可复用，1–5 分别改变回退值、条件、坐标、通道和纹理。
 
   ```sh
