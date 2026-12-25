@@ -1363,10 +1363,65 @@ g2_same_explicit_tex(nir_tex_instr *a, nir_tex_instr *b)
    return nir_instrs_equal(&a->instr, &other.instr);
 }
 
+static nir_def *
+g2_find_previous_sample(nir_if *branch, nir_tex_instr *tex, unsigned channel, nir_def *fallback)
+{
+   nir_block *dst = tex->instr.block;
+   if (nir_block_is_unreachable(dst))
+      return NULL;
+
+   unsigned uses = 0;
+   nir_foreach_if_use(src, branch->condition.ssa) {
+      if (++uses > 8)
+         break;
+      nir_if *prev = nir_src_use_if(src);
+      if (prev == branch)
+         continue;
+      nir_block *yes = nir_if_first_then_block(prev);
+      nir_block *no = nir_if_first_else_block(prev);
+      nir_block *join = nir_cf_node_as_block(nir_cf_node_next(&prev->cf_node));
+      if (yes != nir_if_last_then_block(prev) || no != nir_if_last_else_block(prev) ||
+          nir_block_ends_in_jump(yes) || nir_block_ends_in_jump(no) ||
+          !nir_block_dominates(join, dst) || !nir_block_dominates(nir_def_block(fallback), no))
+         continue;
+      unsigned count = 0;
+      nir_tex_instr *earlier = NULL;
+      for (nir_block *block = yes; block; block = nir_block_cf_tree_next(block)) {
+         if (nir_block_ends_in_jump(block) || (block != dst && nir_block_get_following_loop(block)))
+            goto skip;
+         nir_foreach_instr(i, block) {
+            if (++count > 192)
+               goto skip;
+            if (i == &tex->instr)
+               break;
+            if (i->type != nir_instr_type_alu && i->type != nir_instr_type_load_const &&
+                i->type != nir_instr_type_phi && i->type != nir_instr_type_tex &&
+                !(i->type == nir_instr_type_intrinsic &&
+                  nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_load_push_constant))
+               goto skip;
+            if (block == yes && i->type == nir_instr_type_tex &&
+                g2_same_explicit_tex(nir_instr_as_tex(i), tex))
+               earlier = nir_instr_as_tex(i);
+         }
+         if (!earlier)
+            break;
+         if (block == dst) {
+            nir_builder b = nir_builder_at(nir_after_block(yes));
+            nir_def *value = nir_channel(&b, &earlier->def, channel);
+            b.cursor = nir_before_block(join);
+            return nir_if_phi(&b, value, fallback);
+         }
+      }
+   skip:;
+   }
+   return NULL;
+}
+
 static bool
 g2_reuse_guarded_tex(nir_shader *nir)
 {
-   if (nir->info.writes_memory || nir->info.uses_memory_barrier ||
+   const bool compute = nir->info.stage == MESA_SHADER_COMPUTE;
+   if ((!compute && nir->info.writes_memory) || nir->info.uses_memory_barrier ||
        nir->info.uses_control_barrier)
       return false;
 
@@ -1407,6 +1462,15 @@ g2_reuse_guarded_tex(nir_shader *nir)
             continue;
          nir_phi_src *fallback = nir_phi_get_src_from_block(phi, no);
          unsigned channel = mov->src[0].swizzle[0];
+         if (compute) {
+            nir_def *value = g2_find_previous_sample(branch, tex, channel, fallback->src.ssa);
+            if (value) {
+               nir_def_rewrite_uses(&phi->def, value);
+               progress = true;
+            }
+            continue;
+         }
+
          unsigned i;
          for (i = 0; i < count; i++) {
             if (seen[i].cond == branch->condition.ssa && seen[i].channel == channel &&
@@ -1692,6 +1756,18 @@ bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
 
    /* Hoist loop-invariant code out of loops */
    NIR_PASS(_, nir, nir_opt_gcm, value_number);
+   if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
+       (pan_g2_gcm_vn() & BITFIELD_BIT(10)) && !bi_use_kraid(nir, arch)) {
+      bool reused = false;
+      NIR_PASS(reused, nir, g2_reuse_guarded_tex);
+      if (reused) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
+   }
+
    if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE && !nir->info.internal &&
        (pan_g2_gcm_vn() & BITFIELD_BIT(9)) && !nir->info.uses_control_barrier &&
        !nir->info.uses_memory_barrier && !bi_use_kraid(nir, arch)) {
