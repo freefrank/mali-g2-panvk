@@ -614,6 +614,27 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**共享读取与循环外提（2.72 §111）。** 在仓库根目录执行 `python3 tools/fixtures/fsrun_shared_loop.py "$DIR"`，生成 6 份 SPIR-V、输入与 CPU 参考。同步后将 `DIR` 指向平板上的目录，`DRIVER` 用 glibc 库绝对路径。对照旧值和实际默认值。
+
+```sh
+(
+  set -e
+  cd "$DIR"
+  . ./env.sh
+  export FSRUN_INDIRECT=1 FSRUN_PASSES=1 MESA_SHADER_CACHE_DISABLE=true
+  unset PAN_G2_GCM_VN
+  for c in odd live even dynamic barrier write
+  do
+    PAN_G2_GCM_VN=132 FSRUN_DUMP="$c-132.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 64 1
+    FSRUN_DUMP="$c-default.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 64 1
+    cmp "$c-132.raw" "$c.bin"
+    cmp "$c-default.raw" "$c.bin"
+  done
+)
+```
+
+单独测外提用 644。计时去掉 `FSRUN_DUMP`，对 `live` 和 `odd` 分别设 `FSRUN_PASSES=280`，按 §101 用 `--pairs 12 --sessions 4`。逐组检查先测顺序和耗时分布。
+
 **计算循环不变量（2.72 §109）。** 在仓库根目录指定新目录 `DIR`，执行 `python3 tools/fixtures/fsrun_loop_alu.py "$DIR" --steps 8` 生成并验证 30 个固定 8 次迭代的用例。将输出放入平板目录并将 `DIR` 指向该目录，`DRIVER` 指向 glibc 库。下例先比对两档的单次输出。
 
 ```sh
