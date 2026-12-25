@@ -554,6 +554,20 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**方向滤波（2.72 §106）。** 在仓库根目录编译 [fsrun_directional_filter.comp](../fixtures/fsrun_directional_filter.comp)，默认 32 个抽头。横向、纵向、斜向分别用 `STEP/YSTEP` 为 `1/0`、`0/1`、`9/2`。下例用 §55 捕获的 `im14`，可换成同样紧排的 640×368 RGBA16F 纹理。
+
+```sh
+glslangValidator -V -DSTEP=1 -DYSTEP=0 tools/fixtures/fsrun_directional_filter.comp -o hori.spv
+export FSRUN_GROUPS=80x46 FSRUN_PASSES=6 FSRUN_ROBUST=1 FSRUN_OUTPUT=s0b1
+export FSRUN_TEX_FORMAT_b0=97 FSRUN_TEX_FORMAT_b1=97 FSRUN_TEX_FILE_b0=im14
+export MESA_SHADER_CACHE_DISABLE=true
+PANVK_G2_TASK_THREADS=0 vulkan_fsrun "$DRIVER" hori.spv 640 368 38
+unset PANVK_G2_TASK_THREADS
+vulkan_fsrun "$DRIVER" hori.spv 640 368 38
+```
+
+先比较两次输出哈希，计时按 §101 用 `fsrun_pair.py --modes 0 default --sessions 4 --pairs 12` 交错，包装脚本在 `default` 档取消设置 `PANVK_G2_TASK_THREADS`。每次提交 6 次有序派发，按每次派发比较计数器。
+
 **共享数组转置（2.72 §70）。** 上面的主机检查含 [8 个 NIR 正反例](../analysis/check_wls_transpose.c)。另用 [wls_transpose.comp](../fixtures/wls_transpose.comp) 交叉测试 `LENGTH` 3/9 和 `CROSS_LANE` 0/1。复现 §70 时，每个模块用 `PAN_G2_BDA_PUSH` 5/69 各跑一次，逐字节比较完整输出和 llvmpipe 参考。保留 exp477b 起的 Linux 默认位 7 时，循环和 `cmp` 中的两档改为 133/197。只有 `CROSS_LANE=0` 允许转置。下例为 9 个元素的私有行。
 
 ```sh
