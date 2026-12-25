@@ -73,6 +73,34 @@ export PYTHONHOME="$X/usr" MESA_SHADER_CACHE_DISABLE=true
 
 检查四种格式的分配状态。对 XB24、AB24 各取一个独立的 1280×720 线性缓冲，预期行距 5120 字节、零偏移、容量 3686400 字节。通过标准输入传入新分配的 dma-buf，核对导出前后设备号和 inode，GPU 清为不透明红色后通过原 fd 同步读回，逐像素比对。不提交到显示器。不要用已有画面的缓冲运行清色程序。
 
+**Wayland 交帧（2.72 §119）。** 在 WSL 仓库根目录构建 [vulkan_display_wsi.c](../vulkan_display_wsi.c)，按上例同步程序及待测 Linux 库。探针在真实 Wayland 连接上创建无角色表面，不测上屏合成。
+
+```sh
+/opt/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/clang \
+  --target=aarch64-linux-gnu --sysroot="$PWD/driver/build-linux-sysroot" -fuse-ld=lld \
+  --rtlib=libgcc --unwindlib=libgcc -Idriver/include -Wall -Wextra -Werror \
+  -Wno-unused-parameter -O2 tools/vulkan_display_wsi.c -o /tmp/display-wsi -ldl -lwayland-client
+```
+
+在平板 `files` 下的独立临时目录以应用 UID 运行，沿用上例的 `ld` 和 `L`，`DRIVER` 指向待测库。最后一个参数指定预期连接数，`direct` 要求每张 RGBA 图像各有一个连接，`fallback` 要求没有连接。两种模式均要求 BGRA 无连接，销毁后 `left=0`。下面的预期适用于 §119 的 0.9.0 服务。
+
+```sh
+(
+  set -e
+  export XDG_RUNTIME_DIR="$(cd ../.wayland-rt && pwd -P)" WAYLAND_DISPLAY=wayland-0
+  unset WSI_BENCH_ONLY
+  for flags in 00 01 10 11
+  do
+    mode=fallback
+    if [ "$flags" = 11 ]; then mode=direct; fi
+    PANVK_G2_WL_LINEAR="${flags%?}" PANVK_G2_DISPLAY_BUFFERS="${flags#?}" \
+      "$ld" --library-path "$L" ./display-wsi "$DRIVER" "$mode"
+  done
+)
+```
+
+逐格式检查 1280×720 MAILBOX 交换链，前 12 帧逐像素核对颜色和 alpha，随后 96 帧计时，含每帧 `vkQueueWaitIdle` 和 Wayland 往返。只计时时改用 `export WSI_BENCH_ONLY=1` 跳过读回，仍保留预热和连接数检查。WSI 要求隐式同步、服务缺失或拒绝分配时用 `fallback` 核对回退。
+
 ### DX12 和 Vulkan 对照
 
 [基准](../translation/measure.py) 只测离屏计算和 UAV 同步。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
