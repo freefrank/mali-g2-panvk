@@ -114,7 +114,8 @@ pan_get_compiler_flags(unsigned arch)
    }
 }
 
-DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH", DETECT_OS_ANDROID ? 5 : 133)
+DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH",
+                          DETECT_OS_ANDROID ? 5 : (DETECT_OS_LINUX ? 197 : 133))
 
 unsigned
 pan_g2_bda_push(void)
