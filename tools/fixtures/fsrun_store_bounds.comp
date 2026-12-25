@@ -1,0 +1,24 @@
+#version 450
+
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Output {
+    uint row[][16];
+} dst;
+layout(set = 0, binding = 1, std140) uniform Params {
+    uint rows;
+    uint seed;
+} params;
+
+void main()
+{
+    uint index = gl_GlobalInvocationID.x;
+    if (index >= params.rows)
+        return;
+
+    uint x = params.seed + index * 0x9e3779b9u;
+#define PUT(i) dst.row[index][i] = x ^ ((i + 1u) * 0x45d9f3bu)
+    PUT(0); PUT(4); PUT(8);  PUT(12);
+    PUT(1); PUT(5); PUT(9);  PUT(13);
+    PUT(2); PUT(6); PUT(10); PUT(14);
+    PUT(3); PUT(7); PUT(11); PUT(15);
+}

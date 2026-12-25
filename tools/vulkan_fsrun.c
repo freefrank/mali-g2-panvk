@@ -38,7 +38,9 @@
  *   FSRUN_TEX_MODE_b<N>=M     0 smooth pattern plus noise in [0.05, 0.95] (default), 1 constant
  *                             0.5, 2 depth-like: ramp across x with steps
  *   FSRUN_UBO_b<N>=file       contents of that uniform buffer (default zero)
- *   FSRUN_SSBO_b<N>=file      storage buffer bytes, descriptor range equals file size
+ *   FSRUN_SSBO_b<N>=file      storage buffer bytes, descriptor range defaults to file size
+ *   FSRUN_SSBO_RANGE_s<S>b<N>=bytes  limit one file-backed SSBO descriptor to a nonempty
+ *                             prefix. Readback and reset still use the entire file.
  *   FSRUN_TEX_STORAGE_b<N>=1  add STORAGE usage to this sampled image, e.g. for layout tests
  *   FSRUN_NEAREST_b<N>=1      nearest filtering for a non-comparison sampler (default linear)
  *   FSRUN_ANISO_b<N>=N        set maxAnisotropy on a linear non-comparison sampler (1 to device limit)
@@ -936,6 +938,13 @@ main(int argc, char **argv)
    }
    for (uint32_t i = 0; i < n_bindings; i++) {
       struct binding *b = &bindings[i];
+      const char *ssbo_range = env_sb("FSRUN_SSBO_RANGE", b->set, b->binding);
+      if (ssbo_range && (b->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || b->count != 1 ||
+                         !env_sb("FSRUN_SSBO", b->set, b->binding))) {
+         fprintf(stderr, "FSRUN_SSBO_RANGE requires one file-backed SSBO at set %u binding %u\n",
+                 b->set, b->binding);
+         return 2;
+      }
       VkDescriptorImageInfo *dii = calloc(b->count, sizeof(*dii));
       VkDescriptorBufferInfo *dbi = calloc(b->count, sizeof(*dbi));
       VkSampler anisotropic = VK_NULL_HANDLE;
@@ -1117,6 +1126,18 @@ main(int argc, char **argv)
             const char *path = ssbo ? ssbo : env_sb("FSRUN_UBO", b->set, b->binding);
             uint8_t *data = path ? read_file(path, &file_size) : NULL;
             if (ssbo && !file_size) { fprintf(stderr, "Empty storage buffer\n"); return 1; }
+            VkDeviceSize ssbo_bytes = file_size;
+            if (ssbo_range) {
+               char *end;
+               errno = 0;
+               ssbo_bytes = strtoull(ssbo_range, &end, 10);
+               if (*ssbo_range < '0' || *ssbo_range > '9' || *end || errno || !ssbo_bytes ||
+                   ssbo_bytes > file_size || ssbo_bytes > props.limits.maxStorageBufferRange) {
+                  fprintf(stderr, "FSRUN_SSBO_RANGE at set %u binding %u must be positive and "
+                          "within the file size and device limit\n", b->set, b->binding);
+                  return 2;
+               }
+            }
             VkDeviceSize size = b->size > file_size ? b->size : file_size;
             if (size < 256) size = 256;
             const int ubo = b->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
@@ -1147,7 +1168,7 @@ main(int argc, char **argv)
                range = getenv("FSRUN_UBO_RANGE");
             dbi[e] = (VkDescriptorBufferInfo){buffer, 0,
                ubo && range ? strtoull(range, NULL, 10)
-               : ssbo ? file_size : lead ? size : VK_WHOLE_SIZE};
+               : ssbo ? ssbo_bytes : lead ? size : VK_WHOLE_SIZE};
          }
       }
       VkWriteDescriptorSet wds = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[b->set],
