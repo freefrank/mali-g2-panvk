@@ -32,6 +32,7 @@
 #include <string.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include "drm-uapi/drm_fourcc.h"
@@ -59,6 +60,7 @@
 #include <util/u_dynarray.h>
 #include <util/anon_file.h>
 #include <util/os_time.h>
+#include <util/u_atomic.h>
 
 #include <loader/loader_wayland_helper.h>
 
@@ -209,6 +211,7 @@ struct wsi_wl_swapchain {
    enum wsi_wl_buffer_type buffer_type;
    uint32_t drm_format;
    enum wl_shm_format shm_format;
+   uint32_t debug_commits;
 
    bool suboptimal;
    bool retired;
@@ -3551,6 +3554,30 @@ wsi_wl_swapchain_queue_present(struct wsi_swapchain *wsi_chain,
    }
    wl_surface_commit(wsi_wl_surface->wayland_surface.wrapper);
    wl_display_flush(wsi_wl_surface->display->wl_display);
+
+   if (unlikely(WSI_DEBUG & WSI_DEBUG_WAYLAND)) {
+      uint32_t n = p_atomic_inc_return(&chain->debug_commits);
+      if (n <= chain->base.image_count || !(n % 256)) {
+         const struct wsi_wl_display *display = wsi_wl_surface->display;
+         const struct wsi_image *img = &chain->images[image_index].base;
+         struct stat st;
+         bool native = chain->buffer_type == WSI_WL_BUFFER_NATIVE;
+         uint64_t ino = native && !fstat(img->dma_buf_fd, &st) ? st.st_ino : 0;
+         mesa_logi("wsi-wayland pid=%d surface=%u commit=%u image=%u/%u "
+                   "extent=%ux%u format=%u usage=0x%x device=%u:%u same=%d "
+                   "dd=%d native=%d blit=%u explicit=%d sync_file=%d "
+                   "modifier=0x%llx stride=%u inode=%llu",
+                   (int)getpid(), wl_proxy_get_id((struct wl_proxy *)wsi_wl_surface->wayland_surface.wrapper),
+                   n, image_index, chain->base.image_count, chain->extent.width,
+                   chain->extent.height, chain->vk_format,
+                   chain->base.image_info.create.usage,
+                   (unsigned)major(display->main_device), (unsigned)minor(display->main_device),
+                   display->same_gpu, display->droiddeck_ahb, native, chain->base.blit.type,
+                   chain->base.image_info.explicit_sync, chain->base.dma_buf_semaphore != VK_NULL_HANDLE,
+                   (unsigned long long)(native ? img->drm_modifier : 0),
+                   img->row_pitches[0], (unsigned long long)ino);
+      }
+   }
 
    if (!queue_dispatched && wsi_chain->image_info.explicit_sync) {
       wl_display_dispatch_queue_pending(wsi_wl_surface->display->wl_display,

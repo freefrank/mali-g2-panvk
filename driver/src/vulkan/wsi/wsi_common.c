@@ -59,6 +59,7 @@ static const struct debug_control debug_control[] = {
    { "linear",       WSI_DEBUG_LINEAR },
    { "dxgi",         WSI_DEBUG_DXGI },
    { "nowlts",       WSI_DEBUG_NOWLTS },
+   { "wayland",      WSI_DEBUG_WAYLAND },
    { NULL, },
 };
 
