@@ -737,6 +737,7 @@ struct pan_shader_info {
           * to be dispatched at this size, not the API's.
           */
          uint16_t real_workgroup_size;
+         bool g2_horizontal_filter;
       } cs;
    };
 

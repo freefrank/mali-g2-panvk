@@ -59,6 +59,9 @@ def main():
         exe = Path(tmp) / "check_wls_transpose"
         build_test(args.build.resolve(), exe, "shader")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_horizontal_filter"
+        build_test(args.build.resolve(), exe, "shader")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)

@@ -570,7 +570,7 @@ alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_wls_pad, "PANVK_G2_WLS_PAD", !DETECT_OS_ANDROID)
 DEBUG_GET_ONCE_NUM_OPTION(g2_dispatch_pack, "PANVK_G2_DISPATCH_PACK", 0)
-DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 0 : 2)
 DEBUG_GET_ONCE_BOOL_OPTION(g2_indirect_reg_task, "PANVK_G2_INDIRECT_REG_TASK", false)
 
 static unsigned
@@ -591,6 +591,9 @@ g2_indirect_task_increment(const struct panvk_shader_variant *cs,
 static unsigned
 g2_task_budget(const struct panvk_shader_variant *cs, unsigned setting)
 {
+   if (setting == 2)
+      return cs->info.cs.g2_horizontal_filter && !cs->info.contains_barrier &&
+             !cs->info.has_shader_clk_instr ? 256 : 0;
    if (setting != 1)
       return setting;
 
@@ -945,8 +948,8 @@ panvk_per_arch(cmd_dispatch_shader)(
             cs, phys_dev, &dim, &task_axis, &task_increment);
 #if PAN_ARCH == 15
          const int setting = debug_get_option_g2_task_threads();
-         if (setting > 0 && task_axis == MALI_TASK_AXIS_X && !cmdbuf->state.g2_meta_compute) {
-            const unsigned requested = g2_task_budget(cs, setting);
+         const unsigned requested = setting > 0 ? g2_task_budget(cs, setting) : 0;
+         if (requested && task_axis == MALI_TASK_AXIS_X && !cmdbuf->state.g2_meta_compute) {
             const unsigned budget = MIN2(requested, pan_compute_max_thread_count(
                &phys_dev->kmod.dev->props, cs->info.work_reg_count));
             const unsigned groups = g2_image_task_increment(

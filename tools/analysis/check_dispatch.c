@@ -295,6 +295,18 @@ static void check_image_tasks(void)
    if (g2_task_budget(&shader, 1) != 256 || g2_task_budget(&shader, 0) != 0 ||
        g2_task_budget(&shader, 128) != 128)
       abort();
+   if (g2_task_budget(&shader, 2))
+      abort();
+   for (unsigned flags = 0; flags < 4; flags++) {
+      struct panvk_shader_variant cs = shader;
+      cs.info.cs.g2_horizontal_filter = true;
+      cs.info.contains_barrier = flags & 1;
+      cs.info.has_shader_clk_instr = flags & 2;
+      if (g2_task_budget(&cs, 2) != (flags ? 0 : 256) ||
+          g2_task_budget(&cs, 0) != 0 || g2_task_budget(&cs, 128) != 128 ||
+          g2_task_budget(&cs, 256) != 256)
+         abort();
+   }
    for (unsigned i = 0; i < 8; ++i) {
       struct panvk_shader_variant cs = shader;
       switch (i) {

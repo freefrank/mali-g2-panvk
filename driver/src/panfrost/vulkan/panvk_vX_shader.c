@@ -2857,6 +2857,116 @@ g2_nir_writes_buffers(nir_shader *nir)
 }
 
 #if PAN_ARCH == 15
+static bool
+g2_filter_offset(nir_scalar offset)
+{
+   if (!nir_scalar_is_alu(offset) || nir_scalar_alu_op(offset) != nir_op_bcsel)
+      return false;
+
+   for (unsigned i = 1; i <= 2; ++i) {
+      nir_scalar v = nir_scalar_chase_alu_src(offset, i);
+      if (!nir_scalar_is_const(v) || nir_scalar_as_int(v) < -8 || nir_scalar_as_int(v) > 8)
+         return false;
+   }
+   return true;
+}
+
+static bool
+g2_filter_axis(nir_scalar coord, unsigned axis)
+{
+   for (unsigned i = 0; i < 8 && nir_scalar_is_alu(coord); ++i) {
+      switch (nir_scalar_alu_op(coord)) {
+      case nir_op_iadd:
+      case nir_op_ishl:
+      case nir_op_imin:
+      case nir_op_imax:
+         if (nir_src_is_divergent(&nir_scalar_as_alu(coord)->src[1].src) &&
+             (nir_scalar_alu_op(coord) != nir_op_iadd ||
+              !g2_filter_offset(nir_scalar_chase_alu_src(coord, 1))))
+            return false;
+         coord = nir_scalar_chase_alu_src(coord, 0);
+         break;
+      default:
+         return false;
+      }
+   }
+
+   return nir_scalar_is_intrinsic(coord) &&
+          nir_scalar_intrinsic_op(coord) == nir_intrinsic_load_global_invocation_id &&
+          coord.comp == axis;
+}
+
+static bool
+g2_horizontal_filter(nir_shader *nir)
+{
+   if (nir->info.internal || nir->info.workgroup_size_variable ||
+       nir->info.workgroup_size[0] != 8 || nir->info.workgroup_size[1] != 8 ||
+       nir->info.workgroup_size[2] != 1 || nir->info.shared_size)
+      return false;
+
+   struct {
+      nir_def *handle;
+      nir_scalar y[3];
+      unsigned rows;
+   } image[4];
+   unsigned images = 0, rows = 0, taps = 0;
+
+   nir_foreach_function_impl(impl, nir) {
+      bool have_divergence = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_tex)
+               continue;
+
+            nir_tex_instr *tex = nir_instr_as_tex(instr);
+            if (tex->op != nir_texop_txf || tex->sampler_dim != GLSL_SAMPLER_DIM_2D ||
+                tex->is_array)
+               return false;
+
+            int h = nir_tex_instr_src_index(tex, nir_tex_src_texture_handle);
+            int c = nir_tex_instr_src_index(tex, nir_tex_src_backend1);
+            if (h < 0 || c < 0 || !nir_src_is_const(tex->src[h].src))
+               return false;
+
+            if (!have_divergence) {
+               nir_metadata_require(impl, nir_metadata_divergence);
+               have_divergence = true;
+            }
+
+            nir_def *xy = tex->src[c].src.ssa;
+            if (xy->num_components != 2 || !g2_filter_axis(nir_scalar_resolved(xy, 0), 0))
+               return false;
+
+            nir_def *handle = tex->src[h].src.ssa;
+            unsigned i = 0;
+            while (i < images && image[i].handle != handle)
+               i++;
+            if (i == images) {
+               if (images == ARRAY_SIZE(image))
+                  return false;
+               image[i].handle = handle;
+               image[i].rows = 0;
+               images++;
+            }
+
+            nir_scalar y = nir_scalar_resolved(xy, 1);
+            unsigned j = 0;
+            while (j < image[i].rows && !nir_scalar_equal(image[i].y[j], y))
+               j++;
+            if (j == image[i].rows) {
+               if (j == ARRAY_SIZE(image[i].y) || !g2_filter_axis(y, 1))
+                  return false;
+               image[i].y[image[i].rows++] = y;
+               rows++;
+            }
+            taps++;
+         }
+      }
+   }
+
+   return taps >= 16 && taps >= 3 * rows;
+}
+
 /* PAN_G2_ISEL bit 27: visit a 4x4 or 4x2 rectangle of workgroups
  * consecutively in image filters. Leave buffer and atomic workloads alone.
  */
@@ -2926,6 +3036,10 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    struct pan_compile_inputs input = *compile_input;
 
    pan_postprocess_nir(nir, &input, &shader->info);
+#if PAN_ARCH == 15
+   const bool horizontal_filter = nir->info.stage == MESA_SHADER_COMPUTE &&
+                                  !shader->gs.poly && g2_horizontal_filter(nir);
+#endif
 
    if (noperspective_varyings && nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, nir_inline_sysval,
@@ -3031,6 +3145,10 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    shader->info.reads_images = g2_nir_reads_images(nir);
    shader->info.uses_global = g2_global;
    shader->info.writes_buffers = g2_wbuf;
+#if PAN_ARCH == 15
+   if (nir->info.stage == MESA_SHADER_COMPUTE)
+      shader->info.cs.g2_horizontal_filter = horizontal_filter;
+#endif
    /* PANVK_G2_MARK, see panvk_vX_cmd_dispatch.c. */
    if (PAN_ARCH == 15 && (dev->g2_mark || dev->g2_cprof) && nir->info.stage == MESA_SHADER_COMPUTE)
       mesa_logi("panvk mark: compiled %08x (%u bytes) from %02x%02x%02x%02x",

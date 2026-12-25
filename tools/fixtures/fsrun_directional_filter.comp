@@ -1,0 +1,32 @@
+#version 450
+
+#ifndef TAPS
+#define TAPS 32
+#endif
+#ifndef STEP
+#define STEP 1
+#endif
+#ifndef YSTEP
+#define YSTEP 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler2D src;
+layout(binding = 1, rgba16f) writeonly uniform image2D dst;
+
+void main()
+{
+   ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+   ivec2 last = textureSize(src, 0) - 1;
+   vec4 v[TAPS];
+   for (int i = 0; i < TAPS; ++i) {
+      ivec2 pos = p + (i - TAPS / 2) * ivec2(STEP, YSTEP);
+      v[i] = texelFetch(src, clamp(pos, ivec2(0), last), 0);
+   }
+
+   vec4 r = vec4(0.0);
+   for (int i = 0; i < TAPS / 2; ++i)
+      r += min(v[i], v[TAPS - 1 - i]);
+
+   imageStore(dst, p, r * (2.0 / TAPS));
+}
