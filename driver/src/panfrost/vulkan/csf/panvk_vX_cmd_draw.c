@@ -6358,19 +6358,6 @@ g2_track_frag_images(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader 
                                              &fs->desc_info.g2_mem);
 }
 
-/* Whether a shader may write memory. */
-static inline bool
-g2_mem_writes(const struct panvk_g2_mem_info *m)
-{
-   if (!m->valid || m->unknown_w)
-      return true;
-   for (uint32_t k = 0; k < m->count; k++) {
-      if (m->use[k].write)
-         return true;
-   }
-   return false;
-}
-
 /* PANVK_G2_VT_ASYNC: the vertex shader of a draw may write memory. What earlier draws did with it
  * comes first, and barriers no longer let the vertex/tiler subqueue go on until it has waited for
  * this. */
@@ -6397,7 +6384,8 @@ g2_track_vertex(struct panvk_cmd_buffer *cmdbuf, const struct g2_draw_mem *d, bo
 
    if (r->all)
       return;
-   if (vs->info.writes_global || g2_mem_writes(m) || m->unknown_r || m->global_r || m->img_unknown ||
+   if (vs->info.writes_global || !cmdbuf->state.gfx.vs.shader->desc_info.g2_no_buffer_writes ||
+       m->unknown_r || m->global_r || m->img_unknown ||
        (!ahead && (m->img_count || vs->info.reads_images)) || cmdbuf->state.uses_poly_heap ||
        !g2_track_vt_reads(cmdbuf, d, r, 0) ||
        (ahead && !g2_track_image_reads(to_panvk_device(cmdbuf->vk.base.device),
@@ -6428,7 +6416,7 @@ g2_track_draw_needs(struct panvk_cmd_buffer *cmdbuf, const struct g2_draw_mem *d
    /* What earlier vertex shaders read is not listed, and the fragment subqueue may still shade
     * varyings with it (g2_track_frag_vertex()). Any wait left may stand for that: a vertex shader
     * that writes memory takes them all. */
-   if (x == PANVK_SUBQUEUE_FRAGMENT && g2_mem_writes(&cmdbuf->state.gfx.vs.shader->desc_info.g2_mem))
+   if (x == PANVK_SUBQUEUE_FRAGMENT && !cmdbuf->state.gfx.vs.shader->desc_info.g2_no_buffer_writes)
       return PANVK_G2_TRACK_VS_WRITE;
    if (vs->info.reads_images && !(opts & 16) &&
        g2_track_image_hits(dev, &cmdbuf->g2_view_cache, w, ds,
@@ -6810,8 +6798,8 @@ g2_pm_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *fs, uint6
                                   VK_PROVOKING_VERTEX_MODE_FIRST_VERTEX_EXT))
       why = PANVK_G2_PM_PV;
    else if (panvk_shader_hw_variant(vs)->info.writes_global ||
-            g2_mem_writes(&vs->desc_info.g2_mem) ||
-            (fs_var && (fs_var->info.writes_global || g2_mem_writes(&fs->desc_info.g2_mem))))
+            !vs->desc_info.g2_no_buffer_writes ||
+            (fs_var && (fs_var->info.writes_global || !fs->desc_info.g2_no_buffer_writes)))
       why = PANVK_G2_PM_STORE;
    else if (fs_var && (color_attachment_read_mask(fs_var, &dyns->ial, 0xff) ||
                        z_attachment_read(fs_var, &dyns->ial) ||
@@ -7008,7 +6996,7 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 
       if ((async_flags & 1) &&
           (vs->info.writes_global ||
-           g2_mem_writes(&cmdbuf->state.gfx.vs.shader->desc_info.g2_mem)))
+           !cmdbuf->state.gfx.vs.shader->desc_info.g2_no_buffer_writes))
          g2_vt_async_draw(cmdbuf, async_flags);
 
       if (lazy->mask[PANVK_SUBQUEUE_VERTEX_TILER] &&

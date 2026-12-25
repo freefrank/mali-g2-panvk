@@ -2270,6 +2270,20 @@ g2_collect_mem_uses(nir_shader *nir, uint32_t set_layout_count,
    m->img_unknown = img_unknown;
    m->valid = true;
 }
+
+static bool
+g2_no_buffer_writes(const struct panvk_g2_mem_info *m)
+{
+   if (!m->valid || m->unknown_w)
+      return false;
+
+   for (unsigned k = 0; k < m->count; k++) {
+      if (m->use[k].write)
+         return false;
+   }
+
+   return true;
+}
 #endif
 
 #if PAN_ARCH >= 9
@@ -2409,6 +2423,7 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
                nir_metadata_control_flow, NULL);
 
    g2_collect_mem_uses(nir, set_layout_count, set_layouts, &desc_info->g2_mem);
+   desc_info->g2_no_buffer_writes = g2_no_buffer_writes(&desc_info->g2_mem);
 #endif
 
    panvk_per_arch(nir_lower_descriptors)(nir, dev, rs, set_layout_count,
@@ -5179,6 +5194,11 @@ shader_desc_info_deserialize(struct panvk_device *dev,
                       shader->desc_info.dyn_bufs.count);
    shader->desc_info.fs_varying_attr_desc_count = blob_read_uint32(blob);
    blob_copy_bytes(blob, &shader->desc_info.g2_mem, sizeof(shader->desc_info.g2_mem));
+#if PAN_ARCH == 15
+   if (blob->overrun || shader->desc_info.g2_mem.count > PANVK_G2_MEM_USES)
+      return panvk_error(shader, VK_ERROR_INCOMPATIBLE_SHADER_BINARY_EXT);
+   shader->desc_info.g2_no_buffer_writes = g2_no_buffer_writes(&shader->desc_info.g2_mem);
+#endif
 #endif
 
    return VK_SUCCESS;

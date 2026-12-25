@@ -524,6 +524,7 @@ struct panvk_shader_desc_info {
    uint32_t g2_indexable_sets;
    uint32_t g2_host_desc_count[MAX_SETS];
    struct panvk_g2_mem_info g2_mem;
+   bool g2_no_buffer_writes;
    /* PAN_G2_UBO_PUSH: index of the first dynamic buffer in the driver table. */
    uint32_t g2_dyn_bufs_start;
 #endif
