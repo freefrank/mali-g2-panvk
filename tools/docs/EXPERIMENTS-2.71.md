@@ -1077,3 +1077,10 @@ Policy marker: biblioklept
      - 对照原版 `opt`，只跳过关闭的追踪调用（`trace`）时直接 / 间接配对中位变化 −3.07% / −1.05%。最终版 `inline` 直接派发中位数 122.12 → 117.66 ns（配对 −3.68%，107/108 更快），间接 124.22 → 120.69 ns（−2.61%，93/108 更快）。仅为 CPU 录制耗时。
      - 实机设 `MESA_GPU_TRACES=print_csv`，直接、间接、图形用例去掉时间戳后，dispatch / render 事件载荷和重复次数分别与原版一致（58 / 58 / 82 条）。三项输出哈希在追踪开关及版本间均一致。QEMU 两种 DX12/Vulkan 负载各 5 组录制一致。见 `tools/work/tg/{capture510,repeat510}`。
      - 已打包 `exp510a-d4017c5-9904bbf6`，Linux / Android 库 SHA256 前缀为 `9904bbf6` / `8710d05c`。Linux / DroidDeck ZIP 的 SHA256 分别为 `6aefb1db405447039ac073f80f720deecfe5544dce0583d4cf3b9b0763b160c3` / `db4469c210adebc57ea9a815c66a31f0a7dc01ba6d6fb8e193d7bcbd49ba86f4`。DroidDeck 包已通过 Resilio 送达平板并核对 SHA256，未替换常驻 exp432a。
+
+117. **共享无符号边界比较的差值（exp511a，2026-12-25）。** `a9ec305` 为 v15 计算增加 `PAN_G2_GCM_VN` 位 11，默认关闭。仅能证明加法不会回绕时才复用饱和减法，保留逐字段判断。19 项 NIR 回归（含 540 次数值核对）、32 档派发及 21 × 2304 例等待通过。QEMU 两种 DX12/Vulkan 负载各 5 组录制一致。
+
+     - 161 个计算程序开启 robust 时，22 个改变，均减少指令，合计少 468 条，无新增溢出。stairs 为 5191 → 4891 条、寄存器 46 → 48，marching 为 4810 → 4780 条。关闭 robust 时全部不变。
+     - `ac8b504` 增加 SSBO 描述符范围与[写入边界夹具](../fixtures/fsrun_store_bounds.py)，llvmpipe 通过 7 个正例、14 个反例。平板 UID 10328、系统调频、静态设置页前台，结束后回到 DroidDeck。22 种范围 × 2 档逐字节核对有效数据和范围外 64–124 字节哨兵，44 项均通过。5 组真实计算程序的两份输出均一致，stairfull、stairhill 的原子分配记录分两区各按 64 字节记录排序比对，其余逐字节核对。
+     - 各 4 组进程共 20 对，46230 点零丢失，所有配对均无片元活动。stairfull / stairhill 两区分别写入 1813 + 177 / 4320 + 360 条记录。`EXEC_INSTR_CVT` 配对中位变化 −7.57% / −6.68%，`ITER_COMP_ACTIVE` −0.97% / −1.18%，提交加等待耗时 −2.02% / −1.19%。两项无全同频对，stairhill 按先测顺序分组为 +3.01% / −3.72%。flower 未写记录，耗时 +1.54%。4 MiB 夹具指令 120 → 105，19 个同频对的耗时 −0.07%、`EXEC_INSTR_CVT` −17.51%。见 `tools/work/tg/bench511/freq/report`。未新增整帧数据。
+     - 平板使用原型 `pair-linux.so`（`c92169d7`）对照 900 / 2948。终版整理命名和宏后，2948 在两档 robust 各 161 项的机器码均与原型一致。已核验 `exp511a-a9ec305-1044efbc`，Linux / Android 库 SHA256 前缀为 `1044efbc` / `769c8ebd`。Linux / DroidDeck ZIP 的 SHA256 分别为 `c9a8c750c0fbdf38daa3ff62bcbb7d38357f1dd19d55ced944fab77f9e73de5e` / `5215f755724b0c13e44b6819e839f45c4701c3d6e00508f590ef75dab41c619d`。DroidDeck 包已送达平板并核对哈希，常驻仍为 exp432a。

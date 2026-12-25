@@ -620,6 +620,29 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**SSBO 写入边界（2.72 §117）。** `FSRUN_SSBO_RANGE_s<S>b<N>` 按字节限定单个文件型 SSBO 描述符的可见前缀，须为正数且不超过文件长度和设备的 `maxStorageBufferRange`。默认用文件全长，重置与回读始终覆盖整个文件。将 [着色器](../fixtures/fsrun_store_bounds.comp) 和 [核验脚本](../fixtures/fsrun_store_bounds.py) 放在同一工作目录，编译后可把脚本与 SPIR-V 一起同步到测试端。下例用 Linux 库 `DRIVER` 核对 22 种范围的有效写入与越界哨兵。
+
+```sh
+(
+  set -e
+  glslangValidator -V --target-env vulkan1.1 fsrun_store_bounds.comp -o bounds.spv
+  sizes="4 8 12 16 20 24 28 32 36 40 44 48 52 56 60 64 68 84 124 128 132 4194304"
+  python3 fsrun_store_bounds.py prepare $sizes
+  export MESA_SHADER_CACHE_DISABLE=true FSRUN_PASSES=2
+  for n in $sizes
+  do
+    . "./bounds-$n.env"
+    for vn in 900 2948
+    do
+      PAN_G2_GCM_VN="$vn" FSRUN_DUMP=actual vulkan_fsrun "$DRIVER" bounds.spv 1 1 2
+      python3 fsrun_store_bounds.py check "$n" actual
+    done
+  done
+)
+```
+
+夹具要求范围为 4 字节的整数倍，自动启用 `FSRUN_ROBUST=1`。单独计时 4 MiB 用例时加载 `bounds-4194304.env`，去掉 `FSRUN_DUMP`，设 `FSRUN_RESET_s0b0=0`。此用例每次写入均不依赖旧值。
+
 **交错顶点属性（2.72 §116）。** 图形回放指定 `FSRUN_VS`，成对设置 `FSRUN_VERTEX_FILE` 和 `FSRUN_VERTEX_COMPONENTS`。文件按顶点紧密交错存放 float32，从 location 0 起依次列出各属性的分量数，最多 16 项，每项 1–4，无空格。长度须恰好等于顶点数 × 分量数之和 × 4 字节，`FSRUN_VERTICES` 默认 3。例中 VS 接收 vec3、vec2、vec4，每个顶点 36 字节。
 
 ```sh
