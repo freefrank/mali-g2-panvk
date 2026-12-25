@@ -15,9 +15,12 @@ def build_test(build, exe, unit):
         entry = next(e for e in entries if e["file"].endswith("/bifrost_compile.c"))
         libs = ["panfrost/compiler/bifrost/libpanfrost_bifrost.a", "util/libmesa_util.a",
                 "compiler/nir/libnir.a", "compiler/libcompiler.a"]
-    elif unit == "shader":
-        entry = next(e for e in entries
-                     if "libpanvk_v15.a.p/panvk_vX_shader.c.o" in e["command"])
+    elif unit in ("shader", "nir"):
+        if unit == "nir":
+            entry = next(e for e in entries if e["file"].endswith("/bifrost_nir.c"))
+        else:
+            entry = next(e for e in entries
+                         if "libpanvk_v15.a.p/panvk_vX_shader.c.o" in e["command"])
         libs = ["compiler/nir/libnir.a", "compiler/libcompiler.a", "util/libmesa_util.a"]
     else:
         entry = next(e for e in entries
@@ -29,8 +32,8 @@ def build_test(build, exe, unit):
     if "-c" in flags or "-o" in flags:
         raise ValueError("unrecognized Meson compile command")
     source = Path(__file__).with_name(exe.name + ".c").resolve()
-    # Keep the native build's NIR assertions and validation for the shader test.
-    if unit != "shader":
+    # Keep the native build's NIR assertions and validation for shader tests.
+    if unit not in ("shader", "nir"):
         flags.append("-DNDEBUG")
     subprocess.run([*flags, "-fno-strict-aliasing", "-ffunction-sections",
                     "-fdata-sections", "-Wl,--gc-sections",
@@ -61,6 +64,9 @@ def main():
         subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_horizontal_filter"
         build_test(args.build.resolve(), exe, "shader")
+        subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_shared_loop"
+        build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
