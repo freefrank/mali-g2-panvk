@@ -20,6 +20,7 @@
 #include "kmod/kbase_kmod.h"
 
 #include "util/detect_os.h"
+#include "util/u_debug.h"
 #include "vk_util.h"
 #include "wsi_common.h"
 #include "wsi_common_entrypoints.h"
@@ -71,6 +72,10 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
       return result;
 
    physical_device->wsi_device.supports_modifiers = true;
+   physical_device->wsi_device.wl_droiddeck_linear =
+      pan_kmod_dev_is_kbase(physical_device->kmod.dev) &&
+      pan_arch(physical_device->kmod.dev->props.gpu_id) == 15 &&
+      debug_get_bool_option("PANVK_G2_WL_LINEAR", false);
    physical_device->wsi_device.no_bo_implicit_sync =
       pan_kmod_dev_is_kbase(physical_device->kmod.dev);
    physical_device->wsi_device.can_present_on_device =

@@ -998,7 +998,7 @@ kbase_kmod_bo_import(struct pan_kmod_dev *dev, int fd)
                     p_atomic_inc_return(&kbase_dev->next_handle));
 
    struct pan_kmod_bo **slot = util_sparse_array_get(&dev->handle_to_bo.array, bo->base.handle);
-   if (!slot) {
+   if (bo->dmabuf < 0 || !slot) {
       kbase_kmod_bo_free(&bo->base);
       return NULL;
    }

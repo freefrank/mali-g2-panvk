@@ -93,6 +93,7 @@ struct wsi_device {
    bool supports_protected[VK_ICD_WSI_PLATFORM_MAX];
 
    bool supports_modifiers;
+   bool wl_droiddeck_linear;
 
    /* The kernel driver attaches no fences to buffers: without the dma-buf sync file ioctls a frame is waited for on
     * the CPU before it is presented. */

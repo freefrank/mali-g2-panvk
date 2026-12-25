@@ -143,6 +143,7 @@ struct wsi_wl_display {
 
    dev_t main_device;
    bool same_gpu;
+   bool droiddeck_ahb;
 
    clockid_t presentation_clock_id;
 
@@ -1504,6 +1505,8 @@ registry_handle_global(void *data, struct wl_registry *registry,
       }
    }
    if (!display->sw) {
+      if (strcmp(interface, "droiddeck_ahb_v1") == 0)
+         display->droiddeck_ahb = true;
       if (strcmp(interface, zwp_linux_dmabuf_v1_interface.name) == 0 && version >= 3) {
          display->wl_dmabuf =
             wl_registry_bind(registry, name, &zwp_linux_dmabuf_v1_interface,
@@ -3952,6 +3955,15 @@ wsi_wl_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
                drm_image_params.num_modifier_lists = 0;
             drm_image_params.num_modifiers = &num_drm_modifiers;
             drm_image_params.modifiers = &drm_modifiers;
+            if (wsi_device->wl_droiddeck_linear &&
+                wsi_wl_surface->display->droiddeck_ahb &&
+                wsi_wl_surface->display->main_device == 0 &&
+                num_drm_modifiers == 1 && drm_modifiers[0] == DRM_FORMAT_MOD_LINEAR &&
+                (pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+                 pCreateInfo->imageFormat == VK_FORMAT_R8G8B8A8_SRGB ||
+                 pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
+                 pCreateInfo->imageFormat == VK_FORMAT_B8G8R8A8_SRGB))
+               drm_image_params.same_gpu = true;
          }
       }
       buffer_type = WSI_WL_BUFFER_NATIVE;

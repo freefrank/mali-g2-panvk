@@ -8,6 +8,7 @@
 
 #include <stdint.h>
 
+#include "util/detect_os.h"
 #include "vk_device_memory.h"
 
 struct panvk_device;
@@ -26,6 +27,9 @@ struct panvk_device_memory {
        * PANVK_DEBUG=dump. */
       void *host_mapping;
    } debug;
+#if DETECT_OS_LINUX && !DETECT_OS_ANDROID
+   unsigned display_socket_plus_one;
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_device_memory, vk.base, VkDeviceMemory,

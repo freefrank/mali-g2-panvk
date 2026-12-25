@@ -25,6 +25,163 @@
 #include "vk_debug_utils.h"
 #include "vk_log.h"
 
+#if DETECT_OS_LINUX && !DETECT_OS_ANDROID
+#include "drm-uapi/drm_fourcc.h"
+#include "panvk_image.h"
+#include "vulkan/util/vk_internal_exts.h"
+
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+
+DEBUG_GET_ONCE_BOOL_OPTION(g2_display_buffers, "PANVK_G2_DISPLAY_BUFFERS", false)
+
+static int
+display_buffer_request(int socket_fd, const struct panvk_image *image,
+                       uint64_t size)
+{
+   const uint32_t magic = 0x42444444;
+   const struct {
+      uint32_t magic, version, op, width, height, format, stride, offset;
+      uint64_t size, id, modifier;
+   } req = {
+      .magic = magic, .version = 1, .op = 1,
+      .width = image->vk.extent.width, .height = image->vk.extent.height,
+      .format = DRM_FORMAT_ABGR8888,
+      .stride = image->planes[0].plane.layout.slices[0].tiled_or_linear.row_stride_B,
+      .size = size, .modifier = DRM_FORMAT_MOD_LINEAR,
+   };
+   if (send(socket_fd, &req, sizeof(req), MSG_NOSIGNAL) != sizeof(req))
+      return -1;
+
+   struct pollfd pfd = {.fd = socket_fd, .events = POLLIN};
+   if (poll(&pfd, 1, 250) != 1 || !(pfd.revents & POLLIN))
+      return -1;
+
+   struct {
+      uint32_t magic, status;
+      uint64_t id, size;
+   } reply;
+   union {
+      struct cmsghdr align;
+      char data[CMSG_SPACE(sizeof(int))];
+   } control;
+   struct iovec io = {.iov_base = &reply, .iov_len = sizeof(reply)};
+   struct msghdr msg = {
+      .msg_iov = &io, .msg_iovlen = 1,
+      .msg_control = control.data, .msg_controllen = sizeof(control.data),
+   };
+   ssize_t n = recvmsg(socket_fd, &msg, MSG_CMSG_CLOEXEC);
+   if (n < 0)
+      return -1;
+
+   int fd = -1;
+   bool extra = false;
+   for (struct cmsghdr *c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
+      if (c->cmsg_level != SOL_SOCKET || c->cmsg_type != SCM_RIGHTS)
+         continue;
+      size_t len = c->cmsg_len - CMSG_LEN(0);
+      for (size_t i = 0; i + sizeof(int) <= len; i += sizeof(int)) {
+         if (fd >= 0) {
+            close(fd);
+            extra = true;
+         }
+         memcpy(&fd, CMSG_DATA(c) + i, sizeof(fd));
+      }
+   }
+
+   if (fd < 0)
+      return -1;
+   if (extra || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) ||
+       n != sizeof(reply) || reply.magic != magic || reply.status ||
+       !reply.id || reply.size < size || reply.size > INT64_MAX ||
+       lseek(fd, 0, SEEK_END) != (off_t)reply.size) {
+      close(fd);
+      return -1;
+   }
+
+   return fd;
+}
+
+static struct pan_kmod_bo *
+try_display_buffer(struct panvk_device *device, struct panvk_device_memory *mem,
+                   const VkMemoryAllocateInfo *info)
+{
+   if (!debug_get_option_g2_display_buffers() ||
+       !pan_kmod_dev_is_kbase(device->kmod.dev) ||
+       pan_arch(device->kmod.dev->props.gpu_id) != 15 ||
+       mem->vk.export_handle_types != VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT ||
+       (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT))
+      return NULL;
+
+   const VkMemoryDedicatedAllocateInfo *ded =
+      vk_find_struct_const(info->pNext, MEMORY_DEDICATED_ALLOCATE_INFO);
+   if (!ded || !ded->image)
+      return NULL;
+   const struct panvk_image *image = panvk_image_from_handle(ded->image);
+   const struct vk_image *vk = &image->vk;
+   if ((vk->format != VK_FORMAT_R8G8B8A8_UNORM &&
+        vk->format != VK_FORMAT_R8G8B8A8_SRGB) ||
+       vk->image_type != VK_IMAGE_TYPE_2D || vk->mip_levels != 1 ||
+       vk->array_layers != 1 || vk->samples != VK_SAMPLE_COUNT_1_BIT ||
+       vk->drm_format_mod != DRM_FORMAT_MOD_LINEAR || image->plane_count != 1 ||
+       image->planes[0].plane.layout.slices[0].offset_B)
+      return NULL;
+
+   const struct wsi_memory_allocate_info *wsi =
+      vk_find_struct_const(info->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
+   if (wsi && wsi->implicit_sync)
+      return NULL;
+   if (!(vk->usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                      VK_IMAGE_USAGE_STORAGE_BIT)) &&
+       !(wsi && (vk->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)))
+      return NULL;
+
+   const char *dir = getenv("XDG_RUNTIME_DIR");
+   struct sockaddr_un addr = {.sun_family = AF_UNIX};
+   if (!dir || !*dir)
+      return NULL;
+   int len = snprintf(addr.sun_path, sizeof(addr.sun_path),
+                      "%s/droiddeck-display-buffers", dir);
+   if (len < 0 || (size_t)len >= sizeof(addr.sun_path))
+      return NULL;
+
+   int sock = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+   if (sock < 0)
+      return NULL;
+   struct ucred peer;
+   socklen_t peer_size = sizeof(peer);
+   if (connect(sock, (struct sockaddr *)&addr, sizeof(addr)) == 0 &&
+       getsockopt(sock, SOL_SOCKET, SO_PEERCRED, &peer, &peer_size) == 0 &&
+       peer.uid == geteuid() && peer.pid != getpid()) {
+      int fd = display_buffer_request(sock, image, info->allocationSize);
+      if (fd >= 0) {
+         struct pan_kmod_bo *bo = pan_kmod_bo_import(device->kmod.dev, fd);
+         close(fd);
+         if (bo) {
+            mem->display_socket_plus_one = (unsigned)sock + 1;
+            if (panvk_g2_diagnostics)
+               panvk_g2_trace("display buffer wsi=%u width=%u height=%u fmt=%u",
+                              wsi != NULL, vk->extent.width, vk->extent.height,
+                              vk->format);
+            return bo;
+         }
+      }
+   }
+   close(sock);
+   return NULL;
+}
+#endif
+
+static void
+release_display_buffer(struct panvk_device_memory *mem)
+{
+#if DETECT_OS_LINUX && !DETECT_OS_ANDROID
+   if (mem->display_socket_plus_one)
+      close(mem->display_socket_plus_one - 1);
+#endif
+}
+
 static void
 panvk_memory_emit_report(struct panvk_device *device,
                          const struct panvk_device_memory *mem,
@@ -195,9 +352,15 @@ panvk_AllocateMemory(VkDevice _device,
          bo_flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
 
       bo_flags = panvk_device_adjust_bo_flags(device, bo_flags);
-      mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
-                                  can_be_exported ? NULL : device->kmod.vm,
-                                  pAllocateInfo->allocationSize, bo_flags);
+#if DETECT_OS_LINUX && !DETECT_OS_ANDROID
+      if (can_be_exported &&
+          !(type->propertyFlags & VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT))
+         mem->bo = try_display_buffer(device, mem, pAllocateInfo);
+      if (!mem->bo)
+#endif
+         mem->bo = pan_kmod_bo_alloc(device->kmod.dev,
+                                     can_be_exported ? NULL : device->kmod.vm,
+                                     pAllocateInfo->allocationSize, bo_flags);
       if (!mem->bo) {
          result = panvk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
          goto err_destroy_mem;
@@ -329,6 +492,7 @@ err_put_bo:
    pan_kmod_bo_put(mem->bo);
 
 err_destroy_mem:
+   release_display_buffer(mem);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
    panvk_memory_emit_report(device, /* mem */ NULL, pAllocateInfo, result);
 
@@ -397,6 +561,7 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    panvk_memory_emit_report(device, mem, /* alloc_info */ NULL, VK_SUCCESS);
 
    pan_kmod_bo_put(mem->bo);
+   release_display_buffer(mem);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
 
