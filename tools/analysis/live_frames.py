@@ -30,16 +30,18 @@ COUNTERS = {
     "triangles_per_present": 136, "visible_primitives_per_present": 141,
     "position_warps_per_frame": 151, "varying_warps_per_frame": 166,
     "position_wait_per_frame": 194, "visible_dvs_per_frame": 201,
-    "fragment_warps_per_frame": 395, "raster_quads_per_frame": 397,
+    "compute_warps_per_frame": 410, "fragment_warps_per_frame": 395,
+    "raster_quads_per_frame": 397,
     "early_zs_killed_quads_per_frame": 400, "vary_stalled_per_frame": 499,
     "vary_slots_32_per_frame": 436, "vary_slots_16_per_frame": 437,
     "dvs_warps_per_frame": 492, "icache_starved_per_frame": 418,
     "core_active_per_frame": 412, "tex_starved_per_frame": 424,
+    "tex_input_flits_per_frame": 421, "tex_tfch_stalled_per_frame": 423,
     "tex_stalled_per_frame": 498, "lsc_stalled_per_frame": 502,
     "ls_read_short_per_frame": 431, "lsc_read_beats_per_frame": 442,
     "lsc_external_read_beats_per_frame": 443, "lsc_write_beats_per_frame": 447,
     "tex_external_read_beats_per_frame": 445, "l2_external_read_beats_per_frame": 290,
-    "l2_external_write_beats_per_frame": 305,
+    "l2_external_write_beats_per_frame": 305, "l2_ar_stalled_per_frame": 291,
 }
 
 
