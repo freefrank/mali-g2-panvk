@@ -1035,7 +1035,7 @@ g2_trace_dep(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader *shader,
 }
 #endif
 
-static void
+static ALWAYS_INLINE void
 cmd_dispatch_record(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
    const struct panvk_shader_variant *cs =
@@ -1181,7 +1181,7 @@ cmd_dispatch_record(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info 
 #endif
 }
 
-static void
+static ALWAYS_INLINE void
 cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 {
    cmd_dispatch_record(cmdbuf, info);
@@ -1217,10 +1217,16 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
       .barrier = g2_dispatch_barrier(),
    };
 
-   panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_COMPUTE, cmdbuf,
-                                          PANVK_INSTR_WORK_TYPE_DISPATCH);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_COMPUTE].utctx)))
+      panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_COMPUTE, cmdbuf,
+                                             PANVK_INSTR_WORK_TYPE_DISPATCH);
 
    cmd_dispatch(cmdbuf, &info);
+
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct cs_async_op trace_op = cs_defer(dev->csf.sb.all_iters_mask, 0);
+   if (likely(!u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_COMPUTE].utctx)))
+      return;
 
    struct panvk_instr_end_args instr_info = {
       .dispatch = {
@@ -1234,10 +1240,9 @@ panvk_per_arch(CmdDispatchBase)(VkCommandBuffer commandBuffer,
          .group_size_y = shader->cs.local_size.y,
          .group_size_z = shader->cs.local_size.z,
       }};
-   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    panvk_per_arch(panvk_instr_end_work_async)(
       PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH,
-      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+      &instr_info, trace_op);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1252,16 +1257,21 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
       .barrier = g2_dispatch_barrier(),
    };
 
-   panvk_per_arch(panvk_instr_begin_work)(
-      PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH_INDIRECT);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_COMPUTE].utctx)))
+      panvk_per_arch(panvk_instr_begin_work)(
+         PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH_INDIRECT);
 
    cmd_dispatch(cmdbuf, &info);
 
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const struct cs_async_op trace_op = cs_defer(dev->csf.sb.all_iters_mask, 0);
+   if (likely(!u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_COMPUTE].utctx)))
+      return;
+
    struct panvk_instr_end_args instr_info = {.dispatch_indirect = {
                                                 .buffer_gpu = buffer_gpu,
                                              }};
    panvk_per_arch(panvk_instr_end_work_async)(
       PANVK_SUBQUEUE_COMPUTE, cmdbuf, PANVK_INSTR_WORK_TYPE_DISPATCH_INDIRECT,
-      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+      &instr_info, trace_op);
 }

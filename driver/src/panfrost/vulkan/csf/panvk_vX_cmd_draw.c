@@ -7927,10 +7927,12 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
       state->render.g2_rt_dirty = state->render.g2_rt_read = 0;
    }
 
-   panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
-                                          PANVK_INSTR_WORK_TYPE_RENDER);
-   panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_FRAGMENT, cmdbuf,
-                                          PANVK_INSTR_WORK_TYPE_RENDER);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_VERTEX_TILER].utctx)))
+      panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf,
+                                             PANVK_INSTR_WORK_TYPE_RENDER);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_FRAGMENT].utctx)))
+      panvk_per_arch(panvk_instr_begin_work)(PANVK_SUBQUEUE_FRAGMENT, cmdbuf,
+                                             PANVK_INSTR_WORK_TYPE_RENDER);
 }
 
 static void
@@ -9502,12 +9504,15 @@ panvk_per_arch(CmdEndRendering2KHR)(
          .fb = &cmdbuf->state.gfx.render.fb.layout,
       }};
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   panvk_per_arch(panvk_instr_end_work_async)(
-      PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
-      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
-   panvk_per_arch(panvk_instr_end_work_async)(
-      PANVK_SUBQUEUE_FRAGMENT, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
-      &instr_info, cs_defer(dev->csf.sb.all_iters_mask, 0));
+   const struct cs_async_op trace_op = cs_defer(dev->csf.sb.all_iters_mask, 0);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_VERTEX_TILER].utctx)))
+      panvk_per_arch(panvk_instr_end_work_async)(
+         PANVK_SUBQUEUE_VERTEX_TILER, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
+         &instr_info, trace_op);
+   if (unlikely(u_trace_enabled(cmdbuf->utrace.uts[PANVK_SUBQUEUE_FRAGMENT].utctx)))
+      panvk_per_arch(panvk_instr_end_work_async)(
+         PANVK_SUBQUEUE_FRAGMENT, cmdbuf, PANVK_INSTR_WORK_TYPE_RENDER,
+         &instr_info, trace_op);
 }
 
 static void
