@@ -48,6 +48,31 @@ sh tools/wsl-build.sh <标签> --droiddeck
 - 单独跑一个计算着色器（只用缓冲区的）并和原厂比：`wsl -d Ubuntu-26.04 -u root -- sh tools/csrun-build.sh` 编出 `tools/build/bin/vulkan_csrun`，放到平板 `/data/local/tmp/mali-g2/csrun/`，`./vulkan_csrun <驱动 .so> <工作组数> <随机数上限> <次数> <SPIR-V>...`，打印每个缓冲区的哈希和有几次结果不同。`CSRUN_LOAD=<目录>` 用 `<绑定号>.bin` 当输入，`CSRUN_DUMP=<目录>` 存结果。原厂库是 `/vendor/lib64/hw/vulkan.mali.so`，要 `LD_LIBRARY_PATH=/vendor/lib64/egl:/vendor/lib64/hw:/vendor/lib64`。**工作组数要给到 100 以上**：只给几个时，工作组互相影响的错误出不来。
 - 给 DroidDeck 会话加环境变量：写 `/sdcard/Android/data/com.droiddeck.launcher/files/droiddeck-env`，每行一个 `KEY=VALUE`，属主和同目录的 `driver-setup.txt` 一样，权限 660。它在会话启动时读一次，对会话里所有进程有效，包括游戏；删掉文件再重启会话就还原。让 Steam overlay 透明的那几行见 2.72 第 10、11 条，**只能配 exp420 或更新的包**：配 exp419 会把内存占满。
 
+### 检查 DroidDeck 线性显示缓冲
+
+用 [display_probe.py](../analysis/display_probe.py) 和 [vulkan_display_probe.c](../vulkan_display_probe.c) 验证 0.9.0 的分配协议和驱动导入（2.72 §118）。从仓库根目录在 WSL 构建，按本机情况调整 sysroot。
+
+```sh
+/opt/android-ndk-r29/toolchains/llvm/prebuilt/linux-x86_64/bin/clang \
+  --target=aarch64-linux-gnu --sysroot=/root/ddeck/sysroot -fuse-ld=lld \
+  --rtlib=libgcc --unwindlib=libgcc -Idriver/include -Wall -Wextra -Werror \
+  -O2 tools/vulkan_display_probe.c -o /tmp/display -ldl
+```
+
+将程序和 Python 文件经 Resilio 送到平板，核对摘要，放到 DroidDeck 的 `files` 下独立临时目录中，给程序执行权限。合成器已启动、零拷贝开启时，以应用用户在该目录运行。最后一个参数须指向待测 Linux 驱动，示例假定只装了一份。
+
+```sh
+X="$PWD/../linuxfs"
+ld="$X/usr/lib/ld-linux-aarch64.so.1"
+L="$X/usr/lib/aarch64-linux-gnu"
+export PYTHONHOME="$X/usr" MESA_SHADER_CACHE_DISABLE=true
+"$ld" --library-path "$L" "$X/usr/bin/python3" -B display_probe.py \
+  ../.wayland-rt/droiddeck-display-buffers "$ld" --library-path "$L" \
+  ./display ../linux_vulkan_drivers/*/libvulkan_panfrost.so
+```
+
+检查四种格式的分配状态。对 XB24、AB24 各取一个独立的 1280×720 线性缓冲，预期行距 5120 字节、零偏移、容量 3686400 字节。通过标准输入传入新分配的 dma-buf，核对导出前后设备号和 inode，GPU 清为不透明红色后通过原 fd 同步读回，逐像素比对。不提交到显示器。不要用已有画面的缓冲运行清色程序。
+
 ### DX12 和 Vulkan 对照
 
 [基准](../translation/measure.py) 只测离屏计算和 UAV 同步。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
@@ -197,6 +222,10 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 **检查刷新率（2.72 §76）。** 验证 60 fps 时用 `python3 live_frames.py read "$RUN" --fixed-view --target-fps 60 >summary.json`。工具逐份读取 `win/*.sf` 首行的刷新周期，允许整纳秒取整误差。其余检查通过后，若任一份低于 60 Hz，仍写出完整摘要，再以状态码 1 退出。`refresh.min_hz` 给出最低刷新率，`period_ns_counts` 按周期统计份数，`below_target` 列出不达标的文件。省略 `--target-fps` 时不输出 `refresh`。通过此检查只说明采样时报告的刷新率足够，还须核对各段实际上屏间隔及长帧。比较两档性能时也要核对刷新率是否中途切换。
 
 `refresh.cadence` 按 `mode` 汇总各计时窗口内部相邻两次上屏的间隔，排除过渡段，不跨窗口计算。每档 `fps` 为总间隔数除以这些间隔的总时长（秒），同时报告超过 20 ms 的比例 `over20_pct`、P99 `p99_ms` 和最大间隔 `max_ms`。仅当所有上屏记录报告同一刷新周期时，才输出 `refresh_intervals`，把每个间隔四舍五入到最近的整数个刷新周期后计数。
+
+指定 `--target-fps` 还会按 `mode` 输出 `refresh.layer_timing`（2.72 §118）。[AOSP FrameTracker](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/services/surfaceflinger/FrameTracker.cpp#169) 的第二、三列分别为实际上屏和图层就绪时间，后者不能代表游戏渲染结束。只配对同窗相邻上屏记录，两端就绪时间须有效且递增，缺失或冲突时不跨行补对。`ready_pairs` 为有效对数，`present_over20`、`present_over20_with_ready`、`both_over20` 分别统计上屏间隔超过 20 ms、其中可配对、其中就绪间隔也超过 20 ms 的数量。
+
+`ready_to_present_ms` 是就绪到上屏的延时中位数，`long_gap_delay_change_ms` 是各可配对长间隔后帧延时减前帧延时的中位数，无数据时为 `null`。`gpu_cycles_per_present` 和 `gpu_cycles_per_second` 用整机 GPU 活跃周期总量分别除以窗内上屏间隔总数、各窗上屏跨度之和（秒）。`gpu_cycles_per_second_at_target` 用每次上屏周期数乘目标帧率，估算工作量不变时的需求。
 
 指定 `--target-fps` 时，`refresh.longest_intervals` 与 `runs` 逐项对应，给出各窗最长上屏间隔的 `start_ns`、`end_ns`、`duration_ms` 和 `samples`。以采样中点严格落在间隔内为准，累加 `gpu_cycles`、`compute_jobs` 和 `fragment_jobs`，包括后台 GPU 工作。无采样时这三项为 `null`。遇长空档可对照 Wayland 图层显隐和缓冲尺寸、格式。去掉 `--fixed-view` 重算仅供诊断，不能计入通过固定视角检查的轮次（2.72 §113）。
 
