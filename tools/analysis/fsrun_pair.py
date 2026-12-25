@@ -59,8 +59,7 @@ def schedule(modes, pairs, warmup):
         yield second, True
 
 
-def run(case, modes, command, pairs, warmup, timeout):
-    expected = None
+def run_session(case, modes, command, pairs, warmup, timeout, expected):
     with ExitStack() as stack:
         workers = {mode: stack.enter_context(worker(
             [arg.replace("{mode}", mode) for arg in command], timeout)) for mode in modes}
@@ -78,6 +77,19 @@ def run(case, modes, command, pairs, warmup, timeout):
             if measured:
                 print(case, mode, window)
                 print(result, flush=True)
+    return expected
+
+
+def run(case, modes, command, pairs, warmup, timeout, sessions=1):
+    if sessions < 1 or pairs < sessions:
+        raise ValueError("Each session needs at least one pair")
+    expected = None
+    per_session, remainder = divmod(pairs, sessions)
+    for i in range(sessions):
+        label = case if sessions == 1 else f"{case}@{i + 1}"
+        order = modes if i % 2 == 0 else modes[::-1]
+        expected = run_session(label, order, command, per_session + (i < remainder),
+                               warmup, timeout, expected)
 
 
 def main():
@@ -85,6 +97,9 @@ def main():
     parser.add_argument("--case", required=True)
     parser.add_argument("--modes", nargs=2, default=["old", "new"])
     parser.add_argument("--pairs", type=int, default=6)
+    parser.add_argument("--sessions", type=int, default=1,
+                        help="split pairs across fresh worker sets, reversing launch order "
+                             "and reporting each as case@N")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--timeout", type=int, default=90)
     parser.add_argument("command", nargs="+", help="command with a {mode} placeholder")
@@ -96,7 +111,10 @@ def main():
         parser.error("use distinct modes and single-word labels")
     if args.pairs < 1 or args.warmup < 0 or args.timeout < 1:
         parser.error("invalid pairs, warmup or timeout")
-    run(args.case, args.modes, args.command, args.pairs, args.warmup, args.timeout)
+    if not 1 <= args.sessions <= args.pairs:
+        parser.error("--sessions must be between 1 and --pairs")
+    run(args.case, args.modes, args.command, args.pairs, args.warmup, args.timeout,
+        args.sessions)
 
 
 if __name__ == "__main__":
