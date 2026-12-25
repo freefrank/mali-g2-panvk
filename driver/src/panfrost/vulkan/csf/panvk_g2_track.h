@@ -229,6 +229,8 @@ g2_track_add_shader(struct g2_ranges *w, struct g2_ranges *a,
       w->all = true;
    if (!m->valid || m->unknown_w || m->unknown_r || m->global_r)
       a->all = true;
+   if (a->all && w->all)
+      return;
    for (uint32_t k = 0; k < m->count; k++) {
       const struct panvk_g2_mem_use *u = &m->use[k];
 
@@ -237,8 +239,11 @@ g2_track_add_shader(struct g2_ranges *w, struct g2_ranges *a,
 
          if (!g2_track_use_range(ds, u, e, &lo, &hi)) {
             a->all = true;
-            w->all |= u->write;
-            continue;
+            if (u->write) {
+               w->all = true;
+               return;
+            }
+            break;
          }
          g2_ranges_add(a, lo, hi);
          if (u->write)

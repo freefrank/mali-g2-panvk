@@ -1813,10 +1813,18 @@ panvk_per_arch(g2_track_dispatch)(struct panvk_cmd_buffer *cmdbuf,
       struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
       g2_track_add_shader(w, a, ds, m);
+      if (!m->simg_count)
+         return;
       g2_track_views_begin(dev, &cmdbuf->g2_view_cache);
       for (uint32_t k = 0; k < m->simg_count; k++) {
          uint64_t lo, hi;
 
+         if (a->all) {
+            if (w->all)
+               return;
+            if (!m->simg[k].write)
+               continue;
+         }
          if (!list || !dev->g2_views.ht ||
              !g2_track_desc_view(dev, &cmdbuf->g2_view_cache, ds, m->simg[k].set, m->simg[k].index,
                                  &lo, &hi)) {

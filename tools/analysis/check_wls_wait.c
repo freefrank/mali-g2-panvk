@@ -14,6 +14,47 @@ static struct panvk_device dev;
 static struct panvk_cmd_buffer cmd;
 static struct panvk_shader shader;
 
+static void check_dispatch_ranges(void)
+{
+   struct panvk_descriptor_set set = {0};
+   struct panvk_shader cs = {0};
+   struct panvk_g2_mem_info *m = &cs.desc_info.g2_mem;
+   struct g2_ranges *a = &cmd.state.g2_track.a[PANVK_SUBQUEUE_COMPUTE][1];
+   struct g2_ranges *w = &cmd.state.g2_track.w[PANVK_SUBQUEUE_COMPUTE][1];
+
+   cmd.vk.base.device = &dev.vk;
+   cmd.state.compute.desc_state.sets[0] = &set;
+   set.dyn_bufs[0].dev_addr = 4096;
+   set.dyn_bufs[0].size = 32;
+   cmd.state.compute.desc_state.dyn_buf_offsets[0][0] = 256;
+   m->valid = true;
+   m->count = 2;
+   m->use[0] = (struct panvk_g2_mem_use){.set = 1, .count = 16};
+   m->use[1] = (struct panvk_g2_mem_use){.write = 1, .dyn = 1, .count = 1};
+   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   if (!a->all || w->all || w->count != 1 || w->r[0].lo != 4352 || w->r[0].hi != 4384)
+      abort();
+
+   m->count = 0;
+   m->simg_count = 2;
+   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   if (!a->all || w->all || w->count != 1)
+      abort();
+   m->simg[1].write = true;
+   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   if (!a->all || !w->all)
+      abort();
+
+   g2_ranges_clear(a);
+   g2_ranges_clear(w);
+   m->simg_count = 0;
+   m->count = 2;
+   m->use[0].write = true;
+   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   if (!a->all || !w->all)
+      abort();
+}
+
 static void check_tls_desc(void)
 {
    struct panvk_tls_state tls = {0};
@@ -112,6 +153,7 @@ static void check(bool secondary, unsigned active, uint64_t bytes, bool wls, boo
 }
 int main(void)
 {
+   check_dispatch_ranges();
    check_tls_desc();
    const char *budget = getenv("PANVK_G2_WLS_BUDGET_MB");
    if (!budget || !getenv("PANVK_G2_VT_TRACK"))
