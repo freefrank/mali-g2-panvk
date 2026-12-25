@@ -101,6 +101,10 @@ export PYTHONHOME="$X/usr" MESA_SHADER_CACHE_DISABLE=true
 
 逐格式检查 1280×720 MAILBOX 交换链，前 12 帧逐像素核对颜色和 alpha，随后 96 帧计时，含每帧 `vkQueueWaitIdle` 和 Wayland 往返。只计时时改用 `export WSI_BENCH_ONLY=1` 跳过读回，仍保留预热和连接数检查。WSI 要求隐式同步、服务缺失或拒绝分配时用 `fallback` 核对回退。
 
+**核对实际交帧路径（2.72 §120）。** 仅在待测进程启动前设 `MESA_VK_WSI_DEBUG=wayland`，按 `wsi-wayland` 筛日志。按进程、表面和交换链分别核对创建后的前 N 次提交及序号为 256 倍数的提交，N 为交换链图像数。四格式探针在每链 4 张图、108 次提交时应有 16 行。日志抽样，不能用行数推算帧率。
+
+`device` 是该 Wayland 显示端报告的主设备，`same` 是设备匹配结果，`dd` 表示公布了 `droiddeck_ahb_v1`。`native` 标记原生缓冲，`blit=0` 表示这条交换链没有 WSI 中转复制，`explicit` 与 `sync_file` 分别记录显式同步和 dma-buf 信号量状态。结合尺寸、格式、修饰符、行距和 `inode` 核对两端持有的 dma-buf。非原生缓冲或查询失败时 inode 为零。游戏到 Gamescope 与 Gamescope 到 DroidDeck 须分开检查，内层无中转不能证明外层直显。
+
 ### DX12 和 Vulkan 对照
 
 [基准](../translation/measure.py) 只测离屏计算和 UAV 同步。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
