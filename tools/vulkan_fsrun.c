@@ -22,6 +22,8 @@
  *   FSRUN_OUTPUT=s<S>b<N>     select a compute storage image or file-backed SSBO for readback
  *   FSRUN_RESET_s<S>b<N>=1    restore this file-backed SSBO before each repeat (e.g. counters)
  *   FSRUN_TEX_FILE_b<N>=file  raw tightly packed mip 0 of a single 2D image
+ *   FSRUN_FIRST_LAYER_b<N>=1  repeat one raw layer across a sampled 2D array. Use only when
+ *                             the shader reads layer zero or all layers are identical.
  *   FSRUN_GROUPS=XxY          explicit compute group counts, independent of output size
  *   FSRUN_INDIRECT=1          submit FSRUN_GROUPS through a host-filled indirect buffer
  *   FSRUN_ROBUST=1            require robustBufferAccess
@@ -29,7 +31,7 @@
  *   FSRUN_STREAM=1            reuse the pipeline, read one run command per line until EOF
  *   FSRUN_WINDOW=1            print submit loop bounds in CLOCK_MONOTONIC_RAW ns
  *   FSRUN_TEX_FORMAT_b<N>=F   VkFormat of that image: 97 RGBA16F (default), 100 R32F, 37 RGBA8,
- *                             109 RGBA32F, 103 RG32F, 131-146 BC1-BC7 (random blocks; the mode
+ *                             109 RGBA32F, 103 RG32F, 126 D32F, 131-146 BC1-BC7 (random blocks; the mode
  *                             setting does not apply, width and height must be multiples of 4)
  *   FSRUN_TEX_MODE_b<N>=M     0 smooth pattern plus noise in [0.05, 0.95] (default), 1 constant
  *                             0.5, 2 depth-like: ramp across x with steps
@@ -37,6 +39,7 @@
  *   FSRUN_SSBO_b<N>=file      storage buffer bytes, descriptor range equals file size
  *   FSRUN_TEX_STORAGE_b<N>=1  add STORAGE usage to this sampled image, e.g. for layout tests
  *   FSRUN_NEAREST_b<N>=1      nearest filtering for a non-comparison sampler (default linear)
+ *   FSRUN_SHADOW_b<N>=1       separate sampler with linear LESS_OR_EQUAL and opaque white border
  *   FSRUN_DYN_UBO=off         uniform buffers are UNIFORM_BUFFER_DYNAMIC: the contents start at
  *                             byte off of the buffer and off is the dynamic offset
  *   FSRUN_UBO_RANGE=bytes     descriptor range of every uniform buffer (default: whole buffer)
@@ -790,7 +793,7 @@ main(int argc, char **argv)
       .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
       .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
-   VkSampler sampler, sampler_cmp, nearest = VK_NULL_HANDLE;
+   VkSampler sampler, sampler_cmp, nearest = VK_NULL_HANDLE, shadow = VK_NULL_HANDLE;
    CHECK(vkCreateSampler(device, &sci, NULL, &sampler));
    sci.compareEnable = VK_TRUE;
    sci.compareOp = VK_COMPARE_OP_LESS_OR_EQUAL;
@@ -870,7 +873,21 @@ main(int argc, char **argv)
          if (!b->depth && (b->type == VK_DESCRIPTOR_TYPE_SAMPLER ||
                            b->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)) {
             const char *filter = env_sb("FSRUN_NEAREST", b->set, b->binding);
-            if (filter && atoi(filter)) {
+            const char *compare = env_sb("FSRUN_SHADOW", b->set, b->binding);
+            if (compare && !strcmp(compare, "1")) {
+               if (b->type != VK_DESCRIPTOR_TYPE_SAMPLER || (filter && atoi(filter))) {
+                  fprintf(stderr, "set %u binding %u: FSRUN_SHADOW needs a separate linear sampler\n",
+                          b->set, b->binding);
+                  return 2;
+               }
+               if (!shadow) {
+                  VkSamplerCreateInfo si = sci;
+                  si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                  si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+                  CHECK(vkCreateSampler(device, &si, NULL, &shadow));
+               }
+               dii[e].sampler = shadow;
+            } else if (filter && atoi(filter)) {
                if (!nearest) {
                   VkSamplerCreateInfo ni = sci;
                   ni.compareEnable = VK_FALSE;
@@ -892,7 +909,8 @@ main(int argc, char **argv)
             const uint32_t layers = (cube ? 6 : 1) * (b->arrayed ? (cube ? 2 : 4) : 1);
             const VkImageViewType vtype = cube ? (b->arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE)
                                                : (b->arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D);
-            const VkImageAspectFlags aspect = b->depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+            const VkImageAspectFlags aspect = f == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                                        : VK_IMAGE_ASPECT_COLOR_BIT;
             const uint32_t bc = bc_block_bytes(f);
             if (!bytes_per_texel(f) && !bc) { fprintf(stderr, "binding %u: format %d unsupported\n", b->binding, f); return 1; }
             VkImage image;
@@ -900,9 +918,23 @@ main(int argc, char **argv)
             uint32_t tw = target ? w : cube ? 256 : tex_w, th = target ? h : cube ? 256 : tex_h;
             const char *extent = env_sb("FSRUN_TEX_SIZE", b->set, b->binding);
             const char *file = env_sb("FSRUN_TEX_FILE", b->set, b->binding);
+            const char *first = env_sb("FSRUN_FIRST_LAYER", b->set, b->binding);
+            const int repeat_layer = first && !strcmp(first, "1");
+            const char *storage = env_sb("FSRUN_TEX_STORAGE", b->set, b->binding);
+            const VkImageUsageFlags extra = storage && atoi(storage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
+            if (repeat_layer && (!file || cube || !b->arrayed || b->type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || extra)) {
+               fprintf(stderr, "set %u binding %u: FSRUN_FIRST_LAYER needs a file-backed sampled 2D array\n",
+                       b->set, b->binding);
+               return 2;
+            }
+            if (f == VK_FORMAT_D32_SFLOAT && (extra || b->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) {
+               fprintf(stderr, "set %u binding %u: depth storage images unsupported\n", b->set, b->binding);
+               return 2;
+            }
             if ((extent && (cube || !parse_extent(extent, &tw, &th))) ||
                 tw > props.limits.maxImageDimension2D || th > props.limits.maxImageDimension2D ||
-                (file && (layers != 1 || b->count != 1))) {
+                (bc && (tw % 4 || th % 4)) ||
+                (file && ((layers != 1 && !repeat_layer) || b->count != 1))) {
                fprintf(stderr, "set %u binding %u: invalid image size or raw image shape\n", b->set, b->binding);
                return 2;
             }
@@ -913,8 +945,6 @@ main(int argc, char **argv)
                fprintf(stderr, "set %u binding %u: format %u requires raw texels\n", b->set, b->binding, f);
                return 2;
             }
-            const char *storage = env_sb("FSRUN_TEX_STORAGE", b->set, b->binding);
-            const VkImageUsageFlags extra = storage && atoi(storage) ? VK_IMAGE_USAGE_STORAGE_BIT : 0;
             IMAGE_EX(image, dii[e].imageView, f, tw, th,
                   VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                   extra |

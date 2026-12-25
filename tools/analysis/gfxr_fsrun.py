@@ -30,7 +30,7 @@ def positive(n):
     return n
 
 
-def prepare(manifest, index, dest, *, buffer_output=None):
+def prepare(manifest, index, dest, *, buffer_output=None, depth=(), first_layer=()):
     if buffer_output == "":
         raise ValueError("Empty storage buffer selection")
     entries = json.loads(manifest.read_text(encoding="utf-8"))
@@ -55,6 +55,8 @@ def prepare(manifest, index, dest, *, buffer_output=None):
     seen = set()
     images = set()
     buffers = set()
+    depth = set(depth)
+    first_layer = set(first_layer)
 
     def resource(filename, size):
         # Use adjacent files only, even when the dump records absolute paths.
@@ -111,14 +113,31 @@ def prepare(manifest, index, dest, *, buffer_output=None):
             raise ValueError(f"{key}: aliased images are unsupported")
         images.add(d["imageId"])
         w, h, z = d["extent"]
-        if (d["imageType"] != "VK_IMAGE_TYPE_2D" or z != 1 or d["layers"] != 1
-                or d["sampleCount"] != 1 or len(d["subresources"]) != 1):
-            raise ValueError(f"{key}: expected a single 2D subresource")
-        r = d["subresources"][0]
-        if (r["aspect"] != "COLOR" or r["mipLevel"] or r["arrayLayer"] or r["depth"]
-                or r["dimensions"] != d["extent"]):
-            raise ValueError(f"{key}: expected color mip zero")
-        fmt, stride = FORMATS[d["format"].removeprefix("VK_FORMAT_")]
+        if d["imageType"] != "VK_IMAGE_TYPE_2D" or z != 1 or d["sampleCount"] != 1:
+            raise ValueError(f"{key}: expected a single-sampled 2D image")
+        if key in first_layer:
+            if target or positive(d["layers"]) == 1:
+                raise ValueError(f"{key}: expected a sampled image array")
+            first_layer.remove(key)
+            env[f"FSRUN_FIRST_LAYER_{key}"] = 1
+        elif d["layers"] != 1:
+            raise ValueError(f"{key}: array layers require explicit --first-layer")
+        resources = d["subresources"]
+        if key in depth:
+            if target or d["format"] not in ("VK_FORMAT_D32_SFLOAT", "VK_FORMAT_D32_SFLOAT_S8_UINT"):
+                raise ValueError(f"{key}: expected a sampled D32 image")
+            depth.remove(key)
+            resources = [r for r in resources if r["aspect"] == "DEPTH"]
+            fmt, stride = 126, 4
+        else:
+            if any(r["aspect"] != "COLOR" for r in resources):
+                raise ValueError(f"{key}: expected color or explicit --depth")
+            fmt, stride = FORMATS[d["format"].removeprefix("VK_FORMAT_")]
+        if len(resources) != 1:
+            raise ValueError(f"{key}: expected one subresource for the selected aspect")
+        r = resources[0]
+        if r["mipLevel"] or r["arrayLayer"] or r["depth"] or r["dimensions"] != d["extent"]:
+            raise ValueError(f"{key}: expected mip zero and layer zero")
         size = positive(w) * positive(h) * stride
         if r["size"] != size:
             raise ValueError(f"{key}: expected tightly packed pixels")
@@ -139,6 +158,8 @@ def prepare(manifest, index, dest, *, buffer_output=None):
             env[f"FSRUN_TEX_FILE_{key}"] = stage(f"{key}.bin", r["beforeFile"], size)
         else:
             env[f"FSRUN_TEX_FILE_{key}"] = stage(f"{key}.bin", r["file"], size)
+    if depth or first_layer:
+        raise ValueError(f"Missing sampled images: {sorted(depth | first_layer)}")
     if "reference.bin" not in sources:
         if buffer_output is not None:
             raise ValueError(f"Missing storage buffer {buffer_output}")
@@ -157,8 +178,13 @@ if __name__ == "__main__":
     parser.add_argument("dispatch_index", type=int)
     parser.add_argument("new_directory", type=Path)
     parser.add_argument("--buffer-output", help="choose a storage buffer (e.g. s0b9) instead of an image")
+    parser.add_argument("--depth", action="append", default=[], metavar="KEY",
+                        help="use only the D32 depth aspect of a sampled image (repeatable)")
+    parser.add_argument("--first-layer", action="append", default=[], metavar="KEY",
+                        help="repeat layer zero of a sampled array when the shader only reads it (repeatable)")
     args = parser.parse_args()
     try:
-        prepare(args.manifest, args.dispatch_index, args.new_directory, buffer_output=args.buffer_output)
+        prepare(args.manifest, args.dispatch_index, args.new_directory, buffer_output=args.buffer_output,
+                depth=args.depth, first_layer=args.first_layer)
     except (OSError, KeyError, ValueError, TypeError, IndexError) as err:
         parser.error(f"cannot stage dump: {err}")
