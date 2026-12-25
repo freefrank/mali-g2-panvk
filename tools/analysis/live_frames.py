@@ -148,7 +148,7 @@ def sample(folder, live, pid, sampler, slot=6, *, devfreq=False):
         (folder / "devfreq.json").write_text(json.dumps(readings))
 
 
-def presents(folder, *, periods=None):
+def presents(folder, *, periods=None, ready=None):
     files = sorted(folder.glob("*.sf"), key=lambda p: int(p.stem))
     layers = folder / "list"
     if layers.exists():
@@ -164,8 +164,19 @@ def presents(folder, *, periods=None):
             if not header.isdecimal() or not 0 < int(header) < 2**63:
                 raise ValueError(f"Invalid SurfaceFlinger refresh period at {path}")
             periods[path.name] = int(header)
-        current = {int(fields[1]) for line in lines
-                   if len(fields := line.split()) == 3 and 0 < int(fields[1]) < 2**62}
+        current = set()
+        for line in lines:
+            fields = line.split()
+            if len(fields) != 3 or not 0 < (stamp := int(fields[1])) < 2**62:
+                continue
+            current.add(stamp)
+            # FrameTracker dumps desired, actual and frame-ready timestamps.
+            # A pending fence may resolve in a later, overlapping dump.
+            if ready is not None and fields[2].isdecimal():
+                value = int(fields[2])
+                if 0 < value <= stamp:
+                    if ready.setdefault(stamp, value) != value:
+                        ready[stamp] = None
         if not current or (previous is not None and previous.isdisjoint(current)):
             raise ValueError(f"Empty or non-overlapping SurfaceFlinger history at {path}")
         seen.update(current)
@@ -198,6 +209,38 @@ def cadence(mode, intervals_ns, periods):
     return result
 
 
+def layer_timing(mode, windows, ready, cycles, target_fps):
+    """Only compare the same pair of layer buffers, never across a missing row."""
+    total = elapsed = long = valid = long_valid = long_ready = 0
+    latency = []
+    growth = []
+    for t in windows:
+        total += len(t) - 1
+        elapsed += t[-1] - t[0]
+        latency.extend(p - ready[p] for p in t if ready.get(p))
+        for a, b in zip(t, t[1:]):
+            late = b - a > 20_000_000
+            long += late
+            x, y = ready.get(a), ready.get(b)
+            if not x or not y or y <= x:
+                continue
+            valid += 1
+            if late:
+                long_valid += 1
+                long_ready += y - x > 20_000_000
+                growth.append((b - y) - (a - x))
+
+    # Device-wide counters include the compositor and any other GPU work.
+    return dict(mode=mode, intervals=total, ready_pairs=valid,
+                present_over20=long, present_over20_with_ready=long_valid,
+                both_over20=long_ready,
+                ready_to_present_ms=statistics.median(latency) / 1e6 if latency else None,
+                long_gap_delay_change_ms=statistics.median(growth) / 1e6 if growth else None,
+                gpu_cycles_per_present=cycles / total,
+                gpu_cycles_per_second=cycles * 1e9 / elapsed,
+                gpu_cycles_per_second_at_target=cycles * target_fps / total)
+
+
 def longest_interval(t, gaps, counts, a, b):
     """Report work observed between two presents, including background GPU work."""
     i = gaps.index(max(gaps))
@@ -222,7 +265,8 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
     if target_fps is not None:
         target_fps = positive_fps(target_fps)
         periods = {}
-    times = presents(folder / "win", periods=periods)
+    ready = {} if periods is not None else None
+    times = presents(folder / "win", periods=periods, ready=ready)
     windows = json.loads((folder / "windows.json").read_text())
     slot_file = folder / "slot.json"
     slot = json.loads(slot_file.read_text()) if slot_file.exists() else 6
@@ -239,6 +283,9 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         raise ValueError("Invalid counter timestamps")
     runs = []
     intervals = {mode: [] for mode in order}
+    layer_windows = {mode: [] for mode in order}
+    cycles = Counter()
+    gpu_column = tuple(COUNTERS).index("gpu_per_frame") + 1
     longest = []
     freq_file = folder / "devfreq.json"
     readings = json.loads(freq_file.read_text()) if freq_file.exists() else None
@@ -258,6 +305,8 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         gaps = [r-l for l, r in zip(t, t[1:])]
         if periods is not None:
             intervals[mode].extend(gaps)
+            layer_windows[mode].append(t)
+            cycles[mode] += sum(v[gpu_column] for v in c)
             longest.append(longest_interval(t, gaps, counts, a, b))
         d = sorted(gap / 1e6 for gap in gaps)
         n = len(d)
@@ -290,6 +339,9 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
                                  period_ns_counts=Counter(map(str, periods.values())),
                                  below_target=[name for name, ns in periods.items() if ns > limit])
         result["refresh"]["cadence"] = [cadence(mode, gaps, periods) for mode, gaps in intervals.items()]
+        result["refresh"]["layer_timing"] = [
+            layer_timing(mode, group, ready, cycles[mode], target_fps)
+            for mode, group in layer_windows.items()]
         result["refresh"]["longest_intervals"] = longest
     return result
 

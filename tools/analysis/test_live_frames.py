@@ -34,6 +34,37 @@ class LiveFramesTest(unittest.TestCase):
                 f.write(live.RECORD.pack(*row))
         (self.d / "perf.log").write_text("90 samples, 0 lost")
 
+    def test_pending_and_conflicting_ready_times(self):
+        (self.win / "0.sf").write_text("8333333\n0 100 0\n0 200 9223372036854775807\n0 300 290\n")
+        (self.win / "1.sf").write_text("8333333\n0 200 180\n0 300 288\n0 400 405\n")
+        ready = {}
+        self.assertEqual(live.presents(self.win, ready=ready), [100, 200, 300, 400])
+        self.assertEqual(ready, {200: 180, 300: None})
+
+    def test_long_ready_and_late_present_are_distinct(self):
+        # Equal present gaps. Only the second one was long before presentation.
+        windows = [[100, 125, 150], [300, 325, 350], [400, 425]]
+        ready = {100: 95, 125: 110, 150: 135, 300: 290, 350: 340, 400: 388, 425: 388}
+        result = live.layer_timing(0, [[t*10**6 for t in w] for w in windows],
+                                   {p*10**6: r*10**6 for p, r in ready.items()}, 500, 60)
+        self.assertEqual(result["intervals"], 5)
+        self.assertEqual(result["ready_pairs"], 2)
+        self.assertEqual(result["present_over20"], 5)
+        self.assertEqual(result["present_over20_with_ready"], 2)
+        self.assertEqual(result["both_over20"], 1)
+        self.assertEqual(result["long_gap_delay_change_ms"], 5)
+        self.assertEqual(result["gpu_cycles_per_second"], 4000)
+        self.assertEqual(result["gpu_cycles_per_second_at_target"], 6000)
+
+    def test_layer_summary_keeps_modes_when_ready_missing(self):
+        rows = live.summarize(self.d, target_fps=60)["refresh"]["layer_timing"]
+        self.assertEqual([r["mode"] for r in rows], [0, 1])
+        for r in rows:
+            self.assertEqual(r["ready_pairs"], 0)
+            self.assertIsNone(r["ready_to_present_ms"])
+            self.assertIsNone(r["long_gap_delay_change_ms"])
+            self.assertEqual(r["gpu_cycles_per_present"], 100)
+
     def test_actual_present_deduplication_and_raw_clock_offset(self):
         result = live.summarize(self.d)
         self.assertEqual(result["slot"], 6)
