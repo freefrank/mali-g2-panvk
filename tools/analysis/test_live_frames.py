@@ -57,10 +57,32 @@ class LiveFramesTest(unittest.TestCase):
         result = live.summarize(self.d, target_fps=60)
         check = result.pop("refresh")
         self.assertEqual(result, default)
+        self.assertEqual([c["intervals"] for c in check["cadence"]], [32, 32])
+        self.assertNotIn("refresh_intervals", check["cadence"][0])
         self.assertEqual(check["period_ns_counts"], {"16666667": 1, "8333333": 1})
         self.assertEqual(check["below_target"], [])
         self.assertEqual(live.summarize(self.d, target_fps=60.01)["refresh"]["below_target"],
                          ["0.sf"])
+
+    def test_cadence_counts_actual_intervals_and_keeps_long_frames(self):
+        ticks = [8_333_333, 16_666_666, 16_667_001, 25_000_000, 41_666_666]
+        c = live.cadence(None, ticks, {"0.sf": 8_333_333})
+        self.assertEqual(c["refresh_intervals"], {"1": 1, "2": 2, "3": 1, "5": 1})
+        self.assertEqual(c["over20_pct"], 40)
+        self.assertAlmostEqual(c["fps"], 5e9 / sum(ticks))
+        self.assertAlmostEqual(c["max_ms"], 41.666666)
+
+    def test_devfreq_excludes_transitions_and_allows_unavailable_domains(self):
+        readings = [[n + t, {"gpufreq_top": hz}] for n in range(0, 800, 100)
+                    for t, hz in [(10, 1), (21, 2), (31, 2), (50, 3), (99, 4)]]
+        path = self.d / "devfreq.json"
+        path.write_text(json.dumps(readings))
+        for run in live.summarize(self.d)["runs"]:
+            self.assertEqual(run["devfreq_hz_counts"]["gpufreq_top"], {"2": 2, "3": 1})
+            self.assertEqual(run["devfreq_hz_counts"]["gpufreq_core"], {})
+        path.write_text(json.dumps(readings[:-5]))
+        with self.assertRaisesRegex(ValueError, "Missing devfreq"):
+            live.summarize(self.d)
 
     def test_cli_reports_slow_dump_without_dropping_counters(self):
         path = self.win / "1.sf"

@@ -23,7 +23,8 @@ STEADY = (None,) * len(ORDER)
 # Mali G2.xml block indices plus two timestamps. Per-core events are summed
 # over all cores and can overlap. They are not elapsed GPU cycles.
 COUNTERS = {
-    "gpu_per_frame": 6, "compute_per_frame": 34, "fragment_per_frame": 50,
+    "gpu_per_frame": 6, "gpu_iter_active_per_frame": 8,
+    "compute_per_frame": 34, "fragment_per_frame": 50,
     "compute_jobs_per_present": 35, "fragment_jobs_per_present": 51,
     "tiler_jobs_per_present": 67, "tiler_active_per_present": 134,
     "triangles_per_present": 136, "visible_primitives_per_present": 141,
@@ -35,6 +36,8 @@ COUNTERS = {
     "dvs_warps_per_frame": 492, "icache_starved_per_frame": 418,
     "core_active_per_frame": 412, "tex_starved_per_frame": 424,
     "tex_stalled_per_frame": 498, "lsc_stalled_per_frame": 502,
+    "ls_read_short_per_frame": 431, "lsc_read_beats_per_frame": 442,
+    "lsc_external_read_beats_per_frame": 443, "lsc_write_beats_per_frame": 447,
     "tex_external_read_beats_per_frame": 445, "l2_external_read_beats_per_frame": 290,
     "l2_external_write_beats_per_frame": 305,
 }
@@ -69,9 +72,30 @@ def process_start(pid):
     return int(fields[19])
 
 
-def sample(folder, live, pid, sampler, slot=6):
+DEVFREQ = ("gpufreq_core", "gpufreq_top", "ddr_devfreq")
+
+
+def sample_frequencies(start_ns, readings):
+    deadline = start_ns + 2_000_000_000
+    while (now := time.monotonic_ns()) < deadline:
+        row = {}
+        for domain in DEVFREQ:
+            try:
+                value = int((Path("/sys/class/devfreq") / domain / "cur_freq").read_text())
+            except (OSError, ValueError):
+                continue
+            if value > 0:
+                row[domain] = value
+        readings.append([now, row])
+        delay = min(deadline, now + 100_000_000) - time.monotonic_ns()
+        if delay > 0:
+            time.sleep(delay / 1e9)
+
+
+def sample(folder, live, pid, sampler, slot=6, *, devfreq=False):
     order = STEADY if slot is None else ORDER
     windows = []
+    readings = []
     with ExitStack() as stack:
         if slot is None:
             started = process_start(pid)
@@ -90,7 +114,10 @@ def sample(folder, live, pid, sampler, slot=6):
                     struct.pack_into("<i", data, offset, mode)
                 time.sleep(0.45)
                 start = mark()
-                time.sleep(2)
+                if devfreq:
+                    sample_frequencies(start[0], readings)
+                else:
+                    time.sleep(2)
                 end = mark()
                 if proc.poll() is not None:
                     raise RuntimeError("Counter stopped")
@@ -115,6 +142,8 @@ def sample(folder, live, pid, sampler, slot=6):
         check_mapping(pid, live)
     (folder / "slot.json").write_text(json.dumps(slot))
     (folder / "windows.json").write_text(json.dumps(windows))
+    if devfreq:
+        (folder / "devfreq.json").write_text(json.dumps(readings))
 
 
 def presents(folder, *, periods=None):
@@ -151,6 +180,22 @@ def positive_fps(value):
     return fps
 
 
+def cadence(mode, intervals_ns, periods):
+    """Pool only consecutive presents inside measured windows of this mode."""
+    times = sorted(intervals_ns)
+    n = len(times)
+    result = dict(mode=mode, intervals=n, fps=n * 1e9 / sum(times),
+                  p99_ms=times[int(.99 * (n - 1))] / 1e6,
+                  max_ms=times[-1] / 1e6,
+                  over20_pct=100 * sum(t > 20_000_000 for t in times) / n)
+    # A header describes the current refresh period, not every timestamp in
+    # its history. Don't assign intervals to ticks if the display switched.
+    if len(set(periods.values())) == 1:
+        period = next(iter(periods.values()))
+        result["refresh_intervals"] = Counter(str((t + period // 2) // period) for t in times)
+    return result
+
+
 def summarize(folder, *, fixed_view=False, target_fps=None):
     periods = None
     if target_fps is not None:
@@ -172,6 +217,9 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
     if any(a[0] >= b[0] for a, b in zip(counts, counts[1:])):
         raise ValueError("Invalid counter timestamps")
     runs = []
+    intervals = {mode: [] for mode in order}
+    freq_file = folder / "devfreq.json"
+    readings = json.loads(freq_file.read_text()) if freq_file.exists() else None
     last = times[0]
     for mode, a, b in windows:
         if not last <= a[0] < b[0] <= times[-1]:
@@ -185,12 +233,22 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         c = [v for v in counts if lo < v[0] < hi]
         if not c or counts[0][0] > lo or counts[-1][0] < hi:
             raise ValueError("Incomplete counter coverage")
-        d = sorted((r-l)/1e6 for l, r in zip(t, t[1:]))
+        gaps = [r-l for l, r in zip(t, t[1:])]
+        if periods is not None:
+            intervals[mode].extend(gaps)
+        d = sorted(gap / 1e6 for gap in gaps)
         n = len(d)
         runs.append(dict(mode=mode, intervals=n, fps=n*1e9/(t[-1]-t[0]),
                          p95_ms=d[int(.95*(n-1))], over20_pct=100*sum(x > 20 for x in d)/n,
                          cpu_max_khz=[a[2], b[2]], battery_deci_c=[a[3], b[3]],
                          **{key: sum(v[i] for v in c)/n for i, key in enumerate(COUNTERS, 1)}))
+        if readings is not None:
+            rows = [row for stamp, row in readings if t[0] <= stamp <= t[-1]]
+            if not rows:
+                raise ValueError("Missing devfreq samples in measured window")
+            runs[-1]["devfreq_hz_counts"] = {
+                key: Counter(str(row[key]) for row in rows if key in row) for key in DEVFREQ
+            }
     # Compositor updates may continue at display rate even while the game
     # renders fewer frames. Reject the whole comparison, never just one mode.
     if fixed_view:
@@ -208,6 +266,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         result["refresh"] = dict(target_fps=target_fps, min_hz=1e9 / max(periods.values()),
                                  period_ns_counts=Counter(map(str, periods.values())),
                                  below_target=[name for name, ns in periods.items() if ns > limit])
+        result["refresh"]["cadence"] = [cadence(mode, gaps, periods) for mode, gaps in intervals.items()]
     return result
 
 
@@ -225,6 +284,9 @@ if __name__ == "__main__":
     steady.add_argument("folder", type=Path)
     steady.add_argument("pid", type=int)
     steady.add_argument("sampler", type=Path)
+    for command in (record, steady):
+        command.add_argument("--devfreq", action="store_true",
+                             help="sample readable GPU and DDR current frequencies every 100 ms")
     read = sub.add_parser("read")
     read.add_argument("folder", type=Path)
     read.add_argument("--fixed-view", action="store_true",
@@ -234,9 +296,9 @@ if __name__ == "__main__":
                            "if any dump reports a refresh rate below the target")
     args = parser.parse_args()
     if args.op == "sample":
-        sample(args.folder, args.live, args.pid, args.sampler.resolve(), args.slot)
+        sample(args.folder, args.live, args.pid, args.sampler.resolve(), args.slot, devfreq=args.devfreq)
     elif args.op == "steady":
-        sample(args.folder, None, args.pid, args.sampler.resolve(), None)
+        sample(args.folder, None, args.pid, args.sampler.resolve(), None, devfreq=args.devfreq)
     else:
         result = summarize(args.folder, fixed_view=args.fixed_view, target_fps=args.target_fps)
         print(json.dumps(result, indent=2))
