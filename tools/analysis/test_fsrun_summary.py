@@ -88,6 +88,10 @@ class FsrunSummaryTest(unittest.TestCase):
         a, b = result["pairs"]
         self.assertEqual(a["delta_us"], [5, -4])
         self.assertEqual(a["median_delta_us"], 0.5)
+        self.assertEqual(a["median_gap_us"], 0.01)
+        self.assertEqual(a["by_first"], {"0": {"pairs": 1, "median_delta_us": 5},
+                                         "1": {"pairs": 1, "median_delta_us": -4}})
+        self.assertEqual(b["by_first"], {"0": {"pairs": 1, "median_delta_us": -2}})
         self.assertEqual(b["variant"], "2")
         self.assertEqual(b["delta_us"], [-2])
         self.assertEqual(b["dropped_pairs"], 1)

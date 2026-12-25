@@ -71,6 +71,8 @@ def paired_runs(runs, baseline, end):
         if len({(r["frames"], r["passes"]) for r in group}) != 1:
             raise ValueError(f"Unequal workload for {case}")
         deltas = []
+        by_first = defaultdict(list)
+        gaps = []
         for i in range(0, len(group), 2):
             a, b = group[i:i+2]
             if a["mode"] == b["mode"]:
@@ -78,13 +80,20 @@ def paired_runs(runs, baseline, end):
             if b["end"] > end:
                 continue
             kept.extend((a, b))
+            first = a["mode"]
+            gaps.append(b["start"] - a["end"])
             if b["mode"] == baseline:
                 a, b = b, a
             deltas.append(b["submit_us"] - a["submit_us"])
+            by_first[first].append(deltas[-1])
         if not deltas:
             raise ValueError(f"No complete counter pairs for {case}")
         comparisons.append(dict(case=case, baseline=baseline, variant=variant,
                                 dropped_pairs=len(group) // 2 - len(deltas),
+                                median_gap_us=statistics.median(gaps) / 1000,
+                                by_first={mode: dict(pairs=len(values),
+                                                    median_delta_us=statistics.median(values))
+                                          for mode, values in by_first.items()},
                                 delta_us=deltas, median_delta_us=statistics.median(deltas)))
     return kept, comparisons
 

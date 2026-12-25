@@ -26,6 +26,7 @@
  *   FSRUN_INDIRECT=1          submit FSRUN_GROUPS through a host-filled indirect buffer
  *   FSRUN_ROBUST=1            require robustBufferAccess
  *   FSRUN_ROBUST_IMAGE=1      require robustImageAccess (Vulkan 1.3)
+ *   FSRUN_STREAM=1            reuse the pipeline, read one run command per line until EOF
  *   FSRUN_WINDOW=1            print submit loop bounds in CLOCK_MONOTONIC_RAW ns
  *   FSRUN_TEX_FORMAT_b<N>=F   VkFormat of that image: 97 RGBA16F (default), 100 R32F, 37 RGBA8,
  *                             109 RGBA32F, 103 RG32F, 131-146 BC1-BC7 (random blocks; the mode
@@ -396,7 +397,12 @@ main(int argc, char **argv)
    }
    const int robust = getenv("FSRUN_ROBUST") && atoi(getenv("FSRUN_ROBUST"));
    const int robust_image = getenv("FSRUN_ROBUST_IMAGE") && atoi(getenv("FSRUN_ROBUST_IMAGE"));
-   const int window = getenv("FSRUN_WINDOW") && atoi(getenv("FSRUN_WINDOW"));
+   const int stream = getenv("FSRUN_STREAM") && atoi(getenv("FSRUN_STREAM"));
+   if (stream && (compile_only || (getenv("FSRUN_RECORD") && atoi(getenv("FSRUN_RECORD"))))) {
+      fprintf(stderr, "FSRUN_STREAM requires a submitting pipeline\n");
+      return 2;
+   }
+   const int window = stream || (getenv("FSRUN_WINDOW") && atoi(getenv("FSRUN_WINDOW")));
 
    size_t spv_size;
    spv = read_file(argv[2], &spv_size);
@@ -1213,57 +1219,80 @@ main(int argc, char **argv)
    VkFence fence;
    CHECK(vkCreateFence(device, &fci, NULL, &fence));
    double *times = calloc(frames, sizeof(*times));
-   struct timespec start = {0}, end = {0};
-   for (uint32_t f = 0; f < frames + 2; f++) {
-      if (f > 1 && f <= frames)
-         for (unsigned j = 0; j < reset_count; j++)
-            memcpy(resets[j].dst, resets[j].src, resets[j].bytes);
-      /* f == 0: setup; 1..frames: the shader; frames + 1: readback. */
-      VkCommandBuffer cmd = cmds[f == 0 ? 0 : f <= frames ? 1 : 2];
-      VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
-         .pCommandBuffers = &cmd};
-      struct timespec t0, t1;
-      if (window && f == 1 && clock_gettime(CLOCK_MONOTONIC_RAW, &start)) {
-         perror("CLOCK_MONOTONIC_RAW");
-         return 1;
+   if (stream) {
+      puts("FSRUN_READY");
+      fflush(stdout);
+   }
+   do {
+      if (stream) {
+         char line[8];
+         if (!fgets(line, sizeof(line), stdin))
+            return ferror(stdin) ? 1 : 0;
+         if (strcmp(line, "run\n")) {
+            fprintf(stderr, "Expected run on stdin\n");
+            return 2;
+         }
       }
-      clock_gettime(CLOCK_MONOTONIC, &t0);
-      CHECK(vkQueueSubmit(queue, 1, &si, fence));
-      CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(60000000000)));
-      clock_gettime(CLOCK_MONOTONIC, &t1);
-      if (window && f == frames && clock_gettime(CLOCK_MONOTONIC_RAW, &end)) {
-         perror("CLOCK_MONOTONIC_RAW");
-         return 1;
+      struct timespec start = {0}, end = {0};
+      for (uint32_t f = 0; f < frames + 2; f++) {
+         if (f >= (stream ? 1u : 2u) && f <= frames)
+            for (unsigned j = 0; j < reset_count; j++)
+               memcpy(resets[j].dst, resets[j].src, resets[j].bytes);
+         /* f == 0: setup; 1..frames: the shader; frames + 1: readback. */
+         VkCommandBuffer cmd = cmds[f == 0 ? 0 : f <= frames ? 1 : 2];
+         VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
+            .pCommandBuffers = &cmd};
+         struct timespec t0, t1;
+         if (window && f == 1 && clock_gettime(CLOCK_MONOTONIC_RAW, &start)) {
+            perror("CLOCK_MONOTONIC_RAW");
+            return 1;
+         }
+         clock_gettime(CLOCK_MONOTONIC, &t0);
+         CHECK(vkQueueSubmit(queue, 1, &si, fence));
+         CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(60000000000)));
+         clock_gettime(CLOCK_MONOTONIC, &t1);
+         if (window && f == frames && clock_gettime(CLOCK_MONOTONIC_RAW, &end)) {
+            perror("CLOCK_MONOTONIC_RAW");
+            return 1;
+         }
+         CHECK(vkResetFences(device, 1, &fence));
+         if (f >= 1 && f <= frames)
+            times[f - 1] = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
       }
-      CHECK(vkResetFences(device, 1, &fence));
-      if (f >= 1 && f <= frames)
-         times[f - 1] = (double)(t1.tv_sec - t0.tv_sec) * 1e6 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e3;
-   }
-   /* Under libtrace_ioctl.so: dump the driver's mappings now that the pipeline has been used. */
-   void (*trace_snapshot)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "mali_g2_trace_snapshot");
-   if (trace_snapshot)
-      trace_snapshot();
-   double first = times[0];
-   if (window)
-      printf("FSRUN_WINDOW start_ns=%llu end_ns=%llu\n",
-             start.tv_sec * 1000000000ULL + start.tv_nsec,
-             end.tv_sec * 1000000000ULL + end.tv_nsec);
-   qsort(times, frames, sizeof(*times), compare_double);
-   uint64_t hash = UINT64_C(0xcbf29ce484222325);
-   uint64_t zero_bytes = 0;
-   for (VkDeviceSize i = 0; i < rt_bytes; i++) {
-      hash = (hash ^ pixels[i]) * UINT64_C(0x100000001b3);
-      zero_bytes += pixels[i] == 0;
-   }
-   if (getenv("FSRUN_DUMP") && rt_bytes) {
-      FILE *out = fopen(getenv("FSRUN_DUMP"), "wb");
-      if (!out || fwrite(pixels, 1, rt_bytes, out) != rt_bytes) { perror("FSRUN_DUMP"); return 1; }
-      fclose(out);
-   }
-   printf("FSRUN_RESULT dev=%s entry=%s %ux%u rt=%u bindings=%u push=%u frames=%u passes=%u "
-          "first_us=%.0f frame_us=%.0f min_us=%.0f hash=%016llx zero=%llu/%llu\n", props.deviceName,
-          entry, w, h, compute ? 0 : n_rt, n_bindings, push_size, frames, passes, first,
-          times[frames / 2], times[0], (unsigned long long)hash, (unsigned long long)zero_bytes,
-          (unsigned long long)rt_bytes);
+      /* Under libtrace_ioctl.so: dump the driver's mappings now that the pipeline has been used. */
+      void (*trace_snapshot)(void) = (void (*)(void))dlsym(RTLD_DEFAULT, "mali_g2_trace_snapshot");
+      if (trace_snapshot)
+         trace_snapshot();
+      double first = times[0];
+      if (window)
+         printf("FSRUN_WINDOW start_ns=%llu end_ns=%llu\n",
+                start.tv_sec * 1000000000ULL + start.tv_nsec,
+                end.tv_sec * 1000000000ULL + end.tv_nsec);
+      qsort(times, frames, sizeof(*times), compare_double);
+      uint64_t hash = UINT64_C(0xcbf29ce484222325);
+      uint64_t zero_bytes = 0;
+      for (VkDeviceSize off = 0; off < rt_bytes;) {
+         uint8_t chunk[8192];
+         size_t bytes = rt_bytes - off < sizeof(chunk) ? rt_bytes - off : sizeof(chunk);
+         memcpy(chunk, pixels + off, bytes);
+         for (size_t i = 0; i < bytes; i++) {
+            hash = (hash ^ chunk[i]) * UINT64_C(0x100000001b3);
+            zero_bytes += chunk[i] == 0;
+         }
+         off += bytes;
+      }
+      if (getenv("FSRUN_DUMP") && rt_bytes) {
+         FILE *out = fopen(getenv("FSRUN_DUMP"), "wb");
+         if (!out || fwrite(pixels, 1, rt_bytes, out) != rt_bytes) { perror("FSRUN_DUMP"); return 1; }
+         fclose(out);
+      }
+      printf("FSRUN_RESULT dev=%s entry=%s %ux%u rt=%u bindings=%u push=%u frames=%u passes=%u "
+             "first_us=%.0f frame_us=%.0f min_us=%.0f hash=%016llx zero=%llu/%llu\n", props.deviceName,
+             entry, w, h, compute ? 0 : n_rt, n_bindings, push_size, frames, passes, first,
+             times[frames / 2], times[0], (unsigned long long)hash, (unsigned long long)zero_bytes,
+             (unsigned long long)rt_bytes);
+      if (stream && fflush(stdout))
+         return 1;
+   } while (stream);
    return 0;
 }
