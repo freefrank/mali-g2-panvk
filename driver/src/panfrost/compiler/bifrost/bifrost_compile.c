@@ -5798,6 +5798,9 @@ bi_compile_variant_nir(nir_shader *nir,
       bi_validate(ctx, "Pre-RA scheduling");
    }
 
+   if ((sched_mode & G2_LAT_TRIAL) && !ctx->g2_lat_used)
+      return ctx;
+
    bi_register_allocate(ctx);
    if (ctx->g2_lcra_gave_up)
       return ctx;
@@ -6174,6 +6177,7 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    /* PAN_G2_LATENCY bits 5 and 6: texture and memory reads that do not depend on each other go
     * out together. Kept when it costs no spill and no higher register step. */
    if (ctx->arch >= 15 && !inputs->is_blend && !ctx->g2_lcra_gave_up &&
+       ctx->g2_lat_candidate &&
        ((mesa_shader_stage_is_compute(ctx->stage) && (pan_g2_latency() & BITFIELD_BIT(5))) ||
         (ctx->stage == MESA_SHADER_FRAGMENT && (pan_g2_latency() & BITFIELD_BIT(6))))) {
       const unsigned regs = ctx->info.work_reg_count;
@@ -6193,19 +6197,19 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
             binary->size = offset;
             bi_context *other =
                bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
-                                      ctx->g2_sched_mode | G2_LAT_SHADER | ((step - spare) << 8),
+                                      ctx->g2_sched_mode | G2_LAT_SHADER | G2_LAT_TRIAL |
+                                         ((step - spare) << 8),
                                       ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0,
                                       ctx->g2_reg_cap);
-            const bool used = other->g2_lat_used;
-
-            keep = used && !other->g2_lcra_gave_up && other->info.work_reg_count <= step &&
+            keep = other->g2_lat_used && !other->g2_lcra_gave_up && other->info.work_reg_count <= step &&
                    other->spills + other->fills <= ctx->spills + ctx->fills;
             if (keep) {
                ralloc_free(ctx);
                ctx = other;
             } else {
+               const bool retry = other->g2_lat_used && other->g2_lat_limit_matters;
                ralloc_free(other);
-               if (!used)
+               if (!retry)
                   break;
             }
          }

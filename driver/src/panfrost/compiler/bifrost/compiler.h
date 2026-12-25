@@ -1420,6 +1420,8 @@ typedef struct {
    unsigned g2_latency;
    unsigned g2_lat_off;
    bool g2_lat_used;
+   bool g2_lat_candidate;
+   bool g2_lat_limit_matters;
 
    /* Register allocation attempts with the whole file (spill rounds + 1) */
    unsigned g2_lcra_iters;
@@ -1453,6 +1455,7 @@ typedef struct {
 #define G2_LAT_NO_SCHED BITFIELD_BIT(2)
 /* A compute or fragment shader scheduled for latency, with at most (sched_mode >> 8) registers */
 #define G2_LAT_SHADER BITFIELD_BIT(3)
+#define G2_LAT_TRIAL BITFIELD_BIT(4)
 
 /* PAN_G2_LATENCY bit 2 (bi_pressure_schedule.c) */
 void bi_latency_schedule(bi_context *ctx);

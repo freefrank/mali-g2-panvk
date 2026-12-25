@@ -59,13 +59,14 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
    bi_foreach_instr_in_block(block, I) {
       if (I->op == BI_OPCODE_JUMP || bi_get_opcode_props(I)->branch)
          break;
-      if (relaxed)
-         messages += bi_get_opcode_props(I)->message != BIFROST_MESSAGE_NONE;
+      messages += bi_get_opcode_props(I)->message != BIFROST_MESSAGE_NONE;
       count++;
    }
 
-   if (relaxed && (count < 3 || count > 4096 || messages < 2))
+   const bool candidate = count >= 3 && count <= 4096 && messages >= 2;
+   if (relaxed && !candidate)
       return NULL;
+   ctx->g2_lat_candidate |= candidate;
 
    struct sched_node *storage = rzalloc_array(memctx, struct sched_node, count);
    struct sched_node **nodes = ralloc_array(memctx, struct sched_node *, count);
@@ -642,13 +643,18 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
    struct sched_node **order = ralloc_array(memctx, struct sched_node *, n);
 
    /* Dependences point back in program order, so the users of a node come after it */
+   unsigned lower_bound = n;
    for (unsigned i = n; i-- > 0;) {
       for (unsigned u = 0; u < nr_users[i]; ++u)
          height[i] = MAX2(height[i], height[users[i][u]]);
       height[i] += lat_of(nodes[i]->instr);
+      lower_bound = MAX2(lower_bound, height[i]);
    }
 
    const unsigned old_time = lat_measure(nodes, n, finish);
+   if (lower_bound + LAT_MESSAGE / 2 > old_time)
+      return;
+
    const signed old_max = td_max_pressure(block, nodes, n, uses_left);
 
    signed live_in = 0;
@@ -658,6 +664,7 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
 
    /* Never fill more than the order there is, or the limit */
    const signed room = MAX2(limit - live_in, old_max);
+   ctx->g2_lat_limit_matters |= room > old_max;
 
    /* When the registers run out the order goes over the limit to get out of it, so aim lower
     * until it stays within. Vertex shaders keep the one try they were measured with. */
