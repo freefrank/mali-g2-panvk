@@ -517,6 +517,72 @@ g2_independent_read(const bi_instr *I, unsigned waits)
    }
 }
 
+static bool
+g2_vertex_read(const bi_instr *I)
+{
+   switch (I->op) {
+   case BI_OPCODE_LD_ATTR:
+   case BI_OPCODE_LD_ATTR_IMM:
+   case BI_OPCODE_LD_PKA_I8:
+   case BI_OPCODE_LD_PKA_I16:
+   case BI_OPCODE_LD_PKA_I24:
+   case BI_OPCODE_LD_PKA_I32:
+   case BI_OPCODE_LD_PKA_I48:
+   case BI_OPCODE_LD_PKA_I64:
+   case BI_OPCODE_LD_PKA_I96:
+   case BI_OPCODE_LD_PKA_I128:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+g2_advance_vertex_loads(bi_context *ctx)
+{
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block_safe(block, I) {
+         if (I->flow || !g2_vertex_read(I) || !g2_fixed_fau(I))
+            continue;
+
+         uint64_t read = bi_read_mask(I), write = bi_write_mask(I);
+         bi_instr *first = I;
+         for (unsigned i = 0; i < 2 && first->link.prev != &block->instructions;
+              i++) {
+            bi_instr *J = bi_prev_op(first);
+            if (J->flow || !g2_movable_alu(J) || J->op != BI_OPCODE_IADD_IMM_I32 ||
+                !(bi_write_mask(J) & read))
+               break;
+            read |= bi_read_mask(J);
+            write |= bi_write_mask(J);
+            first = J;
+         }
+
+         bi_instr *before = first;
+         for (unsigned i = 0;
+              i < 24 && before->link.prev != &block->instructions; i++) {
+            bi_instr *J = bi_prev_op(before);
+            if (J->flow || !g2_movable_alu(J) ||
+                (bi_write_mask(J) & (read | write)) || (bi_read_mask(J) & write))
+               break;
+            before = J;
+         }
+
+         if (before == first)
+            continue;
+
+         while (first != I) {
+            bi_instr *next = bi_next_op(first);
+            bi_remove_instruction(first);
+            list_addtail(&first->link, &before->link);
+            first = next;
+         }
+         bi_remove_instruction(I);
+         list_addtail(&I->link, &before->link);
+      }
+   }
+}
+
 /* At this point flow denotes a wait *before* the instruction. Run independent
  * arithmetic while the message is in flight. Graphics shaders (bit 28) can
  * also issue the next independent read. Preserve message and wait order,
@@ -787,6 +853,10 @@ va_insert_flow_control_nops(bi_context *ctx)
     * Also do dataflow analysis for helper invocations in fragment shaders. This
     * populates block->pass_flags with helper invocation information.
     */
+   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_VERTEX &&
+       !(bifrost_debug & BIFROST_DBG_NOSB) && (pan_g2_latency() & BITFIELD_BIT(16)))
+      g2_advance_vertex_loads(ctx);
+
    va_assign_scoreboard(ctx);
    if (ctx->arch == 15 && !(bifrost_debug & BIFROST_DBG_NOSB)) {
       unsigned isel = pan_g2_isel();

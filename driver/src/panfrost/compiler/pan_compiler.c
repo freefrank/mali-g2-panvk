@@ -372,7 +372,8 @@ pan_g2_compiler_key(void)
    const uint32_t gcm_hi = pan_g2_gcm_vn() >> 8;
    const uint32_t vals[] = {
       pan_g2_uniform_if_min() | (pan_g2_empty_if() << 16) | (pan_g2_cbuf_addr() << 24), pan_g2_bda_push(), pan_g2_hoist(),
-      pan_g2_ra_tight(),       pan_g2_resched() | ((pan_g2_isel() >> 29) << 1),
+      pan_g2_ra_tight(),       pan_g2_resched() | ((pan_g2_isel() >> 29) << 1) |
+                                 (pan_g2_latency() & BITFIELD_BIT(16)),
       pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(),
       (pan_g2_gcm_vn() & 0xff) | ((pan_g2_spill() & 15) << 8) | (pan_g2_quad_clper() << 12) |
@@ -381,7 +382,7 @@ pan_g2_compiler_key(void)
       pan_g2_ubo_push(),       pan_g2_no_atest(),
       pan_g2_fold_frag_w() | (pan_g2_lut3() << 8) | (pan_g2_ubo_spec() << 16),
       pan_g2_kbits() | (pan_g2_mediump() << 16), pan_g2_unroll() | (pan_g2_idvs_store_pos() << 24),
-      pan_g2_promo_imm() | ((pan_g2_fau_slots() - 64) << 16), pan_g2_latency() | (pan_g2_uniform_select() << 16),
+      pan_g2_promo_imm() | ((pan_g2_fau_slots() - 64) << 16), (pan_g2_latency() & 0xffff) | (pan_g2_uniform_select() << 16),
       gcm_hi,
    };
    const size_t key_size = sizeof(vals) - (gcm_hi ? 0 : sizeof(gcm_hi));
