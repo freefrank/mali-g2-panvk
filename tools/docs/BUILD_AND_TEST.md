@@ -529,6 +529,10 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
   **跨进程复测（2.72 §101）**。将上例的 `--pairs 10` 换成 `--sessions 4 --pairs 12`，总共 12 对，分 4 组，每组 3 对。`--sessions N` 默认 1，最多等于总对数。各组均分，余数由靠前的组各多测一对。每组重建并预热两个进程，组间反转启动顺序和首对先测的版本。多组时用 `用例名@1`、`用例名@2` 等分别汇总，所有组的输出哈希必须一致。先比较各组的变化方向，再看全部配对的中位数。
 
+  **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
+
+  计算回放另报双方 `ITER_FRAG_ACTIVE=0` 的 `no_fragment_pairs`。仅当部分配对符合时，才另列 `no_fragment_metrics`。全部符合直接看 `metrics`，零对则缺少无片元对照。`--graphics` 不做该筛选。计算测试前可在静态页面先测空闲活动，频率是否匹配须另查。
+
   **优先回传窗口摘要（2.72 §93）**。在平板执行 `python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old --window-totals >brief.json`，计算负载去掉 `--graphics`。将各批 JSON 打成压缩包经 Resilio 回传。按开始时间排列的 `windows` 只保留有效窗口，`counters` 去掉每条采样记录开头的两个时间戳，按 `Mali G2.xml` 的四个硬件块依次存放 512 项计数总和。各项除以同窗口的 `dispatches`（帧数 × 每帧 pass 数）即可换算为每次派发或每个 pass 的值。保留平板上的 `perf.bin`，需要分析窗口内变化时再取原始流。
 - **同条件显式纹理采样复用（2.72 §86）**。在仓库根目录依次令 `i` 为 0 至 5，执行 `glslangValidator -V -DCASE="$i" tools/fixtures/fsrun_guarded_lod.frag -o "$i.spv"`。将六个模块、Linux 版 `vulkan_fsrun` 和两版驱动 `old.so`、`new.so` 放进平板同一空目录。以应用 UID 进入该目录，设好 glibc 加载器 `$ld` 和库目录 `$L`。CASE 0 可复用，1–5 分别改变回退值、条件、坐标、通道和纹理。
 
