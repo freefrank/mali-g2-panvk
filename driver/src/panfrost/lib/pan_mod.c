@@ -210,6 +210,10 @@ pan_mod_afbc_get_format_caps(const struct pan_kmod_dev_props *dprops,
    uint32_t caps = PAN_MOD_FORMAT_CAP_DIM_2D |
                    PAN_MOD_FORMAT_CAP_WSI;
 
+   if (PAN_ARCH == 15 && format == PIPE_FORMAT_R32G32_UINT &&
+       pan_g2_afbc_rg32_uint_only())
+      return is_ytr ? 0 : PAN_MOD_FORMAT_CAP_DIM_2D;
+
    if (sw == 16 && !(is_split || is_ytr)) {
       caps |= PAN_MOD_FORMAT_CAP_DEPTH_STENCIL;
       if (PAN_ARCH >= 9)

@@ -505,6 +505,12 @@ pan_afbc_unswizzled_format(unsigned arch, enum pipe_format format)
 unsigned pan_g2_afbc_r32(void);
 bool pan_g2_afbc_no_ytr(enum pipe_format format);
 
+static inline bool
+pan_g2_afbc_rg32_uint_only(void)
+{
+   return (pan_g2_afbc_r32() & (BITFIELD_BIT(1) | BITFIELD_BIT(3))) == BITFIELD_BIT(3);
+}
+
 static inline enum pan_afbc_mode
 pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
 {
@@ -545,6 +551,7 @@ pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
     * independent to the compression hardware, so we can compress sRGB
     * formats by using the corresponding linear format.
     */
+   const bool rg32_uint = format == PIPE_FORMAT_R32G32_UINT;
    format = util_format_linear(format);
 
    /* AFBC is type agnostic on v9+, so the following logic is done on UNORM
@@ -587,7 +594,8 @@ pan_afbc_format(unsigned arch, enum pipe_format format, unsigned plane_idx)
       const unsigned g2_raw = pan_g2_afbc_r32();
       if ((g2_raw & 1) && format == PIPE_FORMAT_R32_UNORM)
          return PAN_AFBC_MODE_R8G8B8A8;
-      if ((g2_raw & 2) && format == PIPE_FORMAT_R32G32_UNORM)
+      if (((g2_raw & 2) && format == PIPE_FORMAT_R32G32_UNORM) ||
+          ((g2_raw & 8) && rg32_uint))
          return PAN_AFBC_MODE_R16G16B16A16;
    }
 

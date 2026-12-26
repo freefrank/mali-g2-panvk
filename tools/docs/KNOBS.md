@@ -92,6 +92,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_ISEL` 位 14 | 0 | 阴影比较 `FCMP + FCMP_AND + CSEL` 写成 `FCMP + CSEL.f32`。见 2.45 |
 | `PAN_G2_ISEL` 位 15、16 | **开**（exp209 起） | 位 15（32768）：汇合块开头的拷贝和前驱末尾的拷贝合成并行拷贝；位 16（65536）：单用的右移接 AND 选成 `RSHIFT_AND.i32`。回放 0 失败、拷贝等价已核；热路径每线程只省约 0.37 条 CVT；未上机（2.50）；exp209 起和其他几项一起作为默认，叠加每三角形 `GPU_ACTIVE` −1.9%（2.69 §108） |
 | `PAN_G2_AFBC_R32` | **5**（2.69 起） | 位 0：R32 单通道图像用 AFBC R8G8B8A8；位 1：R32G32 用 AFBC R16G16B16A16；位 2：不能做 YTR 的格式拒绝带 YTR 的修饰符。原厂的布局；复现里读拍数追平，游戏里没测出片元时间变化，游戏内画面没核对。见 2.46 |
+| `PAN_G2_AFBC_R32` 位 3 | 关（2.72 §153） | 8，默认 5 → 试验 13。位 1 关闭时，仅为 v15 的 `R32G32_UINT` 颜色附件增加无 YTR 的 AFBC R16G16B16A16 选项。要求 2D、最优平铺、单采样、单 mip、单层，创建标志和外部句柄类型均为零。排除 WSI、显式 DRM 修饰符、STORAGE 和 HOST_TRANSFER，不走 `PANVK_G2_AFBC_STORAGE` 转换。位 1 同时开启时沿用原 RG32 规则，不受位 3 收窄。见[整数附件回读](BUILD_AND_TEST.md#整数颜色附件回读)。 |
 | `MALI_G2_REPLAY_GUARD` | 未设 | `replay_nir` 打印每个片元 shader 的 discard 守卫（字、掩码、discard 条数） |
 | `PANVK_G2_VT_NO_FRAG_WAIT` | 0 | 屏障处 tiler 不等 fragment。**不安全**，只用来测量 |
 | `PANVK_KBASE_MAX_INFLIGHT` | 2 | 在途数：`vkQueueSubmit` 返回时这个队列还允许几次提交在跑。2026-12-11 从 1 改成 2（2.53、2.54）。1：每次提交等上一次跑完，界面完全不受游戏影响，LOR 帧率少 30–40%。`-2`：带 signal 的提交等上一个带 signal 的提交。其它负数：不限 |
@@ -219,6 +220,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PAN_G2_LATENCY` 位 18 | 关（exp534a 起） | 262144，Android 0 → 262144，Linux 96 → 262240，计入编译缓存键。仅 v15 非内部统一 IDVS 顶点程序，要求布局已知且 `generic_size_B` 至少 96 字节。只将通用 varying 输出 STORE 的 ESTREAM 提示改为 ISTREAM，位置输出、NIR 访问属性和依赖不变。§138 临时原型已撤回，此位含义以 2.72 §142 为准。 |
 | `PAN_G2_LATENCY` 位 19 | 关（2.72 §143） | 524288，Android 0 → 524288，Linux 96 → 524384，计入编译缓存键。仅 v15 非内部统一 IDVS 顶点程序，要求 `outputs_written == VARYING_BIT_POS`，且 `per_view_outputs`、`writes_memory`、`uses_memory_barrier` 均为零，`xfb_info` 为空。符合条件时将 `load_shader_output_pan` 固定为 `VA_SHADER_OUTPUT_POSITION_BIT`，其余沿用原统一 IDVS 路径。 |
 | `PAN_G2_LATENCY` 位 21 | 关（exp541c，2.72 §149） | 2097152，Android 0 → 2097152，Linux 96 → 2097248，计入编译缓存键。仅 v15 非内部、非混合片元程序，要求启用立即数提升。寄存器分配后折叠同一基本块内只用一次的 32 位立即数。零移位 AND 的小掩码（小于 128）优先查 LUT，否则复用或追加 FAU 字，字索引须小于布局上限和 128，且通过 FAU 选页校验。仅当两版均无循环且至少一版发生折叠时，GCM 才额外接受实际指令更少、估算周期与访存和纹理开销不增、二进制不变大的候选，原资源限制不变。见[复现步骤](BUILD_AND_TEST.md#片元立即数折叠)。 |
+| `PAN_G2_LATENCY` 位 22 | 关（2.72 §151） | 4194304，Android 0 → 4194304，Linux 96 → 4194400，计入编译缓存键。仅 v15 非内部、非混合的片元或计算程序。寄存器分配后，若同一基本块内两次纹理读取之间最多有 16 条符合条件的运算指令，尝试把前一次的结果改放到当前寄存器档内空闲、偶数起始的连续寄存器中。仅在数据依赖允许时将相关运算移到第二次读取之后，解除寄存器复用造成的等待。 |
 | `PAN_G2_RA_STATS` | 未设 | 设置后打印 `RA_STATS`（寄存器需求 `demand=`、溢出和填充条数，2.16）、`PHI_STATS`（溢出 phi 的边怎么处理，2.69 §139）和 `RA_RETRY`（额外尝试是否采用，`keep=1` 表示采用，2.72 §19） |
 | `PAN_G2_RA_TIGHT` | 0 | N：片元 shader 寄存器需求只比 32/48 多不到 N 个时封顶再编，溢出少量值换低一档，进编译器 key。LOR 上无收益（2.16） |
 | `PAN_G2_FOLD_FRAG_W` | **1**（2.61 起） | 片元 shader 里 `(x * gl_FragCoord.w) * (1 / gl_FragCoord.w)` 折成 `x`，进编译器 key，只对 v15。0 关闭。见 2.61 |

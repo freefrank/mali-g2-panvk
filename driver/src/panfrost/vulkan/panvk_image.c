@@ -243,6 +243,13 @@ panvk_image_can_use_mod(struct panvk_image *image,
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
    if (drm_is_afbc(mod)) {
+      if (arch == 15 && image->vk.format == VK_FORMAT_R32G32_UINT &&
+          pan_g2_afbc_rg32_uint_only() &&
+          (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL || image->vk.external_handle_types ||
+           image->vk.create_flags || image->vk.samples != 1 || image->vk.mip_levels != 1 ||
+           image->vk.array_layers != 1 || !(image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)))
+         return false;
+
       /* PANVK_G2_AFBC_DROP: AFBC_FORMAT_MOD_* bits (hex) whose modifiers are
        * not used, to compare AFBC variants. Default 0. */
       static int64_t afbc_drop = -1;
@@ -977,6 +984,9 @@ g2_afbc_storage_mode(const struct panvk_image *image, const VkImageCreateInfo *i
 {
    const VkImageUsageFlags both = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
    const unsigned mode = panvk_g2_afbc_storage(image->vk.base.device->physical);
+
+   if (image->vk.format == VK_FORMAT_R32G32_UINT && pan_g2_afbc_rg32_uint_only())
+      return 0;
 
    if (!mode ||
        (image->vk.usage & both) != both || (info->usage & both) != both ||
