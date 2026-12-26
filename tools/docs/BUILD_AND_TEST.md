@@ -218,9 +218,21 @@ Vulkan 两组均用 1.3 的 synchronization2。窄屏障仅同步计算阶段目
 
 用 `dx_minus_vk` 比较 DX12 和窄 Vulkan，`uav_minus_vk` 比较屏障范围，`dx_minus_uav` 比较 DX12 和宽 Vulkan。后缀 `_median_us` 和 `_p95_us` 分别表示两种路径的中位数之差和 P95 之差。`_process_mean_us`、`_caller_mean_us` 和 `_other_threads_mean_us` 分别给出上述三项 CPU 核时之差。`_run_batch_medians_us` 按正序、逆序分别给出整批墙钟的中位数之差。两条 API 路径及驱动都会影响差值，无法单独归因于转译层，也不能推算游戏帧率。
 
-**多批在途（2.72 §82）。** 重建四个基准程序并更新 `measure.py`。在上述 Wine 会话和应用侧分别直接运行 `measure.py wine` 和 `measure.py linux-arm64`，保留各自的启动参数。后者传入 `--linuxfs` 和 `--driver` 的绝对路径。用不同结果目录分别加 `--inflight 1`、`--inflight 3`，均加 `--samples 127 --require-vkd3d`。读回时 `measure.py read` 自动识别深度。单独调用基准程序用 `--inflight=N`，N 为 1–4，不能同时用 `--record-only` 或 `DX_BENCH_WAIT_DIAG=1`。
+**多批在途（2.72 §82、§160）。** 重建四个基准程序并更新 `measure.py`。在上述 Wine 会话和应用侧分别直接运行 `measure.py wine` 和 `measure.py linux-arm64`，保留各自的启动参数。后者传入 `--linuxfs` 和 `--driver` 的绝对路径。复测 §160 时，两端各用独立目录跑 `--inflight 1`、`--inflight 2`、`--inflight 3`，均加 `--uav --samples 127 --require-vkd3d`。单独调用基准程序用 `--inflight=N`，N 为 1–4，不能同时用 `--record-only` 或 `DX_BENCH_WAIT_DIAG=1`。
 
-两档均关闭 GPU 时间戳查询，逐批提交并发出围栏信号，达到深度后等待最早一批。预热和测量分别排空。比较 `elapsed_mean`（整轮含末尾排空的平均 µs/批）、正逆序的 `run_elapsed_mean_us` 和 `dx_minus_vk_elapsed_mean_us`。`iteration` 计一次循环，`wait` 可能等的是较早的提交，不能当作当前批次的完成延迟。基准程序控制的是应用允许的在途批数，驱动另有 `PANVK_KBASE_MAX_INFLIGHT` 限制。
+各档均关闭 GPU 时间戳查询，逐批提交并发出围栏信号，达到深度后等待最早一批。预热和测量分别排空。比较 `elapsed_mean`（整轮含末尾排空的平均 µs/批）、正逆序的 `run_elapsed_mean_us` 和 `dx_minus_vk_elapsed_mean_us`。`iteration` 计一次循环，`wait` 可能等的是较早的提交，不能当作当前批次的完成延迟。基准程序控制的是应用允许的在途批数，驱动另有 `PANVK_KBASE_MAX_INFLIGHT` 限制。
+
+在仓库根目录复算六份原始日志。`measure.py read` 自动识别深度和宽屏障对照。[depth_report.py](../translation/depth_report.py) 按运行环境和工作量比较各档，核对同一 ABI 的设备、构建信息以及跨 ABI 的 vkd3d-proton 提交和输出哈希。仅有深度 1、3 且未加 `--uav` 的 exp529 报告也可单独汇总。不同驱动的报告分开运行。
+
+```sh
+dx=tools/work/tg/results547/dx
+for name in wine1 wine2 wine3 armnew1 armnew2 armnew3; do
+    python3 tools/translation/measure.py read "$dx/out/$name" --require-vkd3d > "$dx/$name-read.json" || exit 1
+done
+python3 tools/translation/depth_report.py "$dx"/*-read.json > "$dx/comparison.json"
+```
+
+在 `dx_minus_vk` 和 `dx_minus_uav` 中，正值表示 DX12 较慢。先看 `forward_us`、`reverse_us`，若 `same_direction=false`，两轮未给出同向差异。录制加提交和等待的中位差不能相加还原整轮均值差。整批差值包含驱动和同步开销，不能据此分离转译成本或推算游戏帧率。
 
 **64 位基址检查（2.72 §32）。** 用 `glslangValidator -V --target-env vulkan1.1 tools/fixtures/shadd_base.comp -o shadd_base.spv` 编译。将生成的 SPIR-V、Android 版 `vulkan_csrun` 和 [shadd_base_check.sh](../device/shadd_base_check.sh) 放在 `quick449.zip` 根目录。普通用户解压到可写、可执行的目录，进入该目录，确认 `vulkan_csrun` 有执行权限。脚本拒绝 root，分别用 5 和 21 各跑 3 次并校验完整输出。
 
