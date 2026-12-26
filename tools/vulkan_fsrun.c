@@ -67,8 +67,12 @@
  *                             fixtures/fsrun_vary16.vert: a vec4 at each of locations 0-15)
  *   FSRUN_VS_ENTRY=name       custom vertex entry point (default main)
  *   FSRUN_VS_SHARED=1         also expose the fragment shader's reflected layout to FSRUN_VS
- *   FSRUN_VERTICES=n          vertex count per draw for a custom VS (default 3)
- *   FSRUN_VERTEX_FILE=file    tightly packed 32-bit attributes for exactly FSRUN_VERTICES
+ *   FSRUN_VERTICES=n          vertex count in the input, also the non-indexed draw count (default 3)
+ *   FSRUN_VERTEX_FILE=file    packed 32-bit attributes for exactly FSRUN_VERTICES records
+ *   FSRUN_VERTEX_STRIDE=n     bytes per vertex including optional trailing padding
+ *   FSRUN_INDEX16=file        16-bit little-endian triangle-list indices into FSRUN_VERTEX_FILE
+ *   FSRUN_INDEX32=file        as above, with 32-bit indices instead
+ *   FSRUN_INSTANCES=n         instance count for a custom VS (default 1)
  *   FSRUN_VERTEX_COMPONENTS=3,2,u4  components per location from 0, 1..4 each, up to 16
  *                             locations. Default float32, prefix u for uint32.
  *                             Set both vertex options together with FSRUN_VS.
@@ -497,7 +501,16 @@ main(int argc, char **argv)
    const char *vs_entry = getenv("FSRUN_VS_ENTRY");
    const char *vertex_file = getenv("FSRUN_VERTEX_FILE");
    const char *components = getenv("FSRUN_VERTEX_COMPONENTS");
-   if ((shared_vs || getenv("FSRUN_VERTICES") || vs_entry || vertex_file || components) &&
+   const char *stride = getenv("FSRUN_VERTEX_STRIDE");
+   const char *idx16 = getenv("FSRUN_INDEX16"), *idx32 = getenv("FSRUN_INDEX32");
+   const char *index_file = idx16 ? idx16 : idx32;
+   if ((idx16 && idx32) || (index_file && !*index_file) ||
+       ((index_file || stride) && !vertex_file)) {
+      fprintf(stderr, "Use at most one nonempty FSRUN_INDEX16/32 file. Indices and stride require FSRUN_VERTEX_FILE\n");
+      return 2;
+   }
+   if ((shared_vs || getenv("FSRUN_INSTANCES") || getenv("FSRUN_VERTICES") ||
+        vs_entry || vertex_file || components) &&
        (compute || !getenv("FSRUN_VS") || !*getenv("FSRUN_VS"))) {
       fprintf(stderr, "Custom vertex options require a graphics pipeline with FSRUN_VS\n");
       return 2;
@@ -506,16 +519,20 @@ main(int argc, char **argv)
       fprintf(stderr, "FSRUN_VS_ENTRY cannot be empty\n");
       return 2;
    }
-   uint32_t vertices = 3;
-   if (getenv("FSRUN_VERTICES")) {
-      const char *s = getenv("FSRUN_VERTICES");
+   uint32_t vertices = 3, instances = 1;
+   const char *counts[] = {"FSRUN_VERTICES", "FSRUN_INSTANCES"};
+   uint32_t *values[] = {&vertices, &instances};
+   for (unsigned i = 0; i < 2; i++) {
+      const char *s = getenv(counts[i]);
+      if (!s)
+         continue;
       char *end;
       unsigned long long n = strtoull(s, &end, 10);
       if (*s < '0' || *s > '9' || *end || !n || n > UINT32_MAX) {
-         fprintf(stderr, "FSRUN_VERTICES requires a positive 32-bit integer\n");
+         fprintf(stderr, "%s requires a positive 32-bit integer\n", counts[i]);
          return 2;
       }
-      vertices = n;
+      *values[i] = n;
    }
    VkVertexInputBindingDescription vertex_binding = {.inputRate = VK_VERTEX_INPUT_RATE_VERTEX};
    VkVertexInputAttributeDescription attrs[MAX_VERTEX_ATTRS];
@@ -547,6 +564,16 @@ main(int argc, char **argv)
          if (!s[1])
             break;
       }
+   }
+   if (stride) {
+      char *end;
+      unsigned long long n = strtoull(stride, &end, 10);
+      if (*stride < '0' || *stride > '9' || *end || n < vertex_binding.stride ||
+          n > UINT32_MAX || n % 4) {
+         fprintf(stderr, "FSRUN_VERTEX_STRIDE must be a multiple of 4 covering all attributes\n");
+         return 2;
+      }
+      vertex_binding.stride = n;
    }
    const VkShaderStageFlags stage = compute ? VK_SHADER_STAGE_COMPUTE_BIT :
       VK_SHADER_STAGE_FRAGMENT_BIT | (shared_vs ? VK_SHADER_STAGE_VERTEX_BIT : 0);
@@ -794,6 +821,7 @@ main(int argc, char **argv)
    DLOAD(vkUpdateDescriptorSets); DLOAD(vkCreateCommandPool); DLOAD(vkAllocateCommandBuffers);
    DLOAD(vkBeginCommandBuffer); DLOAD(vkEndCommandBuffer); DLOAD(vkCmdBindPipeline);
    DLOAD(vkCmdBindDescriptorSets); DLOAD(vkCmdPushConstants); DLOAD(vkCmdBeginRenderPass);
+   DLOAD(vkCmdBindIndexBuffer); DLOAD(vkCmdDrawIndexed);
    DLOAD(vkCmdEndRenderPass); DLOAD(vkCmdDraw); DLOAD(vkCmdClearAttachments); DLOAD(vkCmdSetViewport); DLOAD(vkCmdSetScissor);
    DLOAD(vkCmdPipelineBarrier); DLOAD(vkCmdCopyImageToBuffer); DLOAD(vkCmdCopyBufferToImage);
    DLOAD(vkCmdResolveImage);
@@ -1361,6 +1389,10 @@ main(int argc, char **argv)
    VkPipelineVertexInputStateCreateInfo vis = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
    if (vertex_file) {
+      if (vertex_binding.stride > props.limits.maxVertexInputBindingStride) {
+         fprintf(stderr, "Vertex stride exceeds maxVertexInputBindingStride\n");
+         return 2;
+      }
       const VkDeviceSize bytes = (VkDeviceSize)vertices * vertex_binding.stride;
       FILE *file = fopen(vertex_file, "rb");
       if (!file) { perror(vertex_file); return 1; }
@@ -1383,6 +1415,36 @@ main(int argc, char **argv)
       vis.pVertexBindingDescriptions = &vertex_binding;
       vis.vertexAttributeDescriptionCount = attr_count;
       vis.pVertexAttributeDescriptions = attrs;
+   }
+   VkBuffer index_buffer = VK_NULL_HANDLE;
+   uint32_t index_count = 0;
+   if (index_file) {
+      const unsigned width = idx16 ? 2 : 4;
+      FILE *file = fopen(index_file, "rb");
+      if (!file) { perror(index_file); return 1; }
+      off_t bytes = fseeko(file, 0, SEEK_END) ? -1 : ftello(file);
+      if (bytes <= 0 || (uint64_t)bytes > SIZE_MAX || bytes % (3 * width) ||
+          bytes / width > UINT32_MAX || fseeko(file, 0, SEEK_SET)) {
+         fprintf(stderr, "Index data must contain complete triangles with a 32-bit draw count\n");
+         fclose(file);
+         return 2;
+      }
+      index_count = bytes / width;
+      BUFFER(buffer, mapped, (size_t)bytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+      if (fread(mapped, 1, bytes, file) != (size_t)bytes || fgetc(file) != EOF || ferror(file)) {
+         fprintf(stderr, "Cannot read exact index data from %s\n", index_file);
+         fclose(file);
+         return 1;
+      }
+      fclose(file);
+      for (uint32_t i = 0; i < index_count; i++) {
+         uint32_t v = idx16 ? ((const uint16_t *)mapped)[i] : ((const uint32_t *)mapped)[i];
+         if (v >= vertices || v > props.limits.maxDrawIndexedIndexValue) {
+            fprintf(stderr, "Index %u at element %u exceeds the vertex or device limit\n", v, i);
+            return 2;
+         }
+      }
+      index_buffer = buffer;
    }
    VkPipelineInputAssemblyStateCreateInfo ias = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
@@ -1456,6 +1518,8 @@ main(int argc, char **argv)
       const VkDeviceSize offset = 0;
       vkCmdBindVertexBuffers(cmds[1], 0, 1, &vertex_buffer, &offset);
    }
+   if (index_file)
+      vkCmdBindIndexBuffer(cmds[1], index_buffer, 0, idx16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
    for (uint32_t p = 0; p < passes && compute; p++) {
       if (p) {
          const VkMemoryBarrier order = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1513,15 +1577,14 @@ main(int argc, char **argv)
          perror("clock_gettime");
          return 1;
       }
-      if (rebind) {
-         for (uint32_t d = 0; d < (draws ? draws : 1); d++) {
+      for (uint32_t d = 0; d < (draws ? draws : 1); d++) {
+         if (rebind)
             vkCmdBindDescriptorSets(cmds[1], bind_point, layout, max_set, 1,
                                     next_set++ & 1 ? &alternate : &sets[max_set], 0, NULL);
-            vkCmdDraw(cmds[1], vertices, 1, 0, 0);
-         }
-      } else {
-         for (uint32_t d = 0; d < (draws ? draws : 1); d++)
-            vkCmdDraw(cmds[1], vertices, 1, 0, 0);
+         if (index_file)
+            vkCmdDrawIndexed(cmds[1], index_count, instances, 0, 0, 0);
+         else
+            vkCmdDraw(cmds[1], vertices, instances, 0, 0);
       }
       if (record) {
          if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after)) {
