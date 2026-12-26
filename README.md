@@ -1,26 +1,53 @@
-# Mali-G2 PanVK 单仓库工作区
+# PanVK for Mali-G2
 
-本目录集中保存 Mali-G2-Ultra-NX（Valhall v15）Android PanVK 移植所需的源码、诊断工具、测试证据、发布物和外部参考。它是唯一的项目 Git 根目录，旧驱动与工具仓库的历史均已合并保留。
+[简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md)
 
-接手开发先读 [开发交接](tools/docs/HANDOFF.md)：当前状态、下一步和文档放置规则都在那里。只修驱动，主线是持续优化性能并覆盖大部分游戏。《王国之泪》（TOTKDroid）世界里已远超原厂驱动，《失落的奥德赛》大致持平或略好，Eden 模拟器里《星之卡比》能稳定 60 fps（没有和原厂比过）。数字和条件见交接文档。构建和测试流程见 [BUILD_AND_TEST.md](tools/docs/BUILD_AND_TEST.md)，开关见 [KNOBS.md](tools/docs/KNOBS.md)。
+This project ports Mesa’s PanVK Vulkan driver to Android and the Linux runtime in DroidDeck. The goal is to improve rendering efficiency across games through changes to the driver.
 
-## 目录
+## Preview 1 · 0.1.0-preview.1
 
-| 路径 | 内容 |
+**In preparation.** The two local candidate packages use driver code from `887e32c`. There is no published release or tag yet.
+
+This is an experimental build for testing. PanVK reports a non-conformant implementation. The default Android configuration leaves the optional `robustImageAccess2` feature off. The Linux runtime enables it for DX12 translation. Keep a known working driver available when testing.
+
+Initial testing is limited to a Xiaomi tablet with XRing O3 and a Mali-G2-Ultra-NX GPU (Valhall v15). The builds target Armv8.6-A, Android API 31 or later and the kbase kernel driver. The Linux component in DroidDeck requires glibc 2.38 or later. Compatibility with other devices and a sustained 60 fps are unverified.
+
+### Install and roll back
+
+Save your current driver selection and settings first. Keep the previous ZIP available. These packages load per app and leave the system driver in place. No root access or clock changes are required.
+
+| Target | Local candidate | Installation |
+| --- | --- | --- |
+| Android app with custom Vulkan driver support | `PanVK-Mali-G2-Preview1-Android.zip` | Import the ZIP in the app’s GPU driver settings, select it and restart the app. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview1-Pair.zip` | Under More → Components, choose **Matched pair**. Import and select the complete Android and Linux pair. Then turn off MaliBridge and Venus in the configuration and restart the session. |
+
+**Roll back** by selecting the previous driver or the system driver in the Android app. In DroidDeck, restore the previous pair or select Auto, then restore the previous MaliBridge and Venus settings. Restart the app or session.
+
+**Optional settings.** G2 补帧 0.5 controls early depth testing globally or per Android game. It defaults to on for eligible shaders. If a scene with little occlusion gets slower, turn it off and restart the game. For DroidDeck Proton games, set `PANVK_G2_EARLY_ZS` to `0` or `1` manually in Steam settings → Games → Game environment → Custom. The companion app can copy the variable name. These builds omit LSFG and do not include `Lossless.dll`. See the [settings guide](tools/docs/BUILD_AND_TEST.md#伴侣-appg2-补帧).
+
+## Development
+
+Read the [handoff](tools/docs/HANDOFF.md) first for current status, next steps and documentation conventions. See [Build and test](tools/docs/BUILD_AND_TEST.md) and [Driver options](tools/docs/KNOBS.md) for procedures and controls.
+
+**Earlier builds.** In past tests, TOTKDroid ran *Tears of the Kingdom* much faster than the stock driver in the open world. *Lost Odyssey* was roughly on par or slightly faster. *Kirby* in Eden sustained 60 fps under the documented conditions, with no stock-driver comparison. These measurements predate Preview 1. See the [handoff](tools/docs/HANDOFF.md) for test conditions.
+
+This workspace is the sole Git root. It preserves the histories of the former driver and tools repositories, along with diagnostics, test evidence, release artifacts and references.
+
+| Path | Contents |
 | --- | --- |
-| `driver/` | Mesa/PanVK 驱动源码，原 `/root/mali-panvk` |
-| `tools/` | G2 诊断、测试、捕获与发布物，原 `/root/mali-g2-backend` |
-| `references/eden/` | Eden Optimized 相关只读源码摘录 |
-| `references/eden-upstream/` | Eden 上游渲染器源码（不纳入 Git） |
-| `references/malibridge/`、`references/totkdroid/` | 外部参考的克隆，不纳入 Git，来源见 [SOURCES.md](references/SOURCES.md) |
-| `toolchain/` | 旧 PRoot 环境的 Meson、Android 依赖和编译工具，不纳入 Git，已于 2026-12-01 删除；重建方法见 [archive/BUILD_AND_TEST-PROOT.md](tools/docs/archive/BUILD_AND_TEST-PROOT.md#从零重建-proot-环境) |
+| `driver/` | Mesa/PanVK source, formerly `/root/mali-panvk` |
+| `tools/` | G2 diagnostics, tests, captures and artifacts, formerly `/root/mali-g2-backend` |
+| `references/eden/` | Read-only excerpts from Eden Optimized |
+| `references/eden-upstream/` | Upstream Eden renderer source, untracked |
+| `references/malibridge/`, `references/totkdroid/` | Untracked external clones. See [SOURCES.md](references/SOURCES.md). |
+| `toolchain/` | Former PRoot Meson, Android dependencies and compilers, untracked and removed on 2026-12-01. See the [rebuild instructions](tools/docs/archive/BUILD_AND_TEST-PROOT.md#从零重建-proot-环境). |
 
-开发环境是 Windows 工作树 + WSL2 构建 + adb / Resilio Sync 连平板（2026-12-07 起）。设备端脚本在 `tools/device/`，每次实验的测试链在 `tools/device/chains/`。
+Since 2026-12-07, development uses a Windows working tree, WSL2 builds, adb and Resilio Sync. Device scripts live in `tools/device/` and experiment sequences in `tools/device/chains/`.
 
-## 工作区约定
+### Workspace conventions
 
-- 驱动构建输出只放在 `driver/build-*`（WSL clone 里）；`tools/wsl-build.sh` 的产物在 `tools/work/builds/`。
-- 诊断工具构建输出只放在 `tools/build/`，临时日志和 trace 只放在 `tools/work/`。
-- 发布驱动保存在 `tools/artifacts/`；只有交付给 Android 应用的 ZIP 才复制到公共 Download。
+- Keep driver builds in `driver/build-*` in the WSL clone. `tools/wsl-build.sh` places its output in `tools/work/builds/`.
+- Keep diagnostic builds in `tools/build/` and temporary logs and traces in `tools/work/`.
+- Store release drivers in `tools/artifacts/`. Only copy ZIP files intended for Android apps to the public Download folder.
 
 Policy marker: biblioklept

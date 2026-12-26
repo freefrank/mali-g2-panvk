@@ -21,6 +21,8 @@ XRing O3 的 Mali-G2-Ultra-NX（Valhall v15）上的 PanVK。只改驱动；伴�
 
 ### 平板上的驱动
 
+首个预览候选 `0.1.0-preview.1` 已建 GitHub 预发布草稿，未发布或打标签。来源 `887e32c`，两包位于平板 Resilio 的 `drv/0.1.0-preview.1/`，未改下面各应用的选择。实测范围和回退见 [中文说明](../../README.zh-CN.md) 和 2.72 §204。公开前优先验证配对导入与切回、默认画质实游和前后台切换。
+
 | 应用 | 驱动 | 说明 |
 | --- | --- | --- |
 | Eden（`com.miHoYo.Yuanshen.nightly`） | **exp414，推荐** | 提交 `f58b54e`，库 `5b237798027e8806353346538d8d7794`，包 `panvk-mali-g2-exp414-f58b54e-c0c1a914.zip`。设置由 `edenfinal.sh <包>` 写：异步 GPU 模拟、异步呈现、顶点缓冲优化打开（用户原来都关着），`panvk.conf` 里 `PANVK_G2_PACE=1`，卡比单独一份 `speed_limit=200`。`sh edenfinal.sh undo` 回到用户原来的设置和 `test62` |
@@ -54,9 +56,9 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
 - 按引擎名：`PANVK_G2_AFBC_STORAGE=3` 只对 yuzu 系模拟器生效，压缩带 storage 用途的颜色目标，卡比整机少耗约 1.2 W；生效时不建录制线程（2.70 §54）。
 - 按包名只剩 TOTKDroid 的两项：`PANVK_G2_HOST_IMPORT=3`（v15、内存不少于 7 GB，并替应用设 `LARECOMP_VK_HOST_IMPORT=1`；在应用的 Driver variables 里写 0 可关）和 `PANVK_G2_FRAMEGEN=3`（驱动补帧，其他应用是 0；应用自己能到 70 帧以上时让开；整机多耗约 1.7 W）。测 TOTK 自己的帧率要写明 `PANVK_G2_FRAMEGEN=0`。不再新增按包名的默认值。
 
-### APP「G2 补帧」0.4（`tools/g2fg-app/`）
+### APP「G2 补帧」0.5（`tools/g2fg-app/`）
 
-- 不用 root：导入用户自己的 `Lossless.dll`，给每个游戏和“所有游戏”设补帧、限帧、浮层、刷新率、各向异性。写进 `/storage/emulated/0/panvk/`，驱动在游戏里读；游戏要有「所有文件访问」（TOTKDroid、LOR 有，Eden 没有）。LSFG（模式 5）要带 `LSFG=1` 的构建（GPL）。
+- 无需 root 即可设置补帧、限帧、浮层、刷新率、各向异性和提前深度测试。驱动从 `/storage/emulated/0/panvk/` 读取。游戏要有「所有文件访问」（TOTKDroid、LOR 有，Eden 没有）。LSFG（模式 5）另需用户自己的 `Lossless.dll` 和带 `LSFG=1` 的构建（GPL）。首个预览候选没有编入 LSFG。
 - 要 root（用户 2026-12-23 已在 KernelSU 里允许），都只在从 APP 点“启动游戏”时生效，默认关：
   - **放大核**（[2.71 §1](EXPERIMENTS-2.71.md)）：热机时把一个线程移到 `cpu8–9`，变慢或没变好就还回去。卡比偏长的帧少约 45%，整机多耗约 0.5 W；凉的时候不动。从 APP 启动 Eden 已走通。
   - **GPU 锁频**（2.70 §30、§31）：脚本测过，还没有在 APP 里带 root 试过。

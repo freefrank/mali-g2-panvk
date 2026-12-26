@@ -20,6 +20,12 @@ WSL 里的命令带 `$` 时写成脚本文件再用 `wsl -d Ubuntu-26.04 -u root
 
 ## 出驱动包
 
+预览版可从同一提交的已测 Android 单包和 DroidDeck 双包重新封装。用新的空路径输出。脚本核对包结构、两份 Android 库及声明文件的一致性、两端库的内嵌提交和 ICD 版本。只改元数据，保留原库与 NOTICE。预览编号写进独立配对标签。另核对两端构建选项、源代码状态和库哈希，嵌入的 Git 版本不能证明构建目录干净。生成后在目标端验证 `SHA256SUMS`。
+
+```sh
+python3 tools/prepare_preview.py "$ANDROID_ZIP" "$PAIR_ZIP" tools/artifacts/0.1.0-preview.1 --number 1
+```
+
 ```sh
 sh tools/wsl-build.sh <标签> --pkg
 ```
@@ -493,7 +499,15 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
      --swapchain offscreen --memory-translation rebind --omit-pipeline-cache-data "$CAPTURE"
    ```
 
-   实测已回放 3 帧。这份捕获必须用 `rebind` 重绑内存。核对日志中的完成帧数和错误，工具报告的 FPS 只反映离屏回放速度，不能当作游戏帧率。
+   实测已回放 3 帧。这份捕获必须用 `rebind` 重绑内存。核对日志中的完成帧数和错误，工具报告的 FPS 不能当作游戏帧率。
+
+   **分开统计帧与恢复工作（2.72 §203）。** 只循环一个以 present 结尾的帧。先启动 `counter_timeline`，用 650 µs 采样，确保覆盖整个回放。以上命令前加 `G2_REPLAY_TIMING=1`，在捕获文件名之前加 `--loop-frame 2 --loop-count 12`，保存标准输出和错误到 `replay.log`。使用项目构建的回放器，计时模式在呈现和状态恢复各自等到设备空闲后记录单调原始时钟，加 2 ms 空档。首轮包含初始化，末轮不恢复，因此得到 11 个帧区间和 11 个恢复区间。两类区间都不能用来推算实机 FPS。
+
+   ```sh
+   python3 tools/analysis/gfxr_loop.py replay.log counters.bin --loops 12 > split.json
+   ```
+
+   平板解析时把 `gfxr_loop.py` 和 `fsrun_summary.py` 放在一起。核对采样器零丢样、日志无设备丢失，并与原场景的计算作业、三角形、warp 数交叉检查。仅对照 `frame`，`restore` 为回放器额外工作。不要用循环通知间隔代替帧边界。
 
    **从捕获单独重放计算派发（2.72 §55）。** 先查调用索引，再向 GFXReconstruct 指定提交、命令缓冲和派发。下面仅适用于 `tg-439b-1600-1602.gfxr` 首帧的 `_gi_eval_screen_radiance`。将 `CAPTURE` 指向原捕获，在 WSL 空目录运行。
 
