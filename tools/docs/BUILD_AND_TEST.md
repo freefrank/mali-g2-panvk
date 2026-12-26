@@ -1002,6 +1002,22 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**计算派发基址（2.72 §184）。** 在仓库根目录编译[回归程序](../analysis/check_dispatch_base.c)和[计算着色器](../analysis/check_dispatch_base.comp)。`OUT` 指向输出目录，`DRIVER` 指向同架构、支持 Vulkan 1.4 和 `maintenance5` 的 Linux ICD。
+
+```sh
+mkdir -p "$OUT"
+glslangValidator -V tools/analysis/check_dispatch_base.comp --vn dispatch_base_spv -o "$OUT/dispatch_base_spv.h"
+cc -O2 -Idriver/include -I"$OUT" tools/analysis/check_dispatch_base.c -ldl -o "$OUT/check_dispatch_base"
+for mask in 197 453; do
+  PAN_G2_BDA_PUSH=$mask "$OUT/check_dispatch_base" "$DRIVER" || exit 1
+  PAN_G2_BDA_PUSH=$mask "$OUT/check_dispatch_base" "$DRIVER" --base-first || exit 1
+done
+```
+
+每轮用同一份 SPIR-V 和同一个管线缓存创建四条管线，先用普通 `flags`，再用 `flags2`，各自交替关闭和开启 `DISPATCH_BASE`。`--base-first` 反转开关顺序。严格序列让间接派发紧跟 `vkCmdDispatchBase`，逐字核对工作组 ID、全局线程 ID 和工作组数，成功时输出 `DISPATCH_BASE_PASS`。
+
+另加 `--direct-before-indirect` 会在间接派发前插入普通直接派发，仅用于诊断。llvmpipe 26.0.8 在严格序列中可能读到上次的非零基址，不能用诊断序列替代严格检查。MC16 上 197、453 两档、两种管线顺序和两种间接派发前序均通过，常驻驱动未换。
+
 **字节字段打包与中心插值（2.72 §171–172）。** 上述 `check_dispatch.py` 分别关闭和开启位 26，运行 [19 项 BIR 正反例](../analysis/check_center_varying.c)，检查位置更新和最终等待，成功时两次输出 `v15 center varying waits passed`。在空目录生成[合成顶点](../fixtures/fsrun_fields.vert)和[片元程序](../fixtures/fsrun_fields.frag)，并为[草地](../fixtures/fsrun_grass.py)和[地面](../fixtures/fsrun_floor.py)准备全屏顶点和合成资源。后两组需另从本地捕获复制原始片元模块。
 
 ```sh

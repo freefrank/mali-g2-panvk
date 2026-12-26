@@ -76,6 +76,7 @@ struct panvk_lower_sysvals_context {
    const struct vk_graphics_pipeline_state *state;
 #if PAN_ARCH == 15
    bool tile_groups;
+   bool zero_dispatch_base;
 #endif
 };
 
@@ -115,6 +116,12 @@ panvk_lower_sysvals(nir_builder *b, nir_instr *instr, void *data)
    }
 #endif
    case nir_intrinsic_load_base_workgroup_id:
+#if PAN_ARCH == 15
+      if (ctx->zero_dispatch_base) {
+         val = nir_imm_zero(b, intr->def.num_components, bit_size);
+         break;
+      }
+#endif
       val = load_sysval(b, compute, bit_size, base);
       break;
    case nir_intrinsic_load_num_workgroups:
@@ -3076,6 +3083,13 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 #if PAN_ARCH == 15
       .tile_groups = nir->info.stage == MESA_SHADER_COMPUTE && !shader->gs.poly &&
                      (pan_g2_isel() & BITFIELD_BIT(27)) && g2_tile_groups(nir),
+      /* Only the final shader key includes DISPATCH_BASE. Keep the shared
+       * precompiled NIR valid for dispatches with a nonzero base.
+       */
+      .zero_dispatch_base = nir->info.stage == MESA_SHADER_COMPUTE &&
+                            !shader->gs.poly && !nir->info.internal &&
+                            !(shader_flags & VK_SHADER_CREATE_DISPATCH_BASE_BIT_EXT) &&
+                            (pan_g2_bda_push() & BITFIELD_BIT(8)),
 #endif
    };
 
