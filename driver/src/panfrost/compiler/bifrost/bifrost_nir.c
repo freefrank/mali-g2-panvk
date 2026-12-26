@@ -3384,6 +3384,132 @@ kraid_compile_variant(nir_shader *nir,
    ralloc_free(clone);
 }
 
+static void
+g2_copy_store_coord(nir_builder *b, struct hash_table *map, nir_block *block,
+                    nir_def *def, unsigned depth)
+{
+   nir_alu_instr *alu = nir_def_as_alu_or_null(def);
+   if (!alu || alu->instr.block != block || !depth ||
+       _mesa_hash_table_search(map, def))
+      return;
+
+   switch (alu->op) {
+   case nir_op_vec2:
+   case nir_op_pack_32_2x16_split:
+   case nir_op_unpack_32_2x16_split_x:
+   case nir_op_unpack_32_2x16_split_y:
+   case nir_op_ior:
+   case nir_op_iadd:
+      break;
+   default:
+      return;
+   }
+
+   for (unsigned i = 0; i < nir_op_infos[alu->op].num_inputs; i++)
+      g2_copy_store_coord(b, map, block, alu->src[i].src.ssa, depth - 1);
+   nir_builder_instr_insert(b, nir_instr_clone_deep(b->shader, &alu->instr, map));
+}
+
+static bool
+g2_store_pair(nir_alu_instr *pack, nir_block **arms, nir_intrinsic_instr **pair)
+{
+   nir_intrinsic_instr *lea = nir_src_as_intrinsic(pack->src[0].src);
+   if (!lea || lea->intrinsic != nir_intrinsic_lea_tex_pan ||
+       lea->instr.block != pack->instr.block || !nir_src_is_const(lea->src[1]))
+      return false;
+
+   unsigned uses = 0;
+   nir_foreach_use_including_if(use, &lea->def) {
+      if (++uses > 3)
+         return false;
+   }
+
+   pair[0] = pair[1] = NULL;
+   nir_foreach_use_including_if(use, &pack->def) {
+      if (nir_src_is_if(use))
+         return false;
+      nir_instr *instr = nir_src_use_instr(use);
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+      if (store->intrinsic != nir_intrinsic_store_global_cvt_pan ||
+          use != &store->src[1])
+         return false;
+      unsigned side = instr->block == arms[1];
+      nir_alu_instr *mov = nir_src_as_alu(store->src[2]);
+      if (instr->block != arms[side] || pair[side] || !mov ||
+          mov->op != nir_op_mov || mov->instr.block != arms[side] ||
+          mov->src[0].src.ssa != &lea->def || !list_is_singular(&mov->def.uses))
+         return false;
+      pair[side] = store;
+   }
+   return pair[0] && pair[1];
+}
+
+static bool
+g2_sink_store_lea(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_if *nif = nir_block_get_following_if(block);
+      if (!nif)
+         continue;
+      nir_block *arms[] = {nir_if_last_then_block(nif), nir_if_last_else_block(nif)};
+      if (arms[0] == nir_if_first_then_block(nif) &&
+          arms[1] == nir_if_first_else_block(nif))
+         continue;
+
+      nir_intrinsic_instr *pairs[17][2];
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *pack = nir_instr_as_alu(instr);
+         if (pack->op != nir_op_pack_64_2x32 ||
+             !g2_store_pair(pack, arms, pairs[count]))
+            continue;
+         if (++count == ARRAY_SIZE(pairs))
+            break;
+      }
+      if (count < 4 || count == ARRAY_SIZE(pairs))
+         continue;
+
+      for (unsigned side = 0; side < 2; side++) {
+         struct hash_table map;
+         _mesa_pointer_hash_table_init(&map, NULL);
+         nir_foreach_instr(instr, arms[side]) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *store = nir_instr_as_intrinsic(instr);
+            if (store->intrinsic != nir_intrinsic_store_global_cvt_pan)
+               continue;
+            unsigned i = 0;
+            while (i < count && store != pairs[i][side])
+               i++;
+            if (i == count)
+               continue;
+
+            nir_builder b = nir_builder_at(nir_before_instr(instr));
+            nir_alu_instr *pack = nir_src_as_alu(store->src[1]);
+            nir_intrinsic_instr *lea = nir_src_as_intrinsic(pack->src[0].src);
+            nir_alu_instr *mov = nir_src_as_alu(store->src[2]);
+            g2_copy_store_coord(&b, &map, block, lea->src[0].ssa, 5);
+            nir_builder_instr_insert(&b, nir_instr_clone_deep(nir, &lea->instr, &map));
+            nir_instr *addr = nir_instr_clone_deep(nir, &pack->instr, &map);
+            nir_builder_instr_insert(&b, addr);
+            nir_instr *fmt = nir_instr_clone_deep(nir, &mov->instr, &map);
+            nir_builder_instr_insert(&b, fmt);
+            nir_src_rewrite(&store->src[1], &nir_instr_as_alu(addr)->def);
+            nir_src_rewrite(&store->src[2], &nir_instr_as_alu(fmt)->def);
+         }
+         _mesa_hash_table_fini(&map, NULL);
+      }
+      progress = true;
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* Lower constants to scalar but then immediately fold so we get minimum-
  * width vectors instead of scalars
  */
@@ -3395,6 +3521,15 @@ bi_scalarize_consts_and_phis(nir_shader *nir, unsigned arch)
    NIR_PASS(_, nir, nir_lower_phis_to_scalar, bi_vectorize_filter, &arch);
    NIR_PASS(_, nir, nir_opt_copy_prop);
    NIR_PASS(_, nir, nir_opt_dce);
+
+   if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE &&
+       !nir->info.internal && (pan_g2_gcm_vn() & BITFIELD_BIT(12)) &&
+       !bi_use_kraid(nir, arch)) {
+      bool split = false;
+      NIR_PASS(split, nir, g2_sink_store_lea);
+      if (split)
+         NIR_PASS(_, nir, nir_opt_dce);
+   }
 }
 
 static unsigned
