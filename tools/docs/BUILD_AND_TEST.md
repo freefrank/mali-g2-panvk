@@ -573,6 +573,10 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
 窗口均值允许的最大差为 CPU8 上限 100 MHz、GPU 32 MHz、DDR 400 MHz、CPU PLL 温度 2 ℃。三角形和片元线程数分别按游戏帧数归一，两侧之差均不得超过较大值的 2%。按时间顺序配对，不交叉、不复用，先最大化对数，再最小化各差值除以相应容差后的总和。筛选不使用帧率或耗时。`pairs` 为从 0 开始的窗口索引，报告上屏帧率差和各项每帧计数变化百分比的配对中位数。`median_per_unit_pct` 还会按片元线程、三角形、位置 warp 分别归一。若任一对缺少有效分母，该项输出 `null`。无匹配时只列筛选结果。
 
+**单轮分窗趋势（2.72 §137）。** 用 `python3 tools/analysis/world_trends.py tools/work/tg/results523/new.windows tools/work/tg/results525/new.windows` 分别分析每轮至少 4 个连续窗口。对上屏 fps 和超过 25 ms 的间隔占比，分别给出各指标的 Pearson 相关系数、相邻窗差分相关和控制每帧三角形数的偏相关。无法计算时为 `null`。
+
+`world_summary.py` 在每窗 `display.incoming_gap_ns` 记录上一窗末帧到本窗首帧的间隔，首窗为 `null`。趋势脚本把该间隔计入后一窗的间隔数和长帧占比，保留原来的窗内 fps。旧文件缺此字段时 `includes_crossings=false`，分窗合计不含跨界间隔，整轮统计仍用原摘要。
+
 ### Eden（Switch 模拟器）
 
 - 脚本在 [../device/eden/](../device/eden/)，链的写法见 [chain424.sh](../device/chains/chain424.sh)。Eden 没有「所有文件访问」，驱动开关只能用属性。
