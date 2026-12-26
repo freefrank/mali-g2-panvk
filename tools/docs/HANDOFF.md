@@ -24,7 +24,7 @@ XRing O3 的 Mali-G2-Ultra-NX（Valhall v15）上的 PanVK。只改驱动；伴�
 | 应用 | 驱动 | 说明 |
 | --- | --- | --- |
 | Eden（`com.miHoYo.Yuanshen.nightly`） | **exp414，推荐** | 提交 `f58b54e`，库 `5b237798027e8806353346538d8d7794`，包 `panvk-mali-g2-exp414-f58b54e-c0c1a914.zip`。设置由 `edenfinal.sh <包>` 写：异步 GPU 模拟、异步呈现、顶点缓冲优化打开（用户原来都关着），`panvk.conf` 里 `PANVK_G2_PACE=1`，卡比单独一份 `speed_limit=200`。`sh edenfinal.sh undo` 回到用户原来的设置和 `test62` |
-| TOTKDroid（`com.totkrecompandroid`） | exp295 | 0.5.3-beta 监视堡仅用独立目录测试 `dc5c2fa3` 和 `94fb7df6`，未换常驻，exp414 的合并 pass 上限仍待单独核对（2.72 §126） |
+| TOTKDroid（`com.totkrecompandroid`） | exp295 | 0.5.3-beta 监视堡仅用独立目录测试 `dc5c2fa3`、`94fb7df6` 和 `5c5e882c`，未换常驻，exp414 的合并 pass 上限仍待单独核对（2.72 §126、§130） |
 | LOR（`io.github.freefrank.lostodyssey`） | 系统驱动 | 用户自己设的，**不要改回**，所以现在不能做 A/B。exp301 以后的版本没有在 LOR 里跑过。exp220 会让它崩 |
 
 exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
@@ -78,7 +78,7 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
    - 慢启动（整轮 70–90 fps）的原因没有查清，只在系统调频时出现。
    - 系统把 LOR 的 GPU 限在 979.2 MHz，因为它在游戏加速列表里。移出去也会去掉过热限帧，由用户决定，不要自己改。
 2. **TOTK 户外的绝对帧率**。监视堡受 GPU 限制，系统调频的 DDR（约 5.5 GHz）下卡在 DDR 拥塞（2.70 §33、§44）：DDR 5472 → 9600 每帧 GPU 周期少 27%，读写流量不变。能做的是少写：每帧着色器写 6.8 M beat、渲染目标回写 4.9 M beat；写回的估价见 §53。顶点队列的等待、TLB、顶点占用率、纹理布局都看过，没有剩下的收益（§36–§43）。
-   - 0.5.3-beta 解锁目标 60、关闭补帧，监视堡上屏旧库 55.25、新库 58.08 fps，P99 均约 33.34 ms，未稳 60。先新后旧各一轮，下一步匹配温度、DDR 和 CPU 上限换序复测，并排查通用顶点处理和 varying 等待开销（2.72 §126）。
+   - 监视堡解锁目标 60、关闭补帧。§130 先旧后新上屏 55.745 → 54.000 fps，CPU8 上限逐窗无重叠，绘制量也不同。新版与 §126 不同，两次结果分开看，均未稳 60。下一步按 CPU 上限、DDR 和绘制量匹配窗口，核对通用顶点处理和 varying 等待开销。
 3. **泛化到 TOTK 以外的游戏（主线）**。
    - **规则（用户定的）**：优化要对大部分游戏通用。要么对所有应用默认打开，要么由驱动自己量了再决定。改默认之前至少在卡比、《宝可梦 晶灿钻石》、LIVE A LIVE、Metal Dogs、TOTK 里看过。
    - **条件**：能加载我们驱动的只有 TOTKDroid、LOR 和 Eden。卡比 v1.0.0（`01004D300C5AE000`）加 60 帧金手指。看帧率用 `klong.sh` 加 `tools/analysis/klongsum.py`，不看 `averageFPS`。

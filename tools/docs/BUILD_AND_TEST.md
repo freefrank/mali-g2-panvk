@@ -557,9 +557,13 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
 shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 `sh world519.sh new`、`sh world519.sh old`。[脚本](../device/world519.sh)自建对应子目录，按 PID 监视内存，约第 70 秒起采 SurfaceFlinger 的游戏 BLAST 层，约第 95 秒起用相对阶段目录的 `../bin/counter_timeline` 每 5 ms 采 50 秒。可在本轮子目录新建 `stop` 提前结束。
 
+换轮次可用第二参数 `bench` 加三位数字（默认 `bench519`）。例如在新的 `stage523` 目录执行 `sh world519.sh old bench523`、`sh world519.sh new bench523`，事先按上文准备 `files/bench523/{old,new}`，汇总路径也改为 `stage523`。提前停止和采样器失败均返回非零状态，退出时清理采样进程。
+
 应用 UID 从本轮 `game.log` 仅提取以 `[vk] t=`、`[matrix-scale]`、`[gpu-submissions]`、`[present-waits]` 开头的行，交给 shell 存为对应子目录的 `game`。平板上将 [world_summary.py](../analysis/world_summary.py) 与 `fsrun_summary.py` 放在一起，在有写权限的工作目录对每轮运行 `python3 -B world_summary.py "/data/local/tmp/mali-g2/stage519/$tag" --windows "$tag.windows" > "$tag.json"`（`tag=new` 或 `old`）。经 Resilio 只回传摘要和窗口，核对后清理本轮平板临时目录。
 
-取 GPU 采样起点后第 4–46 秒内完整的约 2 秒游戏窗，按单调时间戳近似对齐。每窗按样本中点合计 512 项计数，按游戏帧数归一。游戏帧率取帧号差除以时长，上屏帧率取去重后的实际显示间隔，`over25_ms` 和 `over50_ms` 是间隔个数。提交和等待日志按结束帧选窗、按帧数加权，覆盖帧数另列。频率和温度另取脚本第 100–140 秒。
+取 GPU 采样起点后第 4–46 秒内完整的约 2 秒游戏窗，按单调时间戳近似对齐。每窗按样本中点合计 512 项计数，按游戏帧数归一。游戏帧率取帧号差除以时长，上屏帧率取去重后的实际显示间隔，`over25_ms` 和 `over50_ms` 是间隔个数。提交和等待日志按结束帧选窗、按帧数加权，覆盖帧数另列。`clocks_100_140` 保留脚本第 100–140 秒的频率及温度均值。
+
+从 2.72 §130 起，保留 `begin`（采样器启动前）和 `up`（每行 `clocks` 之后）的 uptime。汇总器以首条 GPU 记录为时间基准，用 uptime 差值近似对齐，在窗口文件的 `clocks` 中输出采样数、GPU 频率及利用率、DDR 频率、CPU8 上限和 CPU PLL 温度。旧数据两文件都缺时跳过逐窗频率。摘要 `workload` 按落在稳态范围内的 `[vk]` 结束帧选段，以相邻帧号差累计覆盖帧数，给出每帧绘制、派发、上传量等均值。比较驱动前先核对负载和频率范围。
 
 ### Eden（Switch 模拟器）
 
