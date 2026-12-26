@@ -677,6 +677,8 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 - 缓冲访问和分支的耗时：`su -c sh bufbench.sh <标签[:环境变量=值...]>... vendor`，锁 979.2 MHz，退出时还原频率。`hash` 在不同驱动和设置间必须相同。全部跑完要几分钟，用 `setsid nohup` 放后台，不要让 adb 的超时打断它。`BUFBENCH_DUMP=<目录>` 只把每个用例的 pipeline cache 写到那里。
 - 厂商驱动的硬件光流：`vulkan_optflow <驱动> [宽 高 r8|rgba8 网格 档位 [次数 [dx dy]]]`（`tools/optflow-build.sh`，自动找 WSL 里的 NDK），驱动用 `/vendor/lib64/hw/vulkan.mali.so`，要 `LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/egl:/system/lib64`。默认填好 `costFormat`（厂商驱动不填就返回 -3，`OF_FILL=none` 复现）；档位用 2（MEDIUM），1 是 -3。默认的次数是同一对图连续算多次取平均，要单次耗时就把次数设成 1。其他开关见源码开头（2.70 §14）。
 - 图像拷贝：`vulkan_copybench <驱动> <源宽> <源高> <目标宽> <目标高> [次数 [帧数]]`，`COPYBENCH_PATTERN=0/1/2`（噪声、平滑渐变、单色），`COPYBENCH_VERIFY=1` 读回核对（`bad_rows=` 必须是 0）。AFBC 布局假设的核对：`vulkan_afbcraw <驱动> <源宽> <源高> <目标宽> <目标高> <拷贝宽> <拷贝高> [sx sy dx dy]`，`bad=0`（2.70 §6）。
+- **图像计算复制边界（2.72 §122）**。从仓库根目录运行 `cc -O2 -Wall -Wextra -Werror -Idriver/include tools/vulkan_copy_bounds.c -ldl -o copy_bounds`，执行 `PANVK_G2_AFBC_STORAGE=0 ./copy_bounds "$DRIVER"`。使用对应架构的 Linux ICD 或 Android HAL。源和目标各选 linear / optimal，四种组合均须报告 `bytes=1691264 bad_bytes=0`。覆盖多层错位、非整工作组范围、行距、未写区域及哨兵。
+- **按布局计时**。分别设 `COPYBENCH_LAYOUT=linear` 和 `tiled`，两档均使用 STORAGE，后者为 optimal。省略变量保留原路径。另设 `COPYBENCH_FORMAT=41 COPYBENCH_VERIFY=1 PANVK_G2_AFBC_STORAGE=0`，Android 用 `vulkan_copybench "$DRIVER" 1280 720 1277 717 40 75`，glibc 用 `vulkan_copybench "$DRIVER" 512 256 512 256 56 80`。检查 `bad_rows=0`。`per_copy_us` 是各帧 GPU 时间戳差除以复制次数后取中位数。指定布局时另报 `COPYWINDOW` 的 `start_raw_ns` 和 `end_raw_ns`，用 `CLOCK_MONOTONIC_RAW` 对齐计数器，排除末尾校验回读。按计算作业数归一，检查前台动画和片元作业干扰。
 
 ## 离线分析
 
