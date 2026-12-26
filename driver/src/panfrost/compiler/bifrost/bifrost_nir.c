@@ -1828,6 +1828,173 @@ g2_pair_shared(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+struct g2_shared_tail {
+   nir_block *arm[2];
+   nir_def *index[2];
+   nir_def *def[16][2];
+   nir_src *varying[8];
+   unsigned count, loads, num_varying;
+};
+
+static bool
+g2_shared_arm(nir_block *block)
+{
+   unsigned loads = 0;
+   nir_foreach_instr(instr, block) {
+      if (instr->type == nir_instr_type_alu || instr->type == nir_instr_type_load_const)
+         continue;
+      if (instr->type != nir_instr_type_intrinsic)
+         return false;
+      nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+      if (intr->intrinsic != nir_intrinsic_load_shared || nir_intrinsic_access(intr))
+         return false;
+      loads++;
+   }
+   return loads != 0;
+}
+
+static bool
+g2_shared_tail_match(struct g2_shared_tail *t, nir_src *left, nir_src *right,
+                     unsigned depth)
+{
+   nir_def *a = left->ssa, *b = right->ssa;
+
+   if (a == b)
+      return true;
+   if (depth >= ARRAY_SIZE(t->def) || a->num_components != b->num_components ||
+       a->bit_size != b->bit_size)
+      return false;
+
+   for (unsigned i = 0; i < t->count; ++i) {
+      if (t->def[i][0] == a || t->def[i][1] == b)
+         return t->def[i][0] == a && t->def[i][1] == b;
+   }
+
+   if (t->index[0] == a || t->index[1] == b)
+      goto index;
+
+   nir_instr *x = nir_def_instr(a), *y = nir_def_instr(b);
+   if (x->block != t->arm[0] || y->block != t->arm[1] || x->type != y->type)
+      goto index;
+
+   if (x->type == nir_instr_type_intrinsic) {
+      nir_intrinsic_instr *p = nir_instr_as_intrinsic(x), *q = nir_instr_as_intrinsic(y);
+      if (memcmp(p->const_index, q->const_index, sizeof(p->const_index)) ||
+          !g2_shared_tail_match(t, &p->src[0], &q->src[0], depth + 1))
+         return false;
+      t->loads++;
+      if (t->loads > 1)
+         return false;
+   } else if (x->type == nir_instr_type_alu) {
+      nir_alu_instr *p = nir_instr_as_alu(x), *q = nir_instr_as_alu(y);
+      if (p->op != q->op || p->no_signed_wrap != q->no_signed_wrap ||
+          p->no_unsigned_wrap != q->no_unsigned_wrap || p->fp_math_ctrl != q->fp_math_ctrl)
+         goto index;
+      switch (p->op) {
+      case nir_op_iadd:
+      case nir_op_iand:
+      case nir_op_ixor:
+      case nir_op_ishl:
+      case nir_op_ushr:
+      case nir_op_ieq:
+      case nir_op_ine:
+      case nir_op_unpack_32_2x16:
+      case nir_op_f2f32:
+      case nir_op_bcsel:
+         break;
+      default:
+         goto index;
+      }
+      for (unsigned i = 0; i < nir_op_infos[p->op].num_inputs; i++) {
+         if (memcmp(p->src[i].swizzle, q->src[i].swizzle,
+                    nir_ssa_alu_instr_src_components(p, i) * sizeof(p->src[i].swizzle[0])) ||
+             !g2_shared_tail_match(t, &p->src[i].src, &q->src[i].src, depth + 1))
+            return false;
+      }
+   } else {
+      goto index;
+   }
+
+   if (t->count == ARRAY_SIZE(t->def))
+      return false;
+   t->def[t->count][0] = a;
+   t->def[t->count++][1] = b;
+   return true;
+
+index:
+   if ((t->index[0] && (t->index[0] != a || t->index[1] != b)) ||
+       a->num_components != 1 || a->bit_size != 32 || t->num_varying == ARRAY_SIZE(t->varying))
+      return false;
+   t->varying[t->num_varying++] = left;
+   t->index[0] = a;
+   t->index[1] = b;
+   return true;
+}
+
+static bool
+g2_shared_tail_closed(const struct g2_shared_tail *t, nir_phi_instr *phi)
+{
+   for (unsigned i = 0; i < t->count; i++) {
+      for (unsigned side = 0; side < 2; side++) {
+         nir_foreach_use_including_if(src, t->def[i][side]) {
+            if (nir_src_is_if(src))
+               return false;
+            nir_instr *user = nir_src_use_instr(src);
+            if (user == &phi->instr)
+               continue;
+            unsigned j = i + 1;
+            while (j < t->count && nir_def_instr(t->def[j][side]) != user)
+               j++;
+            if (j == t->count)
+               return false;
+         }
+      }
+   }
+   return true;
+}
+
+static bool
+g2_shared_select(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+
+   nir_foreach_block(block, impl) {
+      nir_cf_node *prev = nir_cf_node_prev(&block->cf_node);
+      if (!prev || prev->type != nir_cf_node_if || !nir_first_phi_in_block(block))
+         continue;
+      nir_if *branch = nir_cf_node_as_if(prev);
+      nir_block *yes = nir_if_first_then_block(branch);
+      nir_block *no = nir_if_first_else_block(branch);
+      if (yes != nir_if_last_then_block(branch) || no != nir_if_last_else_block(branch) ||
+          !g2_shared_arm(yes) || !g2_shared_arm(no))
+         continue;
+
+      nir_foreach_phi_safe(phi, block) {
+         struct g2_shared_tail t = {.arm = {yes, no}};
+         nir_src *a = &nir_phi_get_src_from_block(phi, yes)->src;
+         nir_src *b = &nir_phi_get_src_from_block(phi, no)->src;
+         if (!g2_shared_tail_match(&t, a, b, 0) || !t.loads || !t.index[0] ||
+             !g2_shared_tail_closed(&t, phi))
+            continue;
+
+         nir_builder build = nir_builder_at(nir_before_block(block));
+         nir_def *index = nir_if_phi(&build, t.index[0], t.index[1]);
+         for (unsigned i = 0; i < t.num_varying; i++)
+            nir_src_rewrite(t.varying[i], index);
+         nir_def_rewrite_uses(&phi->def, a->ssa);
+         nir_instr_remove(&phi->instr);
+         for (unsigned i = t.count; i-- > 0;) {
+            nir_instr *instr = nir_def_instr(t.def[i][0]);
+            nir_instr_move(nir_after_phis(block), instr);
+            nir_instr_remove(nir_def_instr(t.def[i][1]));
+         }
+         progress = true;
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* The rest of the late optimizations, from global code motion on. With value_number, equal
  * values computed in sibling blocks are also merged at the nearest block that dominates them.
  * This has to run before booleans are lowered to their bit size: the loop analysis global code
@@ -1873,6 +2040,17 @@ bi_optimize_late_gcm(nir_shader *nir, unsigned arch, bool value_number)
             NIR_PASS(_, nir, nir_opt_algebraic);
             NIR_PASS(_, nir, nir_opt_copy_prop);
          }
+      }
+   }
+
+   if (arch == 15 && nir->info.stage == MESA_SHADER_COMPUTE && nir->info.shared_size &&
+       !nir->info.internal && (pan_g2_gcm_vn() & BITFIELD_BIT(15)) && !bi_use_kraid(nir, arch)) {
+      bool merged = false;
+      NIR_PASS(merged, nir, g2_shared_select);
+      if (merged) {
+         NIR_PASS(_, nir, nir_opt_cse);
+         NIR_PASS(_, nir, nir_opt_dce);
+         NIR_PASS(_, nir, nir_opt_dead_cf);
       }
    }
 
