@@ -75,6 +75,8 @@
  *   FSRUN_SAMPLES=1|2|4|8     colour samples per pixel without sample shading or depth.
  *                             Resolve the selected target for readback outside the timed passes.
  *   FSRUN_RT=0..7             select a graphics colour attachment for hash and dump (default 0)
+ *   FSRUN_RT=all              concatenate single-sample colour targets in attachment order
+ *                             (each offset must be aligned to 4 bytes and its texel size)
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
@@ -592,11 +594,12 @@ main(int argc, char **argv)
    if (compute) n_rt = 0; /* the first storage image is the target */
    if (n_rt > MAX_RT) { fprintf(stderr, "too many colour outputs\n"); return 1; }
    const char *rt_index = getenv("FSRUN_RT");
+   const int all_rt = !compute && rt_index && !strcmp(rt_index, "all");
    uint32_t selected_rt = 0;
-   if (rt_index) {
+   if (rt_index && !all_rt) {
       if (compute || *rt_index < '0' || *rt_index > '7' || rt_index[1] ||
           (uint32_t)(*rt_index - '0') >= n_rt) {
-         fprintf(stderr, "FSRUN_RT requires a graphics colour attachment index in 0..7 below rt=%u\n", n_rt);
+         fprintf(stderr, "FSRUN_RT requires all or a graphics attachment index in 0..7 below rt=%u\n", n_rt);
          return 1;
       }
       selected_rt = *rt_index - '0';
@@ -607,6 +610,19 @@ main(int argc, char **argv)
    if (rt_index && !bytes_per_texel(rt_format[selected_rt])) {
       fprintf(stderr, "FSRUN_RT: unsupported readback format %u\n", rt_format[selected_rt]);
       return 1;
+   }
+   VkDeviceSize offsets[MAX_RT] = {0}, total_bytes = 0;
+   if (all_rt) {
+      for (uint32_t i = 0; i < n_rt; i++) {
+         uint32_t bytes = bytes_per_texel(rt_format[i]);
+         if (!bytes || total_bytes % 4 || total_bytes % bytes ||
+             (VkDeviceSize)w * h > (SIZE_MAX - total_bytes) / bytes) {
+            fprintf(stderr, "FSRUN_RT=all: unsupported format, size or offset at target %u\n", i);
+            return 1;
+         }
+         offsets[i] = total_bytes;
+         total_bytes += (VkDeviceSize)w * h * bytes;
+      }
    }
 
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
@@ -794,6 +810,10 @@ main(int argc, char **argv)
          return 2;
       }
       samples = (VkSampleCountFlagBits)(*sample_count - '0');
+   }
+   if (all_rt && samples != VK_SAMPLE_COUNT_1_BIT) {
+      fprintf(stderr, "FSRUN_RT=all requires single-sample colour targets\n");
+      return 2;
    }
    VkImage rt[MAX_RT];
    VkImageView rt_view[MAX_RT];
@@ -1400,7 +1420,8 @@ main(int argc, char **argv)
    if (record)
       return 0;
 
-   const VkDeviceSize rt_bytes = out_image ? (VkDeviceSize)out_w * out_h * bytes_per_texel(out_format)
+   const VkDeviceSize rt_bytes = all_rt ? total_bytes :
+                                 out_image ? (VkDeviceSize)out_w * out_h * bytes_per_texel(out_format)
                                            : out_ssbo_bytes;
    BUFFER(readback, pixels, out_image ? rt_bytes : 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
    CHECK(vkBeginCommandBuffer(cmds[2], &cbbi));
@@ -1440,7 +1461,11 @@ main(int argc, char **argv)
       }
       VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
          .imageExtent = {out_w, out_h, 1}};
-      vkCmdCopyImageToBuffer(cmds[2], out_image, VK_IMAGE_LAYOUT_GENERAL, readback, 1, &region);
+      for (uint32_t i = 0; i < (all_rt ? n_rt : 1); i++) {
+         region.bufferOffset = offsets[i];
+         vkCmdCopyImageToBuffer(cmds[2], all_rt ? rt[i] : out_image, VK_IMAGE_LAYOUT_GENERAL,
+                                readback, 1, &region);
+      }
       VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
          .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
       vkCmdPipelineBarrier(cmds[2], VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
