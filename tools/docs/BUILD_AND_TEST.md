@@ -345,6 +345,16 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    两类统计各按累计采样时长最多列出 8 项，每项至少 8 个样本且核心活跃计数非零。`ms` 是采样时长，`lsc_per_kcycle` 和 `tex_per_kcycle` 分别是每千个 EXEC_CORE_ACTIVE 周期的 EXEC_MSG_STALLED_LSC 和 EXEC_MSG_STALLED_TEX 计数，不能当百分比。主机用 `python tools/analysis/frame_capture.py read events.log --counters counters.bin` 复查，两个文件均可用 gzip 压缩。
 
+   `profile.fragment_groups` 的以下指标先合计组内有效样本的计数，再求比值（2.72 §174）。三个百分比的分母为零时返回 `null`。光栅化四像素组（quad）和晚期深度模板测试的计数单位不同，不能把这些比例相加或当作着色器的片元丢弃率。
+
+   | 字段 | 统计口径 |
+   | --- | --- |
+   | `vary_per_kcycle` | 每千个 `EXEC_CORE_ACTIVE` 周期的 `EXEC_MSG_STALLED_VARY` 计数 |
+   | `raster_quads` | 光栅化 quad 总数 `FRAG_QUADS_RAST` |
+   | `partial_quads_pct` | 部分覆盖的 quad 占比，`FRAG_PARTIAL_QUADS_RAST / FRAG_QUADS_RAST` |
+   | `early_kill_per_raster_pct` | 早期剔除的 quad 占比，`FRAG_QUADS_EZS_KILL / FRAG_QUADS_RAST` |
+   | `late_kill_per_test_pct` | 晚期测试的剔除比例，`FRAG_LZS_KILL / FRAG_LZS_TEST` |
+
    平板摘要和上述 `read --counters` 还提供 `profile.exclusive_fragment_groups`（2.72 §170）。它沿用 `fragment_groups` 的分组方式，按 GPU 时间戳统计只有该组片元作业活跃的时段，排除与计算、tiler、其他 present 区间或无法归组的作业重叠的部分。按累计时长保留前 8 组，时长可能含等待。`intervals` 是该组出现独占时段的完整 present 区间数，`mean_ms` 用累计时长除以**全部完整区间数**，未出现该组的区间也计入分母。此项不要求 1 GHz，计数器对齐失败导致的 `skipped` 不影响它。若任一完整区间的 `missing_gpu` 非零，或整份日志没有符合条件的时段，则省略此项。
 
    `PANVK_G2_PASS_PROF=4` 时，`frames.json` 的每条 `fragment_draws` 记录增加 `sample_id` 和 `passed_samples`，前者对应日志中的 `sample=` 和 `coverage` 编号。编号 0 表示未分配计数器。未分配、缺少回读或片元起止时间戳无效时，`passed_samples` 为 `null`。只有 `passed_samples=0` 才表示实测零个通过样本。编号按录制分配，重复提交同一命令缓冲会累加到同一计数器。

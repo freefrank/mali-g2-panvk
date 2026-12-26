@@ -136,6 +136,8 @@ def counter_profile(gpu, shaders, freq, counters, fragments=None):
             if len({seq for seq, _ in keys}) != 1:
                 continue
             x = groups[tuple(sorted(key for _, key in keys))]
+            for name, index in FRAGMENT_COUNTERS.items():
+                x[name] += row[index]
         else:
             continue
         x.update(samples=1, ns=b - a, core=row[COUNTERS["EXEC_CORE_ACTIVE"]],
@@ -160,10 +162,18 @@ def counter_profile(gpu, shaders, freq, counters, fragments=None):
         if v["samples"] >= 8 and v["core"]
     }
     if groups and correlations.get(stages[1], 0) >= 0.7:
+        def ratio(count, total):
+            return round(100 * count / total, 1) if total else None
+
         report["fragment_groups"] = [
             dict(jobs=[dict(position=p, draws=n, shaders=hashes) for p, n, hashes in keys],
                  samples=v["samples"], ms=round(v["ns"] / 1e6, 3),
                  lsc_per_kcycle=round(1000 * v["lsc"] / v["core"], 1),
+                 vary_per_kcycle=round(1000 * v["EXEC_MSG_STALLED_VARY"] / v["core"], 1),
+                 raster_quads=v["FRAG_QUADS_RAST"],
+                 partial_quads_pct=ratio(v["FRAG_PARTIAL_QUADS_RAST"], v["FRAG_QUADS_RAST"]),
+                 early_kill_per_raster_pct=ratio(v["FRAG_QUADS_EZS_KILL"], v["FRAG_QUADS_RAST"]),
+                 late_kill_per_test_pct=ratio(v["FRAG_LZS_KILL"], v["FRAG_LZS_TEST"]),
                  tex_per_kcycle=round(1000 * v["tex"] / v["core"], 1))
             for keys, v in sorted(groups.items(), key=lambda pair: -pair[1]["ns"])[:8]
             if v["samples"] >= 8 and v["core"]
@@ -373,6 +383,9 @@ COUNTERS = dict(GPU_ACTIVE=6, ITER_COMP_ACTIVE=34, ITER_FRAG_ACTIVE=50,
                 TILER_ACTIVE=134, L2_EXT_READ_BEATS=290, L2_EXT_WRITE_BEATS=305,
                 EXEC_CORE_ACTIVE=412, FRAG_SHADER_THREADS=455,
                 EXEC_MSG_STALLED_TEX=498, EXEC_MSG_STALLED_LSC=502)
+FRAGMENT_COUNTERS = dict(FRAG_PARTIAL_QUADS_RAST=396, FRAG_QUADS_RAST=397,
+                         FRAG_QUADS_EZS_KILL=400, FRAG_LZS_TEST=401, FRAG_LZS_KILL=402,
+                         EXEC_MSG_STALLED_VARY=499)
 
 
 def fragment_coverage(frames):

@@ -21,7 +21,7 @@ def fragment(slot, start, end, shader="deadbeef"):
 
 
 class ComputeSummaryTests(unittest.TestCase):
-    def fragments(self, suffixes, extra=""):
+    def fragments(self, suffixes, extra="", *, raster=False):
         log = event(0, "pprof begin freq=1000000000") + event(1, "frame_boundary 1")
         for slot, suffix in enumerate(suffixes, 2):
             log += event(1, f"draw slot={slot} vs=01234567 bytes=128 {suffix}")
@@ -34,6 +34,11 @@ class ComputeSummaryTests(unittest.TestCase):
             data = [100000*i, 100000*(i+1)] + [0]*512
             data[34], data[50] = int(i < 9), int(10 <= i < 21)
             data[412], data[498] = 500, 35
+            if raster:
+                # Only samples 11..19 survive the guard on both edges.
+                data[396], data[397] = (10, 40) if i == 11 else (1, 10)
+                data[400], data[401], data[402] = 3, 8, 2
+                data[499] = 12 if 11 <= i <= 19 else 100
             counters.extend(struct.pack("<514Q", *data))
         profile = {}
         frames = analyze(log, counters=counters, profile=profile)
@@ -47,6 +52,18 @@ class ComputeSummaryTests(unittest.TestCase):
         self.assertEqual([job["position"] for job in group["jobs"]], [1, 2])
         self.assertEqual(group["jobs"][0]["shaders"], ("deadbeef",))
         self.assertEqual((group["samples"], group["tex_per_kcycle"]), (9, 70))
+        self.assertIsNone(group["partial_quads_pct"])
+        self.assertIsNone(group["early_kill_per_raster_pct"])
+        self.assertIsNone(group["late_kill_per_test_pct"])
+
+    def test_fragment_ratios_pool_only_complete_samples(self):
+        _, profile = self.fragments(["", ""], raster=True)
+        group, = profile["fragment_groups"]
+        self.assertEqual(group["vary_per_kcycle"], 24)
+        self.assertEqual(group["raster_quads"], 120)
+        self.assertEqual(group["partial_quads_pct"], 15)
+        self.assertEqual(group["early_kill_per_raster_pct"], 22.5)
+        self.assertEqual(group["late_kill_per_test_pct"], 25)
 
     def test_exclusive_fragment_sets_across_presents_without_counters(self):
         log = (event(0, "pprof begin freq=1000") + event(1, "frame_boundary 1") +
