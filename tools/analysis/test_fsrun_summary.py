@@ -18,6 +18,27 @@ def log(label, start, end, digest="abc", us=10):
 
 
 class FsrunSummaryTest(unittest.TestCase):
+    def test_graphics_traffic_and_normalized_pairs(self):
+        rows, lines = [], []
+        for i, (mode, wait, warps, triangles) in enumerate([
+                ("ref", 40, 8, 10), ("alt", 30, 3, 5),
+                ("alt", 0, 0, 10), ("ref", 10, 2, 0)]):
+            row = [10 * i, 10 * (i + 1)] + [0] * 512
+            row[194], row[151], row[134], row[136] = wait, warps, 60, triangles
+            row[447], row[305], row[492] = 72, 90 if mode == "ref" else 45, 36
+            rows.append(RECORD.pack(*row))
+            lines.extend(log(mode, *row[:2]).replace("rt=0", "rt=1").splitlines())
+        for detail in (False, True):
+            result = summarize(lines, io.BytesIO(b"".join(rows)), graphics=True,
+                               paired_baseline="ref", metrics=True, window_totals=detail)
+            metrics = result["paired_metrics"][0]["metrics"]
+            for name in ("position_wait_per_warp", "tiler_cycles_per_triangle"):
+                self.assertEqual(metrics[name], dict(pairs=1, lower=0, median_pct=100,
+                                                     by_first={"ref": 100}))
+            self.assertEqual(metrics["L2_EXT_WRITE_BEATS"]["median_pct"], -50)
+            counts = result["medians"][0]["per_pass"]
+            self.assertEqual((counts["BEATS_WR_LSC"], counts["DVS_WARPS"]), (12, 6))
+
     def test_graphics_counters_and_stage_check(self):
         lines = log("vertex 0", 0, 10).replace("rt=0", "rt=1").splitlines()
         row = [0, 10] + [0] * 512

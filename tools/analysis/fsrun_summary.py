@@ -14,7 +14,11 @@ COUNTERS = {
     "GPU_ACTIVE": 6, "ITER_COMP_ACTIVE": 34, "EXEC_CORE_ACTIVE": 412,
     "ITER_FRAG_ACTIVE": 50, "TILER_ACTIVE": 134, "TRIANGLES": 136,
     "POS_SHADER_WARPS": 151, "PRIMASSY_POS_SHADER_WAIT": 194,
+    "PRIM_VISIBLE_DVS": 201, "DVS_WARPS": 492,
+    "VARY_SLOT_32": 436, "VARY_SLOT_16": 437, "EXEC_MSG_STALLED_VARY": 499,
+    "BEATS_RD_LSC": 442, "BEATS_RD_LSC_EXT": 443, "BEATS_WR_LSC": 447,
     "L2_EXT_READ_BEATS": 290, "L2_EXT_AR_STALL": 291,
+    "L2_EXT_WRITE_BEATS": 305, "L2_EXT_W_STALL": 306,
     "EXEC_INSTR_FMA": 413, "EXEC_INSTR_CVT": 414, "EXEC_STARVE_ICACHE": 418,
     "TEX_MSGI_NUM_FLITS": 421, "TEX_DFCH_CLK_STALLED": 422, "TEX_TFCH_CLK_STALLED": 423,
     "TEX_TFCH_STARVED_PENDING_DATA_FETCH": 424, "BEATS_RD_TEX": 444,
@@ -124,7 +128,7 @@ def paired_metrics(runs, baseline, graphics):
         quiet = [(first, a, b) for first, a, b in pairs
                  if not (a["totals"]["ITER_FRAG_ACTIVE"] or b["totals"]["ITER_FRAG_ACTIVE"])]
         row = dict(case=case, baseline=baseline, variant=variants.pop(), pairs=len(pairs),
-                   metrics=metric_changes(pairs))
+                   metrics=metric_changes(pairs, graphics))
         if not graphics:
             row["no_fragment_pairs"] = len(quiet)
             if 0 < len(quiet) < len(pairs):
@@ -133,14 +137,22 @@ def paired_metrics(runs, baseline, graphics):
     return results
 
 
-def metric_changes(pairs):
+def metric_changes(pairs, graphics=False):
     metrics = {}
-    for key in ("submit_us", *COUNTERS):
+    ratios = {"position_wait_per_warp": ("PRIMASSY_POS_SHADER_WAIT", "POS_SHADER_WARPS"),
+              "tiler_cycles_per_triangle": ("TILER_ACTIVE", "TRIANGLES")} if graphics else {}
+    for key in ("submit_us", *COUNTERS, *ratios):
         changes = []
         by_first = defaultdict(list)
         for first, a, b in pairs:
-            x, y = ((r["submit_us"] if key == "submit_us" else r["totals"][key])
-                    for r in (a, b))
+            if key in ratios:
+                num, den = ratios[key]
+                if not a["totals"][den] or not b["totals"][den]:
+                    continue
+                x, y = (r["totals"][num] / r["totals"][den] for r in (a, b))
+            else:
+                x, y = ((r["submit_us"] if key == "submit_us" else r["totals"][key])
+                        for r in (a, b))
             if x:
                 change = 100 * (y - x) / x
                 changes.append(change)
