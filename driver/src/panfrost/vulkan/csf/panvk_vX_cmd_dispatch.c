@@ -473,6 +473,13 @@ prepare_driver_set(struct panvk_cmd_buffer *cmdbuf)
    struct panvk_shader_desc_state *cs_desc_state =
       &cmdbuf->state.compute.cs.desc;
    uint32_t desc_count = cs_desc_info->dyn_bufs.count + 1;
+#if PAN_ARCH == 15
+   if (desc_count == 1 && cs_desc_state->driver_set.dev_addr &&
+       cs_desc_state->driver_set.size == PANVK_DESCRIPTOR_SIZE) {
+      compute_state_set_dirty(cmdbuf, DESC_STATE);
+      return VK_SUCCESS;
+   }
+#endif
    struct pan_ptr driver_set = panvk_cmd_alloc_dev_mem(
       cmdbuf, desc, desc_count * PANVK_DESCRIPTOR_SIZE, PANVK_DESCRIPTOR_SIZE);
    struct panvk_opaque_desc *descs = driver_set.cpu;

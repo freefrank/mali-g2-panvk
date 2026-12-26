@@ -336,6 +336,10 @@ panvk_per_arch(cmd_prepare_push_descs)(struct panvk_cmd_buffer *cmdbuf,
                                        struct panvk_descriptor_state *desc_state,
                                        uint32_t used_set_mask)
 {
+#if PAN_ARCH == 15
+   if (BITSET_IS_EMPTY(desc_state->dirty_push_sets))
+      return VK_SUCCESS;
+#endif
    for (unsigned i = 0; i < ARRAY_SIZE(desc_state->push_sets); i++) {
       struct panvk_descriptor_set *push_set = desc_state->push_sets[i];
 
