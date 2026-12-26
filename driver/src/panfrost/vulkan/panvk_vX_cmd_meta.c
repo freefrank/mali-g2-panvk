@@ -515,9 +515,10 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 #if PAN_ARCH >= 10
    for (uint32_t i = 0; i < attachmentCount; i++) {
-      if (pAttachments[i].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT))
-         cmdbuf->state.gfx.render.g2_zs_dirty = cmdbuf->state.gfx.render.g2_zs_used =
-            cmdbuf->state.gfx.render.g2_zs_read = true;
+      if (pAttachments[i].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         cmdbuf->state.gfx.render.g2_zs_dirty = cmdbuf->state.gfx.render.g2_zs_read = true;
+         cmdbuf->state.gfx.render.g2_zs_used = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+      }
       if ((pAttachments[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) &&
           pAttachments[i].colorAttachment < MAX_RTS)
          cmdbuf->state.gfx.render.g2_rt_dirty |= BITFIELD_BIT(pAttachments[i].colorAttachment);

@@ -4060,8 +4060,8 @@ panvk_per_arch(CmdExecuteCommands)(VkCommandBuffer commandBuffer,
       panvk_per_arch(g2_vt_relay_settle)(primary);
 #endif
    primary->state.g2_vt_synced = 0;
-   primary->state.gfx.render.g2_zs_dirty = primary->state.gfx.render.g2_zs_used =
-      primary->state.gfx.render.g2_zs_read = true;
+   primary->state.gfx.render.g2_zs_dirty = primary->state.gfx.render.g2_zs_read = true;
+   primary->state.gfx.render.g2_zs_used = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
    primary->state.gfx.render.g2_rt_dirty = primary->state.gfx.render.g2_rt_read = 0xff;
 
 #if PAN_ARCH == 15

@@ -132,12 +132,12 @@ struct panvk_rendering_state {
    /* PANVK_G2_UNUSED_ATT: what the pass recorded so far does to its attachments.
     * g2_zs_dirty: something may have changed depth or stencil (a draw with depth or stencil
     * writes, a depth/stencil vkCmdClearAttachments, a secondary command buffer).
-    * g2_zs_used: some draw tests depth or stencil, or its shader reads them.
+    * g2_zs_used: VkImageAspectFlags for depth/stencil tests or shader reads.
     * g2_zs_read: the same, but a depth test with compareOp ALWAYS/NEVER or a stencil test that
     * is ALWAYS on both faces does not count (its result does not depend on the values).
     * g2_rt_dirty / g2_rt_read: colour attachments some draw's shader writes / reads. */
    bool g2_zs_dirty;
-   bool g2_zs_used;
+   uint8_t g2_zs_used;
    bool g2_zs_read;
    uint8_t g2_rt_dirty;
    uint8_t g2_rt_read;

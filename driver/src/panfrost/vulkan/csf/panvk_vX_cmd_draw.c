@@ -210,7 +210,8 @@ DEBUG_GET_ONCE_NUM_OPTION(g2_crc_intersect_opt, "PANVK_G2_CRC_INTERSECT", 1)
  * bit 4: for bit 1, a depth test with compareOp ALWAYS or NEVER, or a stencil test that is
  *        ALWAYS on both faces, does not count as a use: with nothing written, the result does
  *        not depend on the stored values. The vendor driver drops the depth buffer from such
- *        TOTK passes (chain226 capture). */
+ *        TOTK passes (chain226 capture).
+ * bit 5: skip the unused plane of separate, single-sample depth and stencil attachments. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_unused_att_opt, "PANVK_G2_UNUSED_ATT", 3)
 /* PANVK_G2_FBD_WRITE (debug.mesa.panvk.g2.fbd.write), default 0. The vendor driver enables
  * colour write-back in the frame descriptor (Fragment Flags 0, Color Write Enable, one bit per
@@ -5105,8 +5106,8 @@ g2_zs_same_target(const struct pan_fb_load_target *load,
 }
 
 struct g2_unused_att {
-   bool zs_nostore;
-   bool zs_nopreload;
+   uint8_t zs_nostore;
+   uint8_t zs_nopreload;
    uint8_t rt_nostore;
    uint8_t rt_nopreload;
 };
@@ -5128,11 +5129,13 @@ g2_find_unused_attachments(struct panvk_cmd_buffer *cmdbuf)
 
    const bool has_zs = render->fb.layout.z_format != PIPE_FORMAT_NONE ||
                        render->fb.layout.s_format != PIPE_FORMAT_NONE;
-   const bool zs_plain =
-      has_zs && !render->g2_zs_dirty && !render->fb.resolve.z.iview &&
+   const uint8_t both = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+   const bool no_resolve =
+      !render->fb.resolve.z.iview &&
       !render->fb.resolve.s.iview &&
       render->z_attachment.resolve.mode == VK_RESOLVE_MODE_NONE &&
       render->s_attachment.resolve.mode == VK_RESOLVE_MODE_NONE;
+   const bool zs_plain = has_zs && !render->g2_zs_dirty && no_resolve;
 
    if ((opt & 1) && zs_plain && (store->zs.store || store->s.store) &&
        !render->z_attachment.preload_iview && !render->s_attachment.preload_iview) {
@@ -5150,14 +5153,28 @@ g2_find_unused_attachments(struct panvk_cmd_buffer *cmdbuf)
       if (store->s.store)
          ok &= !store->s.always && g2_zs_same_target(&load->s, &store->s, true);
 
-      u.zs_nostore = ok;
+      if (ok)
+         u.zs_nostore = both;
    }
 
    if ((opt & 2) && zs_plain && !((opt & 16) ? render->g2_zs_read : render->g2_zs_used) &&
        (u.zs_nostore || (!store->zs.store && !store->s.store)) &&
        (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
         load->s.in_bounds_load == PAN_FB_LOAD_IMAGE))
-      u.zs_nopreload = true;
+      u.zs_nopreload = both;
+
+   if ((opt & 32) && no_resolve && render->fb.layout.sample_count == 1 &&
+       render->g2_zs_used && render->g2_zs_used != both &&
+       !render->z_attachment.preload_iview && !render->s_attachment.preload_iview &&
+       store->zs.store && store->s.store && !store->zs.always && !store->s.always &&
+       g2_zs_same_target(&load->z, &store->zs, false) &&
+       g2_zs_same_target(&load->s, &store->s, true) &&
+       pan_image_view_get_zs_plane(store->zs.iview).image !=
+          pan_image_view_get_s_plane(store->s.iview).image) {
+      const uint8_t unused = both & ~render->g2_zs_used;
+      u.zs_nostore |= unused;
+      u.zs_nopreload |= unused;
+   }
 
    if (opt & 12) {
       const uint8_t touched = render->g2_rt_dirty | render->g2_rt_read;
@@ -5219,10 +5236,10 @@ g2_skip_unused_attachments(struct panvk_cmd_buffer *cmdbuf, struct g2_unused_att
    if (new_preload) {
       struct pan_fb_load load = render->fb.load;
 
-      if (u.zs_nopreload) {
+      if (u.zs_nopreload & VK_IMAGE_ASPECT_DEPTH_BIT)
          load.z = (struct pan_fb_load_target){0};
+      if (u.zs_nopreload & VK_IMAGE_ASPECT_STENCIL_BIT)
          load.s = (struct pan_fb_load_target){0};
-      }
       u_foreach_bit(rt, u.rt_nopreload)
          load.rts[rt] = (struct pan_fb_load_target){0};
 
@@ -5251,8 +5268,10 @@ g2_skip_unused_attachments(struct panvk_cmd_buffer *cmdbuf, struct g2_unused_att
 
       if (u.zs_nostore) {
          pan_unpack(&st->flags2, FRAGMENT_FLAGS_2, cur);
-         cur.z_write_enable = false;
-         cur.s_write_enable = false;
+         if (u.zs_nostore & VK_IMAGE_ASPECT_DEPTH_BIT)
+            cur.z_write_enable = false;
+         if (u.zs_nostore & VK_IMAGE_ASPECT_STENCIL_BIT)
+            cur.s_write_enable = false;
          pan_pack(&st->flags2, FRAGMENT_FLAGS_2, cfg) {
             cfg = cur;
          }
@@ -5294,24 +5313,30 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
 
       if (!zr->g2_zs_dirty && (writes_depth(cmdbuf) || writes_stencil(cmdbuf)))
          zr->g2_zs_dirty = true;
-      if (!zr->g2_zs_read) {
+      if (!zr->g2_zs_read ||
+          (zr->g2_zs_used != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+           zr->fb.store.zs.store && zr->fb.store.s.store)) {
          const bool z_att = has_depth_att(cmdbuf), s_att = has_stencil_att(cmdbuf);
          const VkCompareOp zcmp = zdyns->ds.depth.compare_op;
          const bool z_test = z_att && zdyns->ds.depth.test_enable;
          const bool s_test = s_att && zdyns->ds.stencil.test_enable;
-         const bool other =
+         const bool z_other =
             (z_att && zdyns->ds.depth.bounds_test.enable) ||
-            (zdyns->rasterization_order_access &
-             (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) ||
-            (zfs && (z_attachment_read(zfs, &zdyns->ial) || s_attachment_read(zfs, &zdyns->ial)));
+            (zdyns->rasterization_order_access & VK_IMAGE_ASPECT_DEPTH_BIT) ||
+            (zfs && z_attachment_read(zfs, &zdyns->ial));
+         const bool s_other =
+            (zdyns->rasterization_order_access & VK_IMAGE_ASPECT_STENCIL_BIT) ||
+            (zfs && s_attachment_read(zfs, &zdyns->ial));
 
-         if (z_test || s_test || other)
-            zr->g2_zs_used = true;
+         if (z_test || z_other)
+            zr->g2_zs_used |= VK_IMAGE_ASPECT_DEPTH_BIT;
+         if (s_test || s_other)
+            zr->g2_zs_used |= VK_IMAGE_ASPECT_STENCIL_BIT;
          if ((z_test && zcmp != VK_COMPARE_OP_ALWAYS && zcmp != VK_COMPARE_OP_NEVER) ||
              (s_test && (zdyns->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
                          zdyns->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS)) ||
-             other)
-            zr->g2_zs_read = zr->g2_zs_used = true;
+             z_other || s_other)
+            zr->g2_zs_read = true;
       }
       if (zfs) {
          zr->g2_rt_dirty |= color_attachment_written_mask(zfs, &zdyns->cal);
@@ -9400,11 +9425,11 @@ panvk_per_arch(CmdEndRendering2KHR)(
       panvk_g2_trace("endpass suspend=%d zsdirty=%d zsused=%d zsread=%d zsnostore=%d zsnopre=%d rtdirty=%#x "
                      "rtread=%#x rtnostore=%#x rtnopre=%#x rtops=%s draws=%u verts=%llu nfs=%u "
                      "fs=%u:%u,%u:%u,%u:%u,%u:%u zl=%u sl=%u zst=%u sst=%u zf=%u sf=%u "
-                     "area=%ux%u",
+                     "area=%ux%u zsusemask=%u zsskipstore=%u zsskipload=%u",
                      suspending, cmdbuf->state.gfx.render.g2_zs_dirty,
-                     cmdbuf->state.gfx.render.g2_zs_used, cmdbuf->state.gfx.render.g2_zs_read,
-                     unused_att.zs_nostore,
-                     unused_att.zs_nopreload, cmdbuf->state.gfx.render.g2_rt_dirty,
+                     !!tr->g2_zs_used, tr->g2_zs_read,
+                     !!unused_att.zs_nostore,
+                     !!unused_att.zs_nopreload, cmdbuf->state.gfx.render.g2_rt_dirty,
                      cmdbuf->state.gfx.render.g2_rt_read, unused_att.rt_nostore,
                      unused_att.rt_nopreload, rtops[0] ? rtops : "-",
                      cmdbuf->state.g2_passlog.draws,
@@ -9418,7 +9443,8 @@ panvk_per_arch(CmdEndRendering2KHR)(
                      (unsigned)tr->fb.store.zs.store, (unsigned)tr->fb.store.s.store,
                      (unsigned)tr->fb.layout.z_format, (unsigned)tr->fb.layout.s_format,
                      (unsigned)(tr->fb.layout.render_area_px.max_x - tr->fb.layout.render_area_px.min_x + 1),
-                     (unsigned)(tr->fb.layout.render_area_px.max_y - tr->fb.layout.render_area_px.min_y + 1));
+                     (unsigned)(tr->fb.layout.render_area_px.max_y - tr->fb.layout.render_area_px.min_y + 1),
+                     tr->g2_zs_used, unused_att.zs_nostore, unused_att.zs_nopreload);
    }
 
 #if PAN_ARCH == 15
