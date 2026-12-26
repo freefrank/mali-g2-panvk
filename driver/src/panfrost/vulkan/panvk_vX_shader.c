@@ -807,7 +807,8 @@ g2_early_zs(const nir_shader *nir, const struct vk_graphics_pipeline_state *stat
 
    return PAN_ARCH == 15 && (pan_g2_no_atest() & 16) &&
           (info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) &&
-          info->fs.uses_discard && g2_early_zs_state(state) &&
+          (info->fs.uses_discard || (pan_g2_no_atest() & 32)) &&
+          g2_early_zs_state(state) &&
           !info->fs.early_fragment_tests && !info->fs.post_depth_coverage &&
           !info->fs.sample_mask_in_declared && !info->fs.uses_sample_shading &&
           !info->fs.pixel_interlock_ordered && !info->fs.pixel_interlock_unordered &&

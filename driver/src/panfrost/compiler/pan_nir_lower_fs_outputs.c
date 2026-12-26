@@ -95,7 +95,7 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
 }
 
 static nir_instr *
-last_discard(nir_function_impl *impl, nir_def *depth)
+early_test_anchor(nir_function_impl *impl, nir_def *depth, bool after_depth)
 {
    nir_instr *last = NULL;
    nir_instr *producer = depth ? nir_def_instr(depth) : NULL;
@@ -104,8 +104,11 @@ last_discard(nir_function_impl *impl, nir_def *depth)
 
    nir_foreach_block(block, impl) {
       nir_foreach_instr(instr, block) {
-         if (instr == producer)
+         if (instr == producer) {
+            if (after_depth && instr->type != nir_instr_type_phi)
+               last = instr;
             producer = NULL;
+         }
 
          if (instr->type != nir_instr_type_intrinsic)
             continue;
@@ -116,6 +119,8 @@ last_discard(nir_function_impl *impl, nir_def *depth)
          case nir_intrinsic_terminate_if:
          case nir_intrinsic_demote:
          case nir_intrinsic_demote_if:
+            if (after_depth)
+               return NULL;
             if (!producer)
                last = instr;
             break;
@@ -178,7 +183,8 @@ pan_nir_lower_fs_outputs(nir_shader *shader, unsigned atest_mode,
    nir_def *early_coverage = NULL;
    const bool early_zs = atest_mode == 3 && out.depth_src;
    if (((atest_mode == 2 && !out.depth) || early_zs) && !out.coverage && !out.stencil) {
-      nir_instr *last = last_discard(impl, out.depth_src);
+      nir_instr *last = early_test_anchor(impl, out.depth_src,
+                                          early_zs && !shader->info.fs.uses_discard);
       if (last) {
          nir_cf_node *node = &last->block->cf_node;
          if (node->parent == &impl->cf_node) {
