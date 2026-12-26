@@ -577,7 +577,7 @@ alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_wls_pad, "PANVK_G2_WLS_PAD", !DETECT_OS_ANDROID)
 DEBUG_GET_ONCE_NUM_OPTION(g2_dispatch_pack, "PANVK_G2_DISPATCH_PACK", 0)
-DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 0 : 3)
+DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 4 : 3)
 DEBUG_GET_ONCE_BOOL_OPTION(g2_indirect_reg_task, "PANVK_G2_INDIRECT_REG_TASK", false)
 
 static unsigned
@@ -598,8 +598,14 @@ g2_indirect_task_increment(const struct panvk_shader_variant *cs,
 static unsigned
 g2_task_budget(const struct panvk_shader_variant *cs, unsigned setting)
 {
-   if (setting == 3 && !cs->info.reads_images)
-      return 128;
+   /* Mode 4 leaves image dispatches alone on Android. */
+   if (!cs->info.reads_images) {
+      const struct pan_compute_dim *local = &cs->cs.local_size;
+      return (setting == 3 || setting == 4) && local->x == 64 &&
+             local->y == 1 && local->z == 1 ? 128 : 0;
+   }
+   if (setting == 4)
+      return 0;
    if (setting == 2 || setting == 3)
       return cs->info.cs.g2_horizontal_filter && !cs->info.contains_barrier &&
              !cs->info.has_shader_clk_instr ? 256 : 0;
@@ -623,6 +629,9 @@ g2_buffer_task_increment(const struct panvk_shader_variant *cs,
 {
    const struct pan_compute_dim *local = &cs->cs.local_size;
    const struct valhall_stats *stats = &cs->info.stats.valhall;
+   /* Pair only short tasks with light memory traffic. A two-buffer
+    * transform with four load/store instructions regresses on MC16.
+    */
    if (increment != 1 || budget < 128 || !cores || dim->x / 2 < 4 * cores ||
        dim->y != 1 || dim->z != 1 || local->x != 64 || local->y != 1 ||
        local->z != 1 || cs->gs.poly || cs->info.reads_images ||
@@ -630,7 +639,7 @@ g2_buffer_task_increment(const struct panvk_shader_variant *cs,
        cs->info.contains_barrier || cs->info.has_shader_clk_instr ||
        cs->info.stats.isa != PAN_STAT_VALHALL || !stats->instrs ||
        stats->instrs > 32 || stats->loops || stats->t ||
-       !stats->ls || stats->ls > 4)
+       !stats->ls || stats->ls > 3)
       return increment;
    return 2;
 }
@@ -995,9 +1004,9 @@ panvk_per_arch(cmd_dispatch_shader)(
             const unsigned budget = MIN2(requested, pan_compute_max_thread_count(
                &phys_dev->kmod.dev->props, cs->info.work_reg_count));
             const unsigned cores = util_bitcount64(phys_dev->compute_core_mask);
-            const unsigned groups = setting == 3 && !cs->info.reads_images
-               ? g2_buffer_task_increment(cs, &dim, cores, task_increment, budget)
-               : g2_image_task_increment(cs, &dim, cores, task_increment, budget);
+            const unsigned groups = cs->info.reads_images
+               ? g2_image_task_increment(cs, &dim, cores, task_increment, budget)
+               : g2_buffer_task_increment(cs, &dim, cores, task_increment, budget);
             if (panvk_g2_diagnostics && groups != task_increment)
                panvk_g2_trace("compute task %ux%u groups=%u->%u", dim.x, dim.y, task_increment, groups);
             task_increment = groups;

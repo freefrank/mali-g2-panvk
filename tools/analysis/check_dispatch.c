@@ -270,9 +270,10 @@ static void check_buffer_tasks(void)
    shader.info.work_reg_count = 32;
    shader.info.stats.isa = PAN_STAT_VALHALL;
    shader.info.stats.valhall.instrs = 32;
-   shader.info.stats.valhall.ls = 4;
+   shader.info.stats.valhall.ls = 3;
    struct pan_compute_dim grid = {128, 1, 1};
    if (g2_task_budget(&shader, 2) || g2_task_budget(&shader, 3) != 128 ||
+       g2_task_budget(&shader, 4) != 128 ||
        g2_buffer_task_increment(&shader, &grid, 0, 1, 128) != 1 ||
        g2_buffer_task_increment(&shader, &grid, 16, 1, 127) != 1 ||
        g2_buffer_task_increment(&shader, &grid, 16, 3, 128) != 3)
@@ -309,8 +310,10 @@ static void check_buffer_tasks(void)
       case 15: cs.info.stats.valhall.loops = 1; break;
       case 16: cs.info.stats.valhall.t = 1; break;
       case 17: cs.info.stats.valhall.ls = 0; break;
-      case 18: cs.info.stats.valhall.ls = 5; break;
+      case 18: cs.info.stats.valhall.ls = 4; break;
       }
+      if (i >= 2 && i <= 4 && (g2_task_budget(&cs, 3) || g2_task_budget(&cs, 4)))
+         abort();
       if (g2_buffer_task_increment(&cs, &dim, 16, 1, 128) != 1)
          abort();
    }
@@ -335,6 +338,7 @@ static void check_image_tasks(void)
       cs.info.contains_barrier = flags & 1;
       cs.info.has_shader_clk_instr = flags & 2;
       if (g2_task_budget(&cs, 2) != (flags ? 0 : 256) ||
+          g2_task_budget(&cs, 4) ||
           g2_task_budget(&cs, 3) != g2_task_budget(&cs, 2) ||
           g2_task_budget(&cs, 0) != 0 || g2_task_budget(&cs, 128) != 128 ||
           g2_task_budget(&cs, 256) != 256)

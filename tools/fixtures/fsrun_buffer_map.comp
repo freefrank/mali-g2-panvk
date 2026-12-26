@@ -1,0 +1,13 @@
+#version 450
+
+// Exercise independent input and output buffers. Use one extra group of
+// sentinel words in the output to check the end of an odd-sized dispatch.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) buffer Out { uint a[]; };
+layout(set = 0, binding = 1, std430) readonly buffer Src { uint b[]; };
+
+void main()
+{
+   uint x = gl_GlobalInvocationID.x;
+   a[x] = (b[x] * 131u) ^ (x + 195u);
+}
