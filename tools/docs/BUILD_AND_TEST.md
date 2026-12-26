@@ -732,7 +732,7 @@ cmp result.bin ref/1-0.raw
 
 ### 计算派发网格和存储描述符
 
-在 WSL 仓库根目录用已构建 PanVK v15 的主机 Mesa 目录运行 [check_dispatch.py](../analysis/check_dispatch.py)。脚本先核对 [颜色与深度附件的读取范围](../analysis/check_attachment_reads.c)，覆盖恢复渲染、稀疏和未绑定图像，以及描述符不明时的保守处理。随后跑 [BIR 调度](../analysis/check_wait_reads.c)、[TLS 访问合并](../analysis/check_spill_runs.c)和 [uniform 转换重算](../analysis/check_uniform_remat.c)的正反例，再按 `PANVK_G2_DISPATCH_PACK` 0–31 共 32 档解码实际 CSF 指令并核对寄存器，模拟底层分配以检查描述符复用及超限回退。对录制结束时由 CPU 填写的 0–16 项逐字节比对完整描述符，包含 WLS 字段。另按 3 种 `PANVK_G2_VT_TRACK` 设置和 7 种 WLS 阈值检查 WAIT 掩码与依赖。可省略 `--events` 和路径，只跑内置用例。附加日志须为未压缩的派发记录。
+在 WSL 仓库根目录用已构建 PanVK v15 的主机 Mesa 目录运行 [check_dispatch.py](../analysis/check_dispatch.py)。脚本先核对 [颜色与深度附件的读取范围](../analysis/check_attachment_reads.c)，覆盖恢复渲染、稀疏和未绑定图像，以及描述符不明时的保守处理。[check_promo_copy.c](../analysis/check_promo_copy.c) 用 104 份复制用例核对顶点和片元阶段各自的常量缓存，比较复用来源和直接解析生成的命令流，模拟执行并检查 FAU 写入、动态偏移、越界补零、写入世代和索引访问的 UBO 来源变化（2.72 §135）。随后跑 [BIR 调度](../analysis/check_wait_reads.c)、[TLS 访问合并](../analysis/check_spill_runs.c)和 [uniform 转换重算](../analysis/check_uniform_remat.c)的正反例，再按 `PANVK_G2_DISPATCH_PACK` 0–31 共 32 档解码实际 CSF 指令并核对寄存器，模拟底层分配以检查描述符复用及超限回退。对录制结束时由 CPU 填写的 0–16 项逐字节比对完整描述符，包含 WLS 字段。另按 3 种 `PANVK_G2_VT_TRACK` 设置和 7 种 WLS 阈值检查 WAIT 掩码与依赖。可省略 `--events` 和路径，只跑内置用例。附加日志须为未压缩的派发记录。
 
 ```sh
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
