@@ -1,0 +1,47 @@
+#version 450
+// Use fsrun_shared_select.py to build the variants and their R32F references.
+layout(local_size_x = 64) in;
+layout(binding = 0, r32f) writeonly uniform image2D result;
+shared uint words[64];
+#ifdef TEST_WRITE
+shared uint tags[64];
+#endif
+
+void main()
+{
+   uint lane = gl_LocalInvocationID.x;
+   uint row = gl_WorkGroupID.y;
+   float v = float(row * 64u + lane + 1u);
+   words[lane] = packHalf2x16(vec2(v, -v));
+#ifdef TEST_WRITE
+   tags[lane] = 0u;
+#endif
+   barrier();
+
+   uint a = (lane * 7u + row) & 127u;
+   uint b = (lane * 13u + row * 3u + 63u) & 127u;
+   float selected;
+   if (((lane ^ (lane >> 1u) ^ row) & 1u) == 0u) {
+      uint i = a;
+#ifdef TEST_ALIAS
+      i = a ^ (a >> 1u);
+#endif
+      vec2 pair = unpackHalf2x16(words[i >> 1u]);
+      selected = mix(pair.x, pair.y, (i & 1u) != 0u);
+#ifdef TEST_WRITE
+      tags[lane] = lane + 1u;
+#endif
+   } else {
+      uint i = b;
+#ifdef TEST_ALIAS
+      i = a ^ (b >> 1u);
+#endif
+      vec2 pair = unpackHalf2x16(words[i >> 1u]);
+      selected = mix(pair.x, pair.y, (i & 1u) != 0u);
+   }
+#ifdef TEST_WRITE
+   barrier();
+   selected += float(tags[(lane + 1u) & 63u]);
+#endif
+   imageStore(result, ivec2(gl_GlobalInvocationID.xy), vec4(selected));
+}
