@@ -86,6 +86,41 @@ bi_write_mask(bi_instr *I)
 }
 
 static bool
+g2_center_varying(const bi_instr *I)
+{
+   return I->op == BI_OPCODE_LD_VAR_BUF_IMM_F32 && !I->flow && !I->table &&
+          I->slot < VA_NUM_GENERAL_SLOTS && I->update == BI_UPDATE_STORE &&
+          I->sample == BI_SAMPLE_CENTER && I->source_format == BI_SOURCE_FORMAT_F32 &&
+          I->register_format == BI_REGISTER_FORMAT_F32 &&
+          I->nr_srcs == 1 && bi_is_value_equiv(I->src[0], va_zero_lut()) &&
+          I->nr_dests == 1 && I->dest[0].type == BI_INDEX_REGISTER;
+}
+
+static void
+g2_reuse_center_position(bi_context *ctx)
+{
+   bi_foreach_block(ctx, block) {
+      bi_instr *prev = NULL;
+      uint64_t written = 0;
+      bi_foreach_instr_in_block(block, I) {
+         if (!g2_center_varying(I)) {
+            prev = NULL;
+            continue;
+         }
+
+         uint64_t dest = bi_write_mask(I);
+         if (prev && prev->slot != I->slot && !(written & dest))
+            I->update = BI_UPDATE_RETRIEVE;
+         else
+            written = 0;
+
+         written |= dest;
+         prev = I;
+      }
+   }
+}
+
+static bool
 bi_ld_vary_writes_hidden_register(const bi_instr *I)
 {
    /* Only varying loads can write the hidden register */
@@ -860,6 +895,11 @@ va_insert_flow_control_nops(bi_context *ctx)
    if (ctx->arch == 15 && ctx->stage == MESA_SHADER_VERTEX &&
        !(bifrost_debug & BIFROST_DBG_NOSB) && (pan_g2_latency() & BITFIELD_BIT(16)))
       g2_advance_vertex_loads(ctx);
+
+   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !(bifrost_debug & BIFROST_DBG_NOSB) && (pan_g2_latency() & BITFIELD_BIT(26)) &&
+       !ctx->inputs->is_blend && ctx->nir && !ctx->nir->info.internal)
+      g2_reuse_center_position(ctx);
 
    va_assign_scoreboard(ctx);
    if (ctx->arch == 15 && !(bifrost_debug & BIFROST_DBG_NOSB)) {

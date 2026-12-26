@@ -2674,6 +2674,93 @@ bi_nir_is_replicated(nir_alu_src *src)
    return true;
 }
 
+static unsigned
+g2_pack_shift(nir_alu_instr *alu)
+{
+   if (!alu || alu->def.num_components != 1 ||
+       (alu->op != nir_op_ishl && alu->op != nir_op_insert_u16) ||
+       !nir_src_is_const(alu->src[1].src))
+      return 0;
+
+   unsigned n = nir_alu_src_as_uint(alu->src[1]);
+   if (alu->op == nir_op_insert_u16)
+      return n == 1 ? 16 : 0;
+   return (n == 8 || n == 16 || n == 24) ? n : 0;
+}
+
+static bool
+g2_fits_packed_field(nir_scalar s, unsigned bits)
+{
+   if (nir_scalar_is_const(s))
+      return nir_scalar_as_uint(s) < BITFIELD_BIT(bits);
+   if (!nir_scalar_is_alu(s) || s.def->bit_size != 32 || s.def->num_components != 1)
+      return false;
+
+   nir_alu_instr *alu = nir_scalar_as_alu(s);
+   switch (alu->op) {
+   case nir_op_iand:
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar mask = nir_scalar_chase_alu_src(s, i);
+         if (nir_scalar_is_const(mask) && nir_scalar_as_uint(mask) < BITFIELD_BIT(bits))
+            return true;
+      }
+      return false;
+   case nir_op_u2u32:
+      return nir_src_bit_size(alu->src[0].src) <= bits;
+   case nir_op_f2u32: {
+      nir_scalar f = nir_scalar_chase_alu_src(s, 0);
+      if (!nir_scalar_is_alu(f) || f.def->bit_size != 32 || nir_scalar_alu_op(f) != nir_op_ffma)
+         return false;
+
+      /* Truncating 255 * saturate(x) + 0.5 gives at most 255. */
+      nir_scalar bias = nir_scalar_chase_alu_src(f, 2);
+      if (!nir_scalar_is_const(bias) || nir_scalar_as_float(bias) != 0.5)
+         return false;
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar scale = nir_scalar_chase_alu_src(f, i);
+         nir_scalar x = nir_scalar_chase_alu_src(f, 1 - i);
+         if (nir_scalar_is_const(scale) && nir_scalar_as_float(scale) == 255.0 &&
+             nir_scalar_is_alu(x) && nir_scalar_alu_op(x) == nir_op_fsat)
+            return true;
+      }
+      return false;
+   }
+   case nir_op_ior:
+   case nir_op_iadd:
+      for (unsigned i = 0; i < 2; i++) {
+         nir_alu_instr *hi = nir_def_as_alu_or_null(alu->src[i].src.ssa);
+         unsigned shift = g2_pack_shift(hi);
+         if (shift && shift < bits &&
+             g2_fits_packed_field(nir_scalar_chase_alu_src(s, 1 - i), shift) &&
+             g2_fits_packed_field(nir_scalar_chase_alu_src(nir_get_scalar(&hi->def, 0), 0),
+                                  bits - shift))
+            return true;
+      }
+      return false;
+   default:
+      return false;
+   }
+}
+
+static bool
+g2_emit_packed_add(bi_builder *b, nir_alu_instr *alu, bi_index dst, bi_index a, bi_index c)
+{
+   for (unsigned i = 0; i < 2; i++) {
+      nir_alu_instr *hi = nir_def_as_alu_or_null(alu->src[i].src.ssa);
+      unsigned shift = g2_pack_shift(hi);
+      if (!shift || !list_is_singular(&hi->def.uses))
+         continue;
+      nir_scalar lo = nir_scalar_chase_alu_src(nir_get_scalar(&alu->def, 0), 1 - i);
+      if (!g2_fits_packed_field(lo, shift))
+         continue;
+
+      bi_lshift_or_i32_to(b, dst, bi_alu_src_index(b, hi->src[0], 1),
+                          i ? a : c, bi_imm_u8(shift));
+      return true;
+   }
+   return false;
+}
+
 static void
 bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
 {
@@ -3361,6 +3448,10 @@ bi_emit_alu(bi_builder *b, nir_alu_instr *instr)
       break;
 
    case nir_op_iadd:
+      if (sz == 32 && comps == 1 && b->shader->arch == 15 &&
+          !b->shader->nir->info.internal && (pan_g2_latency() & BITFIELD_BIT(25)) &&
+          g2_emit_packed_add(b, instr, dst, s0, s1))
+         break;
       if (sz == 64) {
          assert(b->shader->arch >= 9);
          s0 = bi_materialize_i64_for_shadd(b, s0);

@@ -934,6 +934,40 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**字节字段打包与中心插值（2.72 §171–172）。** 上述 `check_dispatch.py` 分别关闭和开启位 26，运行 [19 项 BIR 正反例](../analysis/check_center_varying.c)，检查位置更新和最终等待，成功时两次输出 `v15 center varying waits passed`。在空目录生成[合成顶点](../fixtures/fsrun_fields.vert)和[片元程序](../fixtures/fsrun_fields.frag)，并为[草地](../fixtures/fsrun_grass.py)和[地面](../fixtures/fsrun_floor.py)准备全屏顶点和合成资源。后两组需另从本地捕获复制原始片元模块。
+
+```sh
+mkdir fields
+glslangValidator -V "$REPO/tools/fixtures/fsrun_fields.vert" -o fields/vert.spv
+glslangValidator -V "$REPO/tools/fixtures/fsrun_fields.frag" -o fields/frag.spv
+python3 "$REPO/tools/fixtures/fsrun_grass.py" grass
+python3 "$REPO/tools/fixtures/fsrun_floor.py" floor
+src="$REPO/tools/work/tg/fspv"
+cp "$src/grass-a.spv" "$src/grass_lod1-a.spv" grass/
+cp "$src/terrain_editing_floor-a.spv" floor/
+```
+
+同步后分别在新 shell 中进入各目录。Android 设 `base=0`，Linux 设 `base=96`。`FSRUN` 和 `DRIVER` 指向回放程序和驱动库。每套输入分别指定 `spv` 和唯一的 `tag`，默认 `w=256 h=144`。
+
+- `fields` 设 `export FSRUN_VS=vert.spv` 和 `spv=frag.spv`，再用 `w=317 h=201` 复查。第一通道打包四个字节，第二通道故意让低位产生进位。
+- `grass` 先 `. ./env.sh`，对 `grass-a.spv`、`grass_lod1-a.spv` 各用 `FSRUN_VERTEX_FILE=cut0.bin`、`cut50.bin`、`cut90.bin`，分别搭配 `FSRUN_UBO_s1b0=frame0.bin` 和 `frame4.bin`。保留 `FSRUN_CCLEAR=1`，左半屏清空，剔除比例针对右半屏。
+- `floor` 先 `. ./env.sh`，用 `terrain_editing_floor-a.spv`，将 `FSRUN_UBO_s0b9` 的 `stone.bin`、`dirt.bin` 与 `FSRUN_UBO_s1b0` 的 `frame0.bin`、`frame4.bin` 两两组合。
+
+```sh
+(
+  set -e
+  export FSRUN_PASSES=1 FSRUN_ORDERED=1 PANVK_G2_PASS_MERGE=0 MESA_SHADER_CACHE_DISABLE=true
+  export PAN_G2_FLOW_CHECK=1 PAN_G2_SPILL_CHECK=1
+  for bits in 0 33554432 67108864 100663296; do
+    PAN_G2_LATENCY=$((base | bits)) FSRUN_DUMP="$base-$tag-$bits.raw" \
+      "$FSRUN" "$DRIVER" "$spv" "$w" "$h" 1 101
+    cmp "$base-$tag-0.raw" "$base-$tag-$bits.raw"
+  done
+)
+```
+
+只在同一平台、模块、尺寸和输入下比较四档。逐字节核对全部 R32G32_UINT 像素，检查日志无 `FLOW_CHECK_FAIL` 或 `SPILL_CHECK_FAIL`。这些回放不复现原场景的间接绘制和深度测试。
+
 **同坐标纹理读取调度（2.72 §168–169）。** 上述 `check_dispatch.py` 包含 [17 项 BIR 正反例](../analysis/check_fetch_pair.c)，检查指令间距、跨块移动、坐标、句柄及结果寄存器冲突，成功时输出 `v15 fetch pair hazards passed`。在空目录运行 `python3 "$REPO/tools/fixtures/fsrun_fetch_pair.py"`，[脚本](../fixtures/fsrun_fetch_pair.py) 用 `glslangValidator` 和 `spirv-val` 生成并验证五个模块。同步后在新 shell 中进入该目录，Android 设 `base=0`，Linux 设 `base=96`，`FSRUN` 和 `DRIVER` 分别指向回放程序和驱动库。
 
 ```sh

@@ -101,6 +101,11 @@ def main():
         exe = Path(tmp) / "check_fetch_pair"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_center_varying"
+        build_test(args.build.resolve(), exe, "bifrost")
+        for enabled in (0, 1):
+            subprocess.run([exe, str(enabled)], check=True,
+                           env=dict(os.environ, PAN_G2_LATENCY=str(96 | (enabled << 26))))
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
