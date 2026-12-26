@@ -360,6 +360,15 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
        */
       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
 
+#if PAN_ARCH == 15
+      if (rt->nr_samples == 1 && !rt->equation.blend_enable &&
+          rt->equation.color_mask != 0xf &&
+          !bs.logicop_enable && !bs.alpha_to_one &&
+          util_format_colormask_full(util_format_description(rt->format),
+                                     rt->equation.color_mask))
+         rt->equation.color_mask = 0xf;
+#endif
+
       blend_info->any_dest_read |= pan_blend_reads_dest(rt->equation);
 
       if (blend_needs_shader(&bs, i, &ff_blend_constant)) {
