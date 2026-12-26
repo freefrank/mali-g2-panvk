@@ -1070,8 +1070,8 @@ panvk_per_arch(get_physical_device_properties)(
       .minTexelBufferOffsetAlignment = 16,
       /* Always aligned on a uniform slot (vec4). */
       .minUniformBufferOffsetAlignment = 16,
-      /* LOAD.i128 and LD_PKA.i128 which require 16B alignment */
-      .minStorageBufferOffsetAlignment = 16,
+      /* LOAD.i128 and LD_PKA.i128 which require 16B alignment, except on v15 */
+      .minStorageBufferOffsetAlignment = panvk_g2_ssbo_align(&device->vk),
       /* Signed 4-bit value. */
       .minTexelOffset = -8,
       .maxTexelOffset = 7,

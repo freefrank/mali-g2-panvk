@@ -1399,7 +1399,7 @@ static uint64_t
 calc_gcd(uint64_t a, uint64_t b)
 {
    while (b != 0) {
-      int tmp_a = a;
+      uint64_t tmp_a = a;
       a = b;
       b = tmp_a % b;
    }
@@ -1417,6 +1417,36 @@ addition_wraps(uint64_t a, uint64_t b, unsigned bits)
 {
    uint64_t mask = BITFIELD64_MASK(bits);
    return ((a + b) & mask) < (a & mask);
+}
+
+/* Write low's offset as a multiple of "stride" plus a remainder in [0, stride). The factors and the
+ * constant are signed, so a[i - 1] and a[n - i] have to be handled here. Returns the stride, or 0
+ * if the offset is constant.
+ */
+static uint64_t
+get_offset_stride(const struct entry *low, uint64_t *remainder, bool *negative)
+{
+   uint64_t stride = 0;
+
+   *remainder = low->offset;
+   *negative = low->offset_signed < 0;
+   for (unsigned i = 0; i < low->key->offset_def_count; i++) {
+      unsigned lsb_zero = low->key->offset_def_num_lsbz[i];
+      /* always 0, such as an addition of constants that has not been folded */
+      if (lsb_zero >= low->key->offset_defs[i].def->bit_size)
+         continue;
+
+      int64_t mul = low->key->offset_defs_mul[i];
+      *negative |= mul < 0;
+      stride = calc_gcd((mul < 0 ? -(uint64_t)mul : mul) << lsb_zero, stride);
+   }
+
+   if (stride) {
+      *remainder = (low->offset_signed < 0 ? -(uint64_t)low->offset_signed : low->offset) % stride;
+      if (low->offset_signed < 0 && *remainder)
+         *remainder = stride - *remainder;
+   }
+   return stride;
 }
 
 /* Return true if the addition of "low"'s offset and "high_offset" could wrap
@@ -1444,19 +1474,38 @@ check_for_robustness(struct vectorize_ctx *ctx, struct entry *low, uint64_t high
    /* Second, use information about the factors from address calculation (offset_defs_mul). These
     * are not guaranteed to be power-of-2.
     */
-   uint64_t stride = 0;
-   for (unsigned i = 0; i < low->key->offset_def_count; i++) {
-      unsigned lsb_zero = low->key->offset_def_num_lsbz[i];
-      if (lsb_zero != 64)
-         stride = calc_gcd(low->key->offset_defs_mul[i] << lsb_zero, stride);
-   }
-
    unsigned addition_bits = low->intrin->src[low->info->base_src].ssa->bit_size;
-   /* low's offset must be a multiple of "stride" plus "low->offset". */
-   max_low = low->offset;
-   if (stride)
-      max_low = round_down(BITFIELD64_MASK(addition_bits), stride) + (low->offset % stride);
+   uint64_t remainder;
+   bool negative;
+   uint64_t stride = get_offset_stride(low, &remainder, &negative);
+   if (!stride)
+      return addition_wraps(low->offset, high_offset, addition_bits);
+
+   /* a[i - 1].last and a[i].first: element 0 is where the addition wraps around. */
+   if (negative && remainder + high_offset >= stride)
+      return true;
+
+   /* low's offset must be a multiple of "stride" plus "remainder". */
+   max_low = round_down(BITFIELD64_MASK(addition_bits), stride) + remainder;
    return addition_wraps(max_low, high_offset, addition_bits);
+}
+
+/* Return true if both accesses lie in the same element of an array with a non-constant index:
+ * the offset is a multiple of the element size plus a constant, and so are the bounds of the
+ * buffer if it holds whole elements.
+ */
+static bool
+is_within_element(struct entry *low, struct entry *high, uint64_t high_offset)
+{
+   uint64_t remainder;
+   bool negative;
+   uint64_t stride = get_offset_stride(low, &remainder, &negative);
+   if (!stride)
+      return false;
+
+   uint64_t low_end = low->num_components * get_bit_size(low) / 8u;
+   uint64_t high_end = high_offset + high->num_components * get_bit_size(high) / 8u;
+   return remainder + MAX2(low_end, high_end) <= stride;
 }
 
 static bool
@@ -1533,6 +1582,8 @@ try_vectorize(nir_function_impl *impl, struct vectorize_ctx *ctx,
    if ((mode & ctx->options->robust_modes) || high->index == -1) {
       /* Only vectorize robust modes or hoist low entries, if robustness is ensured. */
       if (check_for_robustness(ctx, low, diff))
+         return false;
+      if ((mode & ctx->options->robust_whole_modes) && !is_within_element(low, high, diff))
          return false;
    }
 

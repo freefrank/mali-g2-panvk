@@ -1,0 +1,27 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+// The last word of one element and the first word of the next one, in arrays whose stride is not a power of two. They are
+// next to each other in memory, but only one of them is in bounds at either end of the buffer, so they must not become
+// one access (PAN_G2_BDA_PUSH bit 10). Checked by analysis/ssbo_neighbour.py.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) restrict writeonly buffer Output { uint result[]; };
+struct Seven { uint v[7]; };
+layout(set = 0, binding = 1, scalar) restrict readonly buffer I0 { Seven sevens[]; };
+layout(set = 0, binding = 1, scalar) restrict readonly buffer I1 { uint words[]; };
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x, at = i * 8u, n = sevens.length();
+   uint o[8];
+   uint k = i % (n + 2u);                    // element 0 has nothing before it, element n is past the end
+   o[0] = sevens[k - 1u].v[6];
+   o[1] = sevens[k].v[0];
+   o[2] = words[k * 7u - 1u];
+   o[3] = words[k * 7u];
+   int j = int(k) - int(n);                  // the same with a factor below zero
+   o[4] = words[j * -7 + 6];
+   o[5] = words[j * -7 + 7];
+   o[6] = sevens[k].v[3];                    // these two may
+   o[7] = sevens[k].v[4];
+   for (uint c = 0u; c < 8u; c++) result[at + c] = o[c];
+}

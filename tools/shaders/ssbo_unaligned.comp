@@ -1,0 +1,53 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+// Loads and stores of 2, 3 and 4 words at every word of a buffer and past its end. With CSRUN_OFFSET1/2 and
+// CSRUN_RANGE1/2 the buffers start at any word and end inside a vector. Checked by analysis/ssbo_unaligned.py.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Output { uint result[]; };
+#define IN(n, v, k, pad) layout(set = 0, binding = 1, scalar) readonly buffer n { pad v a[]; } k;
+#define OUT(n, v, k, pad) layout(set = 0, binding = 2, scalar) writeonly buffer n { pad v a[]; } k;
+IN(I40, uvec4, i40, ) IN(I41, uvec4, i41, uint p;) IN(I42, uvec4, i42, uint p[2];) IN(I43, uvec4, i43, uint p[3];)
+IN(I30, uvec3, i30, ) IN(I31, uvec3, i31, uint p;) IN(I32, uvec3, i32, uint p[2];)
+IN(I20, uvec2, i20, ) IN(I21, uvec2, i21, uint p;)
+OUT(O40, uvec4, o40, ) OUT(O41, uvec4, o41, uint p;) OUT(O42, uvec4, o42, uint p[2];) OUT(O43, uvec4, o43, uint p[3];)
+OUT(O20, uvec2, o20, ) OUT(O21, uvec2, o21, uint p;)
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x;
+   uvec4 a;
+   uvec3 b;
+   uvec2 c;
+   uint k = i >> 2;
+   switch (i & 3u) {
+   case 0: a = i40.a[k]; break;
+   case 1: a = i41.a[k]; break;
+   case 2: a = i42.a[k]; break;
+   default: a = i43.a[k]; break;
+   }
+   k = i / 3u;
+   switch (i % 3u) {
+   case 0: b = i30.a[k]; break;
+   case 1: b = i31.a[k]; break;
+   default: b = i32.a[k]; break;
+   }
+   k = i >> 1;
+   c = (i & 1u) == 0u ? i20.a[k] : i21.a[k];
+   for (uint j = 0u; j < 4u; j++) result[i * 9u + j] = a[j];
+   for (uint j = 0u; j < 3u; j++) result[i * 9u + 4u + j] = b[j];
+   for (uint j = 0u; j < 2u; j++) result[i * 9u + 7u + j] = c[j];
+
+   // 7 words for each invocation: four, then two, then a gap of one that must not change
+   uint at = i * 7u;
+   uvec4 d = uvec4(at, at + 1u, at + 2u, at + 3u) ^ 0xa5000000u;
+   k = at >> 2;
+   switch (at & 3u) {
+   case 0: o40.a[k] = d; break;
+   case 1: o41.a[k] = d; break;
+   case 2: o42.a[k] = d; break;
+   default: o43.a[k] = d; break;
+   }
+   at += 4u;
+   uvec2 e = uvec2(at, at + 1u) ^ 0xa5000000u;
+   if ((at & 1u) == 0u) o20.a[at >> 1] = e; else o21.a[at >> 1] = e;
+}

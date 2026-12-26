@@ -402,11 +402,19 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file, unsigned arc
    return ~clobbered;
 }
 
+/* PAN_G2_PRELOAD_DIRECT: a fragment shader leaves its sample ID in r1 for the blend shader */
+static bool
+g2_keeps_sample_id(const bi_context *ctx)
+{
+   return ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
+          pan_g2_preload_direct();
+}
+
 static void
 bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
                      uint64_t preload_live, unsigned node_count, bool is_blend,
                      bool split_file, unsigned arch,
-                     unsigned reg_end)
+                     unsigned reg_end, uint64_t reserved)
 {
    bool aligned_sr = arch >= 9;
    bi_foreach_instr_in_block_rev(block, ins) {
@@ -425,7 +433,7 @@ bi_mark_interference(bi_block *block, struct lcra_state *l, uint8_t *live,
          unsigned count = bi_count_write_registers(ins, d);
          unsigned offset = ins->dest[d].offset;
          uint64_t affinity =
-            bi_make_affinity(preload_live, count, split_file, arch, reg_end) >> offset;
+            bi_make_affinity(preload_live | reserved, count, split_file, arch, reg_end) >> offset;
          /* Valhall needs >= 64-bit staging writes to be pair-aligned */
          if (aligned_sr && (count >= 2 || offset))
             affinity &= EVEN_BITS_MASK;
@@ -532,12 +540,16 @@ bi_compute_interference(bi_context *ctx, struct lcra_state *l,
    bi_compute_liveness_ra(ctx);
    bi_postra_liveness(ctx);
 
+   /* The default affinity keeps nodes from starting at r1. A vector that starts at r0, or a
+    * word written at an offset, has to stay off it too. */
+   const uint64_t reserved = g2_keeps_sample_id(ctx) ? BITFIELD64_BIT(1) : 0;
+
    bi_foreach_block_rev(ctx, blk) {
       uint8_t *live = mem_dup(blk->live_out, ctx->ssa_alloc);
 
       bi_mark_interference(blk, l, live, blk->reg_live_out, ctx->ssa_alloc,
                            ctx->inputs->is_blend, reg_limit == 32, ctx->arch,
-                           reg_limit == 32 ? 64 : reg_limit);
+                           reg_limit == 32 ? 64 : reg_limit, reserved);
 
       free(live);
    }

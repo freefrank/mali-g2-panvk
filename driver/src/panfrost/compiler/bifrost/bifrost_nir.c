@@ -233,6 +233,22 @@ mem_vectorize_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
    return bytes <= combined_align;
 }
 
+/* The same with bounds checks on v15. LD_PKA returns 0 for every word when the last one is out of
+ * bounds, and the range of a uniform buffer is a multiple of 16 bytes: only words of one 16-byte
+ * slot are all in or all out. */
+static bool
+g2_mem_vectorize_robust_cb(unsigned align_mul, unsigned align_offset, unsigned bit_size,
+                           unsigned num_components, int64_t hole_size,
+                           nir_intrinsic_instr *low, nir_intrinsic_instr *high, void *data)
+{
+   if (low->intrinsic == nir_intrinsic_load_ubo &&
+       (align_mul < 16 || align_offset % 16 + num_components * (bit_size / 8) > 16))
+      return false;
+
+   return mem_vectorize_cb(align_mul, align_offset, bit_size, num_components, hole_size, low,
+                           high, data);
+}
+
 /* PAN_G2_UBO_SPEC: mark load_ubo with a constant buffer handle and a constant offset as
  * speculatable (see pan_compiler.h). With bit 2 only words the shader reads in more than one
  * place: those reads merge once the branches around them are gone, while a word read once
@@ -3003,6 +3019,14 @@ bifrost_postprocess_nir(nir_shader *nir,
    /* Only allow vectorization of SSBOs when no robustness2 is configured */
    if (!(inputs->robust_modes & nir_var_mem_ssbo))
       vectorize_opts.modes |= nir_var_mem_ssbo;
+   else if (gpu_arch == 15 && (pan_g2_bda_push() & BITFIELD_BIT(10))) {
+      /* PAN_G2_BDA_PUSH bit 10: or inside one element of an array of structures. LD_PKA returns 0
+       * for every word when the last one is out of bounds (tools/shaders/ssbo_unaligned.comp). */
+      vectorize_opts.modes |= nir_var_mem_ssbo;
+      vectorize_opts.robust_whole_modes = nir_var_mem_ssbo;
+      if (inputs->robust_modes & nir_var_mem_ubo)
+         vectorize_opts.callback = g2_mem_vectorize_robust_cb;
+   }
 
    NIR_PASS(_, nir, nir_opt_load_store_vectorize, &vectorize_opts);
 

@@ -462,6 +462,61 @@ va_propagate_replicate_wide(bi_context *ctx, bi_instr **lut, bi_instr *I)
    return progress;
 }
 
+/* Whether a 32-bit value is 0 or ~0: a compare with that kind of result, or AND, OR, XOR of
+ * such values. */
+static bool
+va_is_mask(bi_instr **lut, bi_index v, unsigned depth)
+{
+   if (bi_is_zero(v))
+      return true;
+   if (!bi_is_ssa(v) || v.swizzle != BI_SWIZZLE_H01 || !lut[v.value] || depth == 0)
+      return false;
+
+   const bi_instr *I = lut[v.value];
+   switch (I->op) {
+   case BI_OPCODE_FCMP_OR_F32:
+   case BI_OPCODE_FCMP_AND_F32:
+   case BI_OPCODE_ICMP_OR_U32:
+   case BI_OPCODE_ICMP_AND_U32:
+   case BI_OPCODE_ICMP_OR_S32:
+   case BI_OPCODE_ICMP_AND_S32:
+      return I->result_type == BI_RESULT_TYPE_M1 && va_is_mask(lut, I->src[2], depth - 1);
+   case BI_OPCODE_LSHIFT_AND_I32:
+   case BI_OPCODE_LSHIFT_OR_I32:
+   case BI_OPCODE_LSHIFT_XOR_I32:
+      return bi_is_zero(I->src[2]) && va_is_mask(lut, I->src[0], depth - 1) &&
+             va_is_mask(lut, I->src[1], depth - 1);
+   default:
+      return false;
+   }
+}
+
+/* PAN_G2_BDA_PUSH bit 13: BRANCHZ.eq(~m, 0) -> BRANCHZ.ne(m, 0) for a mask m. NIR cannot turn
+ * the compare around instead, !(a < b) is not a >= b with NaN. */
+static bool
+va_fold_not_branch(bi_instr **lut, const BITSET_WORD *multiple, bi_instr *I)
+{
+   if (I->op != BI_OPCODE_BRANCHZ_I16 || !bi_is_ssa(I->src[0]) || !bi_is_zero(I->src[1]) ||
+       (I->cmpf != BI_CMPF_EQ && I->cmpf != BI_CMPF_NE) ||
+       BITSET_TEST(multiple, I->src[0].value))
+      return false;
+
+   const bi_instr *inv = lut[I->src[0].value];
+   if (!inv || inv->op != BI_OPCODE_LSHIFT_OR_I32 || !bi_is_zero(inv->src[0]) ||
+       inv->src[0].neg || !bi_is_zero(inv->src[2]) || !inv->src[1].neg)
+      return false;
+
+   bi_index m = inv->src[1];
+   m.neg = false;
+   if (!bi_is_ssa(m) || !va_is_mask(lut, m, 4))
+      return false;
+
+   m.swizzle = I->src[0].swizzle;
+   I->src[0] = m;
+   I->cmpf = I->cmpf == BI_CMPF_EQ ? BI_CMPF_NE : BI_CMPF_EQ;
+   return true;
+}
+
 static void
 va_optimize_forward(bi_context *ctx)
 {
@@ -497,6 +552,11 @@ va_optimize_forward(bi_context *ctx)
       bi_foreach_instr_global_safe(ctx, I) {
          progress |= va_propagate_replicate_wide(ctx, lut, I);
          if (va_fuse_cmp_csel(ctx, lut, multiple, other, I)) {
+            progress = true;
+            continue;
+         }
+         if (ctx->arch >= 15 && (pan_g2_bda_push() & BITFIELD_BIT(13)) &&
+             va_fold_not_branch(lut, multiple, I)) {
             progress = true;
             continue;
          }

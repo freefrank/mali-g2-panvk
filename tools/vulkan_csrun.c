@@ -7,6 +7,8 @@
  *   The shaders run one after the other on their own buffers. With repeats > 1, runs that differ from
  *   the first are counted. CSRUN_DUMP=<directory> writes the buffers there.
  *   CSRUN_LOAD=<directory> fills binding b from <b>.bin, the rest of the buffer with zero.
+ *   CSRUN_OFFSET<b> and CSRUN_RANGE<b> bind binding b at that byte offset and with that many bytes.
+ *   CSRUN_ROBUST=1 asks for robustBufferAccess, 2 for robustBufferAccess2 as well.
  *   CSRUN_GRID_CHECK=1 runs the mixed command sequence for grid_reuse.comp.
  */
 #define VK_NO_PROTOTYPES
@@ -66,6 +68,11 @@ reflect(const uint32_t *w, size_t n, VkDescriptorSetLayoutBinding *out)
       if (op == 32) { id[w[i + 1]].storage = w[i + 2]; id[w[i + 1]].type = w[i + 3]; }
       if (op == 59 && id[w[i + 2]].has) {
          const uint32_t ptr = w[i + 1];
+         bool again = false; /* several blocks over one buffer */
+         for (uint32_t k = 0; k < count; k++)
+            again |= out[k].binding == id[w[i + 2]].binding;
+         if (again)
+            continue;
          if (count == MAX_BINDINGS || (id[ptr].storage != 2 && id[ptr].storage != 12))
             return -1;
          out[count++] = (VkDescriptorSetLayoutBinding){
@@ -77,6 +84,14 @@ reflect(const uint32_t *w, size_t n, VkDescriptorSetLayoutBinding *out)
    }
    free(id);
    return count;
+}
+
+static VkDeviceSize
+option(const char *name, uint32_t binding, VkDeviceSize otherwise)
+{
+   char key[32];
+   snprintf(key, sizeof(key), "%s%u", name, binding);
+   return getenv(key) ? strtoull(getenv(key), NULL, 0) : otherwise;
 }
 
 static int
@@ -162,10 +177,17 @@ main(int argc, char **argv)
    VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have12};
    F(vkGetPhysicalDeviceFeatures2)(phys, &have);
    have.features.robustBufferAccess = getenv("CSRUN_ROBUST") != NULL;
+   const char *robustness2 = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+   const bool robust2 = have.features.robustBufferAccess && atoi(getenv("CSRUN_ROBUST")) == 2;
+   VkPhysicalDeviceRobustness2FeaturesEXT have_robust2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT, .robustBufferAccess2 = true};
+   if (robust2)
+      have12.pNext = &have_robust2;
    const float prio = 1;
    VkDevice dev;
    CHECK(F(vkCreateDevice)(phys, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &have, .queueCreateInfoCount = 1,
+      .enabledExtensionCount = robust2, .ppEnabledExtensionNames = &robustness2,
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                                       .queueCount = 1, .pQueuePriorities = &prio}}, NULL, &dev));
    VkQueue queue;
@@ -242,7 +264,9 @@ main(int argc, char **argv)
          F(vkUpdateDescriptorSets)(dev, 1, &(VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = lb[b].binding,
             .descriptorCount = 1, .descriptorType = lb[b].descriptorType,
-            .pBufferInfo = &(VkDescriptorBufferInfo){buf[b], 0, ubo ? 65536 : WORDS * 4}}, 0, NULL);
+            .pBufferInfo = &(VkDescriptorBufferInfo){buf[b], option("CSRUN_OFFSET", lb[b].binding, 0),
+               option("CSRUN_RANGE", lb[b].binding, ubo ? 65536 :
+                      WORDS * 4 - option("CSRUN_OFFSET", lb[b].binding, 0))}}, 0, NULL);
       }
       VkShaderModule sm;
       CHECK(F(vkCreateShaderModule)(dev, &(VkShaderModuleCreateInfo){

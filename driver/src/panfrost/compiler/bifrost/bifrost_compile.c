@@ -6006,6 +6006,94 @@ compare_u32(const void* a, const void* b, void* _)
    return va - vb;
 }
 
+/* PAN_G2_BDA_PUSH bit 12, v15 compute. The constants that get a FAU word, exactly as many as
+ * there are free words. A constant without one is built with a move once in every block that
+ * reads it (bi_opt_cse works within a block), so its price is the number of blocks that read
+ * it, each counted eight times for every loop around it. A threshold on the number of uses
+ * instead (bit 7) hands the words out in program order among the constants that sit at the
+ * threshold: constants used twice at the top of the shader kept those of a loop out. */
+#define G2_MAX_LOOP_WEIGHT_DEPTH 4
+
+struct g2_const_rank {
+   uint32_t value;
+   uint32_t uses;
+   uint64_t price;
+};
+
+static int
+g2_cmp_const_rank(const void *_a, const void *_b)
+{
+   const struct g2_const_rank *a = _a, *b = _b;
+
+   if (a->price != b->price)
+      return a->price > b->price ? -1 : 1;
+   if (a->uses != b->uses)
+      return a->uses > b->uses ? -1 : 1;
+   return a->value < b->value ? -1 : a->value > b->value;
+}
+
+static struct hash_table_u64 *
+g2_choose_fau_constants(bi_context *ctx, struct hash_table_u64 *all, unsigned count,
+                        unsigned max)
+{
+   struct hash_table_u64 *chosen = _mesa_hash_table_u64_create(ctx);
+   struct hash_table_u64 *index = _mesa_hash_table_u64_create(ctx);
+   struct g2_const_rank *rank = rzalloc_array(ctx, struct g2_const_rank, count);
+   uint8_t *depth = rzalloc_array(ctx, uint8_t, ctx->num_blocks);
+   unsigned n = 0;
+
+   hash_table_u64_foreach(all, entry) {
+      rank[n].value = entry.key;
+      _mesa_hash_table_u64_insert(index, entry.key, (void *)(uintptr_t)(n + 1));
+      n++;
+   }
+   assert(n == count);
+
+   /* A loop is every block from its header to the last block that jumps back to it */
+   bi_foreach_block(ctx, header) {
+      unsigned last = header->index;
+      bool loop = false;
+
+      bi_foreach_predecessor(header, pred) {
+         if ((*pred)->index >= header->index) {
+            last = MAX2(last, (*pred)->index);
+            loop = true;
+         }
+      }
+
+      for (unsigned i = header->index; loop && i <= last; ++i)
+         depth[i] = MIN2(depth[i] + 1, G2_MAX_LOOP_WEIGHT_DEPTH);
+   }
+
+   bi_foreach_block(ctx, block) {
+      struct hash_table_u64 *here = _mesa_hash_table_u64_create(ctx);
+
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op != BI_OPCODE_PHI)
+            va_count_constants(ctx, I, here);
+      }
+
+      hash_table_u64_foreach(here, entry) {
+         unsigned i = (uintptr_t)_mesa_hash_table_u64_search(index, entry.key);
+         assert(i > 0);
+         rank[i - 1].uses += (uintptr_t)entry.data;
+         rank[i - 1].price += 1ull << (3 * depth[block->index]);
+      }
+
+      _mesa_hash_table_u64_destroy(here);
+   }
+
+   qsort(rank, count, sizeof(*rank), g2_cmp_const_rank);
+
+   for (unsigned i = 0; i < MIN2(count, max); ++i)
+      _mesa_hash_table_u64_insert(chosen, rank[i].value, (void *)(uintptr_t)1);
+
+   _mesa_hash_table_u64_destroy(index);
+   ralloc_free(rank);
+   ralloc_free(depth);
+   return chosen;
+}
+
 DEBUG_GET_ONCE_BOOL_OPTION(g2_resched, "PAN_G2_RESCHED", true)
 
 static bool
@@ -6384,6 +6472,15 @@ bi_compile_variant_nir(nir_shader *nir,
                       by_frequency ? compare_u32_desc : compare_u32, NULL);
          min_count_for_fau = sorted[max_amount - 1];
          ralloc_free(sorted);
+      }
+
+      if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE && max_amount &&
+          max_amount < const_amount && (pan_g2_bda_push() & BITFIELD_BIT(12))) {
+         struct hash_table_u64 *chosen =
+            g2_choose_fau_constants(ctx, const_hist, const_amount, max_amount);
+         _mesa_hash_table_u64_destroy(const_hist);
+         const_hist = chosen;
+         min_count_for_fau = 1;
       }
 
       /* FAU words left once every constant counted above has its own word.
@@ -6799,8 +6896,21 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
             bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
                                    ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, 0);
-         if (!other->g2_lcra_gave_up &&
-             other->spills + other->fills < ctx->spills + ctx->fills) {
+         /* stats points into info */
+         const struct valhall_stats *was =
+            idvs == BI_IDVS_VARYING ? &info_first.stats_idvs_varying.valhall
+                                    : &info_first.stats.valhall;
+         const unsigned mem = ctx->spills + ctx->fills;
+         const unsigned other_mem = other->spills + other->fills;
+         /* PAN_G2_BDA_PUSH bit 14: with as many of them, the shorter program */
+         const bool shorter =
+            ctx->arch == 15 && (pan_g2_bda_push() & BITFIELD_BIT(14)) && other_mem == mem &&
+            other->spill_cost <= ctx->spill_cost &&
+            other->info.work_reg_count <= ctx->info.work_reg_count &&
+            other->info.tls_size <= ctx->info.tls_size &&
+            stats->valhall.instrs < was->instrs && stats->valhall.cycles <= was->cycles &&
+            stats->valhall.ls <= was->ls && stats->valhall.t <= was->t && binary->size <= end;
+         if (!other->g2_lcra_gave_up && (other_mem < mem || shorter)) {
             ralloc_free(ctx);
             ctx = other;
          } else {

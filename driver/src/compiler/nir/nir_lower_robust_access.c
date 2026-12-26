@@ -139,7 +139,8 @@ lower_buffer_store(nir_builder *b, nir_intrinsic_instr *instr)
 static void
 lower_buffer_atomic(nir_builder *b, nir_intrinsic_instr *instr)
 {
-   predicate_offset(b, instr, 4, 1, nir_get_ssbo_size(b, 32, instr->src[0].ssa));
+   predicate_offset(b, instr, instr->def.bit_size / 8, 1,
+                    nir_get_ssbo_size(b, 32, instr->src[0].ssa));
 }
 
 static void
@@ -155,7 +156,7 @@ lower_buffer_shared(nir_builder *b, nir_intrinsic_instr *instr)
    } else {
       /* atomic */
       offset_src = 0;
-      type_sz = 4;
+      type_sz = instr->def.bit_size / 8;
    }
 
    rewrite_offset(b, instr, type_sz, offset_src,

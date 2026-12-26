@@ -198,6 +198,37 @@ panvk_android_set_disk_cache_dir(void)
 }
 #endif
 
+/* PANVK_G2_SSBO_ALIGN: minStorageBufferOffsetAlignment on v15, 4, 8 or 16. v15 loads and stores up to 128 bits
+ * at any word, across cache lines and pages too (tools/shaders/ssbo_unaligned.comp), but a 64-bit atomic
+ * is wrong at 4 mod 8 (tools/shaders/ssbo_atomic64.comp), so 4 is not a limit to report to everyone. In
+ * D3D12 such atomics are always 8-byte aligned in the buffer, and above 4 vkd3d-proton keeps the rest of
+ * every buffer's offset in a table and reads it and checks the bounds in the shader for each buffer it
+ * uses: vkd3d gets 4 on Linux, everything else 16. */
+DEBUG_GET_ONCE_NUM_OPTION(g2_ssbo_align, "PANVK_G2_SSBO_ALIGN", 0)
+
+unsigned
+panvk_g2_ssbo_align(const struct vk_physical_device *phys_dev)
+{
+   const struct panvk_physical_device *device = container_of(phys_dev, struct panvk_physical_device, vk);
+   const unsigned bytes = debug_get_option_g2_ssbo_align();
+   const char *engine = phys_dev->instance->app_info.engine_name;
+
+   if (pan_arch(device->kmod.dev->props.gpu_id) != 15)
+      return 16;
+   if (bytes == 4 || bytes == 8 || bytes == 16)
+      return bytes;
+   return DETECT_OS_LINUX && !DETECT_OS_ANDROID && engine && !strcmp(engine, "vkd3d") ? 4 : 16;
+}
+
+/* The compiler switches, and the storage buffer alignment that spirv_to_nir is told. */
+static uint32_t
+g2_cache_key(const struct panvk_physical_device *device)
+{
+   const unsigned align = panvk_g2_ssbo_align(&device->vk);
+
+   return pan_g2_compiler_key() ^ (align == 16 ? 0 : align * 0x9e3779b1u);
+}
+
 static void
 init_shader_caches(struct panvk_physical_device *device,
                    const struct panvk_instance *instance)
@@ -211,7 +242,7 @@ init_shader_caches(struct panvk_physical_device *device,
    _mesa_blake3_update(&blake3_ctx, &device->kmod.dev->props.gpu_id,
                      sizeof(device->kmod.dev->props.gpu_id));
 
-   const uint32_t g2_key = pan_g2_compiler_key();
+   const uint32_t g2_key = g2_cache_key(device);
    if (g2_key)
       _mesa_blake3_update(&blake3_ctx, &g2_key, sizeof(g2_key));
 
@@ -236,7 +267,7 @@ init_shader_caches(struct panvk_physical_device *device,
    panvk_android_set_disk_cache_dir();
 #endif
    const uint64_t driver_flags = pan_get_compiler_flags(pan_arch(gpu_id)) |
-                                 (uint64_t)pan_g2_compiler_key() << 32;
+                                 (uint64_t)g2_cache_key(device) << 32;
    device->vk.disk_cache = disk_cache_create(renderer, timestamp, driver_flags);
 #endif
 }

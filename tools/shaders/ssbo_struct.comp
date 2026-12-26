@@ -1,0 +1,55 @@
+#version 450
+#extension GL_EXT_scalar_block_layout : require
+// Every field of a structure loaded and stored on its own, as DXIL does it, so that the compiler may merge the
+// accesses inside one element (PAN_G2_BDA_PUSH bit 10). Elements inside the buffer, past its end and far past it.
+// Checked by analysis/ssbo_struct.py.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) restrict writeonly buffer Output { uint result[]; };
+struct Light { float pos[3]; float radius; float color[3]; uint type; float dir[3]; float angle[2]; float m[16]; };  // 29 words
+struct Five { uint v[5]; };
+struct Eight { uvec4 a; uvec2 b; uint c; uint d; };
+layout(set = 0, binding = 1, scalar) restrict readonly buffer I0 { Light lights[]; };
+layout(set = 0, binding = 1, scalar) restrict readonly buffer I1 { Five fives[]; };
+layout(set = 0, binding = 1, scalar) restrict readonly buffer I2 { Eight eights[]; };
+layout(set = 0, binding = 2, scalar) restrict buffer O0 { Five stores[]; };
+
+uint pick(uint i, uint n)   // one in eight goes past the end, one in 64 a long way
+{
+   if ((i & 63u) == 63u) return 0x01000000u + i;
+   if ((i & 7u) == 7u) return n + (i >> 3);
+   return (i * 37u) % n;
+}
+
+void main()
+{
+   uint i = gl_GlobalInvocationID.x, at = i * 16u;
+   uint o[16];   // stores between the loads would keep them apart
+   uint k = pick(i, lights.length());
+   o[0] = floatBitsToUint(lights[k].pos[0]);
+   o[1] = floatBitsToUint(lights[k].pos[1]);
+   o[2] = floatBitsToUint(lights[k].pos[2]);
+   o[3] = floatBitsToUint(lights[k].radius);
+   o[4] = lights[k].type;
+   o[5] = floatBitsToUint(lights[k].angle[1]);
+   for (uint c = 0u; c < 4u; c++) {   // a matrix by columns, as the shader for shadowed lights reads it
+      uint x = 0u;
+      for (uint r = 0u; r < 4u; r++) x = x * 31u + floatBitsToUint(lights[k].m[r * 4u + c]);
+      o[6u + c] = x;
+   }
+   k = pick(i, fives.length());
+   o[10] = fives[k].v[0] * 3u + fives[k].v[4];
+   o[11] = fives[k].v[1] ^ fives[k].v[2] * 5u ^ fives[k].v[3] * 7u;
+   k = pick(i, eights.length());
+   o[12] = eights[k].a.x ^ eights[k].a.w * 3u;
+   o[13] = eights[k].b.y ^ eights[k].c * 3u ^ eights[k].d * 5u;
+   o[14] = eights[k].a.y + eights[k].b.x;
+   o[15] = uint(lights.length()) ^ uint(fives.length()) << 8 ^ uint(eights.length()) << 16;
+
+   for (uint j = 0u; j < 16u; j++) result[at + j] = o[j];
+
+   k = (i & 7u) == 7u ? stores.length() + i : i;   // one word of each element stays
+   stores[k].v[0] = i ^ 0xa5000000u;
+   stores[k].v[1] = i ^ 0xa5100000u;
+   stores[k].v[2] = i ^ 0xa5200000u;
+   stores[k].v[4] = i ^ 0xa5400000u;
+}

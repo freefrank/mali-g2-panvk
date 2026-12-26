@@ -115,7 +115,7 @@ pan_get_compiler_flags(unsigned arch)
 }
 
 DEBUG_GET_ONCE_NUM_OPTION(g2_bda_push, "PAN_G2_BDA_PUSH",
-                          DETECT_OS_ANDROID ? 5 : (DETECT_OS_LINUX ? 709 : 133))
+                          DETECT_OS_ANDROID ? 5 : (DETECT_OS_LINUX ? 32453 : 133))
 
 unsigned
 pan_g2_bda_push(void)
@@ -373,7 +373,8 @@ pan_g2_compiler_key(void)
     * silently reuse binaries built with the other setting. */
    const uint32_t gcm_hi = pan_g2_gcm_vn() >> 8;
    const uint32_t vals[] = {
-      pan_g2_uniform_if_min() | (pan_g2_empty_if() << 16) | (pan_g2_cbuf_addr() << 24), pan_g2_bda_push(), pan_g2_hoist(),
+      pan_g2_uniform_if_min() | (pan_g2_empty_if() << 16) | (pan_g2_cbuf_addr() << 24),
+      pan_g2_bda_push(),       pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched() | ((pan_g2_isel() >> 29) << 1) |
                                  (pan_g2_latency() & (BITFIELD_RANGE(16, 4) | BITFIELD_RANGE(21, 7))),
       pan_g2_ssa_slack(),

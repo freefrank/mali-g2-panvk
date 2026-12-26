@@ -115,6 +115,9 @@ VkResult panvk_physical_device_init(struct panvk_physical_device *device,
 
 void panvk_physical_device_finish(struct panvk_physical_device *device);
 
+/* PANVK_G2_SSBO_ALIGN: what minStorageBufferOffsetAlignment is on v15. */
+unsigned panvk_g2_ssbo_align(const struct vk_physical_device *phys_dev);
+
 
 VkSampleCountFlags panvk_get_sample_counts(unsigned arch,
                                            unsigned max_tib_size,

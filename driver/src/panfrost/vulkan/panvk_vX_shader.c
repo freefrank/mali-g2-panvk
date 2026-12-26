@@ -667,7 +667,7 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
 }
 
 static struct spirv_to_nir_options
-panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
+panvk_get_spirv_options(struct vk_physical_device *vk_pdev,
                         UNUSED mesa_shader_stage stage,
                         const struct vk_pipeline_robustness_state *rs)
 {
@@ -683,7 +683,7 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .shared_addr_format = nir_address_format_32bit_offset,
       .min_ubo_alignment = 16,
-      .min_ssbo_alignment = 16,
+      .min_ssbo_alignment = vk_pdev->properties.minStorageBufferOffsetAlignment,
       .debug_info = pan_want_debug_info(PAN_ARCH),
    };
 }
@@ -2354,6 +2354,13 @@ panvk_lower_non_uniform(nir_shader *nir, bool allow_merging_workgroups)
 {
 #if PAN_ARCH >= 10
    if (allow_merging_workgroups) {
+      /* get_ssbo_size has no non-uniform flag that nir_opt_non_uniform_access could work out, so an
+       * index computed from the size of a buffer would count as uniform. As a load_ubo its result
+       * diverges with the buffer index. */
+      if (PAN_ARCH == 15 && (pan_g2_bda_push() & BITFIELD_BIT(11)))
+         NIR_PASS(_, nir, nir_shader_intrinsics_pass, valhall_lower_get_ssbo_size,
+                  nir_metadata_control_flow, NULL);
+
       /* Accesses that were uniform in the source shader may now be
        * nonuniform. To handle this, we just flag everything as nonuniform and
        * then let nir_opt_non_uniform_access figure out which ones can really
@@ -2364,6 +2371,14 @@ panvk_lower_non_uniform(nir_shader *nir, bool allow_merging_workgroups)
                   nir_metadata_live_defs |
                   nir_metadata_instr_index,
                NULL);
+
+      /* A buffer index still comes out of the same vector as the offset, and divergence is kept per
+       * vector: without this a constant index counts as divergent, and the loop put around every
+       * access keeps them from being vectorized. PAN_G2_BDA_PUSH bit 11. */
+      if (PAN_ARCH == 15 && (pan_g2_bda_push() & BITFIELD_BIT(11))) {
+         NIR_PASS(_, nir, nir_opt_copy_prop);
+         NIR_PASS(_, nir, nir_opt_dce);
+      }
    }
 #endif
 

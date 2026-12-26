@@ -790,7 +790,15 @@ va_g2_validate_flow(bi_context *ctx)
       /* What the program declares is all a thread gets */
       const uint64_t past = ctx->info.work_reg_count >= 64
                                ? 0 : ~BITFIELD64_MASK(ctx->info.work_reg_count);
+      /* A blend shader started by a later BLEND reads the sample ID from r1 */
+      const bool keeps_r1 = ctx->arch >= 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+                            !ctx->inputs->is_blend && pan_g2_preload_direct();
       bi_foreach_instr_in_block(blk, I) {
+         if (keeps_r1 && (bi_write_mask(I) & BITFIELD64_BIT(1))) {
+            fprintf(stderr, "FLOW_CHECK block %u op %s overwrites the sample ID in r1\n",
+                    blk->index, bi_get_opcode_props(I)->name);
+            bad++;
+         }
          if ((bi_read_mask(I) | bi_write_mask(I)) & past) {
             fprintf(stderr, "FLOW_CHECK block %u op %s uses registers past %u\n", blk->index,
                     bi_get_opcode_props(I)->name, ctx->info.work_reg_count);
