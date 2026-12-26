@@ -1365,6 +1365,18 @@ FSRUN_VS="$TOP_VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
 
 §131 的 top、canopy、trunk 计时均去掉 `FSRUN_DUMP`，使用 `FSRUN_PASSES=3`、每窗 8 帧。两版寄存器改动均已撤回。
 
+**原始索引、顶点步幅与实例回放（2.72 §198）。** [vulkan_fsrun](../vulkan_fsrun.c) 使用自定义 `FSRUN_VS` 时，`FSRUN_INSTANCES` 指定每次绘制的实例数，默认 1。配合 `FSRUN_VERTEX_FILE` 和 `FSRUN_VERTEX_COMPONENTS`，可设 `FSRUN_VERTEX_STRIDE` 指定每顶点字节数，须为 4 的倍数并覆盖全部属性，允许尾部填充。`FSRUN_VERTICES` 填文件中的顶点数，文件长度须等于顶点数乘以步幅。
+
+`FSRUN_INDEX16` 和 `FSRUN_INDEX32` 二选一，分别指向小端 16 位或 32 位无符号索引的原始二进制文件。文件须非空，每三个索引组成一个三角形，每个索引须小于 `FSRUN_VERTICES` 且不超过设备上限。绘制索引数由文件长度推导。两者都不设时仍按 `FSRUN_VERTICES` 顺序绘制。
+
+主机安装 `glslangValidator` 后，从仓库根目录运行[整图检查](../analysis/check_fsrun_mesh.py)，`FSRUN` 指向主机版回放程序。脚本在临时目录编译[双实例顶点程序](../fixtures/fsrun_mesh.vert)，逐字节核对 32×16 的 RGBA8 输出，覆盖非索引、16 位索引、64 字节步幅和超过 65535 的 32 位索引，并检查无效输入会被拒绝。以下命令已在 llvmpipe 通过，输出 `Mesh draw checks passed`。
+
+```sh
+python3 tools/analysis/check_fsrun_mesh.py "$FSRUN" /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
+```
+
+**顶点缓冲跟踪（2.72 §199）。** [check_dispatch.py](../analysis/check_dispatch.py) 在直接绘制参数检查后运行 [check_used_vb.c](../analysis/check_used_vb.c)，核对顶点属性到缓冲绑定的映射、实际跟踪的读取范围、缺失绑定及特殊管线的保守回退，以及顶点输入变化后的描述符失效。
+
 **带 varying 的顶点回放（2.72 §144）。** 在 top 的深度检查之外，uv 读取位置 0 的纹理坐标，lit 还读取位置 1、3、4 的输出。`VS_DIR` 指向本地顶点 SPIR-V 目录，哈希见输入脚本。按平台分别设置 `DIR`，基线 `mask` 取 Android 0、Linux 96。逐项比较开关前后的完整回读。仅复现历史提交 `000e248` 时可用 1048576 / 1048672 对照，该试验已撤回。
 
 ```sh
