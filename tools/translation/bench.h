@@ -176,15 +176,19 @@ main(int argc, char **argv)
    if (argc < 5 ||
        (strcmp(argv[1], "chain") && strcmp(argv[1], "split")
 #ifndef BENCH_D3D12
-                     && strcmp(argv[1], "chain-uav")
+                     && strcmp(argv[1], "chain-uav") && strcmp(argv[1], "split-uav")
 #endif
                      )) {
-      fprintf(stderr, "usage: %s chain|split groups dispatches samples [--shared] [--record-only | --inflight=N]\n", argv[0]);
+      fprintf(stderr, "usage: %s chain|split"
+#ifndef BENCH_D3D12
+                      "|chain-uav|split-uav"
+#endif
+                      " groups dispatches samples [--shared] [--record-only | --inflight=N]\n", argv[0]);
       return 2;
    }
    struct config c = {arg(argv[2], 65535), arg(argv[3], 4096),
-                      arg(argv[4], 256), 3, !strcmp(argv[1], "split"),
-                      !strcmp(argv[1], "chain-uav"), 0, 0, 0};
+                      arg(argv[4], 256), 3, !strncmp(argv[1], "split", 5),
+                      strstr(argv[1], "-uav") != NULL, 0, 0, 0};
    for (int i = 5; i < argc; i++) {
       if (!strcmp(argv[i], "--shared") && !c.shared)
          c.shared = 1;

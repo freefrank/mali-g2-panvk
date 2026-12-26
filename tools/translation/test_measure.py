@@ -19,6 +19,39 @@ def probe(api, *, abi="linux-arm64", digest="12345678", gpu=6000):
 
 
 class MeasureTests(unittest.TestCase):
+    def test_split_barrier_scope(self):
+        calls = []
+
+        def launch(cmd, *, stdout, **kwargs):
+            _, exe, arg, groups, dispatches, _, option = cmd
+            self.assertEqual(option, "--shared")
+            calls.append(arg)
+            mode = arg.removesuffix("-uav")
+            api = "d3d12" if Path(exe).name == "dx.exe" else "vulkan"
+            if arg == "split-uav":
+                self.assertEqual(api, "vulkan")
+                api = "vulkan-uav"
+            words = int(groups) * 64 * (int(dispatches) if mode == "split" else 1)
+            text = probe(api, abi="wine").replace("words=128", f"words={words}")
+            text = text.replace("chain groups=2 dispatches=8", f"{mode} groups={groups} dispatches={dispatches}")
+            stdout.write(text.replace("warmup=3", "warmup=3 shared=1").encode())
+
+        def invoke(*args):
+            with patch("sys.argv", ["measure.py", *map(str, args)]), contextlib.redirect_stdout(io.StringIO()) as out:
+                main()
+                return json.loads(out.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmp, patch("measure.subprocess.run", side_effect=launch):
+            path = Path(tmp) / "split"
+            report = invoke("wine", path, "--prefix", "wine", "--samples", 2, "--workload", "shared", "--split-uav")
+            self.assertEqual(calls, ["chain"] * 4 + ["split", "split-uav", "split"] * 2)
+            self.assertNotIn("vulkan-uav", report["cases"][0])
+            self.assertIn("dx_minus_uav_median_us", report["cases"][1])
+            self.assertEqual(invoke("read", path), report)
+            (path / "shared-split-256-4-uav.txt").unlink()
+            with self.assertRaises(FileNotFoundError):
+                invoke("read", path)
+
     @staticmethod
     def panvk_trace():
         prefix = "PANVK_G2_V1 pid=123 tid=234 t=11.123456 "

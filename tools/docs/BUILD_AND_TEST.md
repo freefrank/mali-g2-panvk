@@ -211,8 +211,10 @@ python3 win/measure.py read wineab --require-vkd3d
 
 Vulkan 两组均用 1.3 的 synchronization2。窄屏障仅同步计算阶段目标缓冲区的写入与后续读写。宽屏障同步计算、光栅化前和片元着色阶段的全局读写，参照 vkd3d-proton `16ff748` 在非光追图形及计算队列上处理缓冲区 UAV 的路径（`libs/vkd3d/command.c` 第 4596、6319、14259 行）。
 
-- `chain` 连续更新同一范围，每次派发后加屏障。加 `--uav` 后依次运行窄 Vulkan、宽 Vulkan、DX12、DX12、宽 Vulkan、窄 Vulkan。
-- `split` 写独立范围，批末加屏障。依次运行窄 Vulkan、DX12、DX12、窄 Vulkan。未加 `--uav` 的 `chain` 也用这个顺序。
+- `chain` 连续更新同一范围，每次派发后加屏障。`measure.py --uav` 仍只给这组增加宽屏障对照（`chain-uav`）。
+- `split` 写独立范围，仅在批末加一次屏障。重建 Vulkan 基准程序并更新 `measure.py` 后，加 `--split-uav` 可单独对照批末屏障范围（2.72 §182）。Vulkan 的 `split-uav` 与 `split` 仅这道屏障不同，派发次数、写入范围和顺序相同。DX12 仍用 `split`。
+
+两个选项可独立使用或同时加上。默认顺序为窄 Vulkan、DX12、DX12、窄 Vulkan。启用对应的宽屏障对照后，顺序为窄 Vulkan、宽 Vulkan、DX12、DX12、宽 Vulkan、窄 Vulkan。`measure.py read` 按各组的 `*-1-uav.txt` 自动识别宽屏障记录，复算新旧目录均无需补传这两个选项。
 
 每个进程先预热 3 批，默认再测 31 批。默认模式下两种 API 都在命令缓冲内安排 GPU 时间戳读回。摘要以微秒/批给出录制、提交、等待、GPU 和整批墙钟的中位数与 P95。`record_submit` 先逐批相加录制与提交时间，再统计中位数和 P95。CPU 核时、GPU 时间和墙钟有重叠，不能相加。
 

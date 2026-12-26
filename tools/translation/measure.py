@@ -66,7 +66,7 @@ def summarize(runs, dx_gcm_ab=False):
     if any(r[0] != key for r in runs):
         raise ValueError("GPU, workload, ABI or output hashes differ")
     apis = ["vulkan", "d3d12"]
-    if len(runs) == (8 if dx_gcm_ab else 6) and key[1] == "chain":
+    if len(runs) == (8 if dx_gcm_ab else 6):
         apis.insert(1, "vulkan-uav")
     if dx_gcm_ab:
         apis.append("d3d12-36")
@@ -185,7 +185,8 @@ def main():
     p.add_argument("--prefix", default="", help="loader and arguments, e.g. wine64")
     p.add_argument("--linuxfs", type=Path, help="DroidDeck Linux filesystem root")
     p.add_argument("--driver", type=Path, help="absolute path to Linux PanVK")
-    p.add_argument("--uav", action="store_true", help="include the broad Vulkan barrier control")
+    p.add_argument("--uav", action="store_true", help="include the broad Vulkan barrier control for chain")
+    p.add_argument("--split-uav", action="store_true", help="also compare a broad barrier at the end of split")
     p.add_argument("--panvk-stats", action="store_true",
                    help="collect per-process waits for short PanVK probes (one interval per run)")
     p.add_argument("--inflight", type=int, choices=range(1, 5),
@@ -264,8 +265,8 @@ def main():
             if args.dx_gcm_ab:
                 order.append("dx36")
             name = ("shared-" if shared else "") + f"{mode}-{groups}"
-            if mode == "chain" and (args.uav or (target == "read" and
-                    (args.out / f"{name}-1-uav.txt").exists())):
+            wide = args.uav if mode == "chain" else args.split_uav
+            if wide or (target == "read" and (args.out / f"{name}-1-uav.txt").exists()):
                 order.insert(1, "uav")
             for i, exe in enumerate(order + order[::-1]):
                 stem = args.out / f"{name}-{i}-{exe}"
@@ -275,7 +276,7 @@ def main():
                     suffix = {"linux-host": "-host", "linux-arm64": "-arm64"}.get(target, ".exe")
                     binary = "vk" if exe in ("vk", "uav") else "dx"
                     cmd = prefix + [str((args.bin / (binary + suffix)).resolve()),
-                                    "chain-uav" if exe == "uav" else mode, str(groups),
+                                    f"{mode}-uav" if exe == "uav" else mode, str(groups),
                                     str(dispatches), str(args.samples)]
                     if shared:
                         cmd.append("--shared")
