@@ -474,10 +474,11 @@ g2_track_barrier(struct g2_track *t, uint32_t mask)
    if (!mask)
       return;
    t->pend |= mask;
-   if (mask & BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE))
+   if (mask & BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE)) {
       t->c_through = false;
-   else if (!g2_ranges_empty(&t->w[PANVK_SUBQUEUE_COMPUTE][1]) ||
-            !g2_ranges_empty(&t->a[PANVK_SUBQUEUE_COMPUTE][1]))
+      t->compute_buffers_tracked = false;
+   } else if (!g2_ranges_empty(&t->w[PANVK_SUBQUEUE_COMPUTE][1]) ||
+              !g2_ranges_empty(&t->a[PANVK_SUBQUEUE_COMPUTE][1]))
       t->c_through = true;
    for (uint32_t x = 0; x < PANVK_SUBQUEUE_COUNT; x++) {
       /* Slot 0 holds what render passes write (g2_track_attachment()). */

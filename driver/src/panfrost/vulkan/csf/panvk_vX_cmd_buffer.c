@@ -1813,6 +1813,11 @@ panvk_per_arch(g2_track_dispatch)(struct panvk_cmd_buffer *cmdbuf,
    struct g2_ranges *a = &t->a[PANVK_SUBQUEUE_COMPUTE][1];
 
    g2_track_check_compute(cmdbuf);
+   if (t->compute_buffers_tracked && !cmdbuf->state.g2_meta_compute &&
+       !compute_state_dirty(cmdbuf, CS) && !compute_state_dirty(cmdbuf, DESC_STATE))
+      return;
+
+   t->compute_buffers_tracked = false;
    if (!cmdbuf->state.g2_meta_compute) {
       const struct panvk_descriptor_state *ds = &cmdbuf->state.compute.desc_state;
       const struct panvk_g2_mem_info *m = &shader->desc_info.g2_mem;
@@ -1820,8 +1825,10 @@ panvk_per_arch(g2_track_dispatch)(struct panvk_cmd_buffer *cmdbuf,
       struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
 
       g2_track_add_shader(w, a, ds, m);
-      if (!m->simg_count)
+      if (!m->simg_count) {
+         t->compute_buffers_tracked = true;
          return;
+      }
       g2_track_views_begin(dev, &cmdbuf->g2_view_cache);
       for (uint32_t k = 0; k < m->simg_count; k++) {
          uint64_t lo, hi;

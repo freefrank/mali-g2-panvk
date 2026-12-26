@@ -627,6 +627,7 @@ struct g2_track {
    uintptr_t compute_pos;
    /* What is being recorded on the compute subqueue touches nothing a shader can. */
    bool own_compute;
+   bool compute_buffers_tracked;
    /* PANVK_G2_VT_ASYNC: a vertex shader may have written memory since the vertex/tiler subqueue
     * last waited for all of its own work. */
    bool vt_wrote;

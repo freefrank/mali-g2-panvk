@@ -14,6 +14,16 @@ static struct panvk_device dev;
 static struct panvk_cmd_buffer cmd;
 static struct panvk_shader shader;
 
+static void track_dispatch(const struct panvk_shader *cs)
+{
+   if (cmd.state.compute.shader != cs) {
+      cmd.state.compute.shader = cs;
+      compute_state_set_dirty(&cmd, CS);
+   }
+   panvk_per_arch(g2_track_dispatch)(&cmd, cs);
+   compute_state_clear_all_dirty(&cmd);
+}
+
 static void check_dispatch_ranges(void)
 {
    struct panvk_descriptor_set set = {0};
@@ -31,17 +41,20 @@ static void check_dispatch_ranges(void)
    m->count = 2;
    m->use[0] = (struct panvk_g2_mem_use){.set = 1, .count = 16};
    m->use[1] = (struct panvk_g2_mem_use){.write = 1, .dyn = 1, .count = 1};
-   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   compute_state_set_dirty(&cmd, DESC_STATE);
+   track_dispatch(&cs);
    if (!a->all || w->all || w->count != 1 || w->r[0].lo != 4352 || w->r[0].hi != 4384)
       abort();
 
    m->count = 0;
    m->simg_count = 2;
-   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   compute_state_set_dirty(&cmd, CS);
+   track_dispatch(&cs);
    if (!a->all || w->all || w->count != 1)
       abort();
    m->simg[1].write = true;
-   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   compute_state_set_dirty(&cmd, CS);
+   track_dispatch(&cs);
    if (!a->all || !w->all)
       abort();
 
@@ -50,8 +63,110 @@ static void check_dispatch_ranges(void)
    m->simg_count = 0;
    m->count = 2;
    m->use[0].write = true;
-   panvk_per_arch(g2_track_dispatch)(&cmd, &cs);
+   compute_state_set_dirty(&cmd, CS);
+   track_dispatch(&cs);
    if (!a->all || !w->all)
+      abort();
+}
+
+static void expect_ranges(const struct g2_ranges *r, const uint64_t *starts)
+{
+   unsigned i = 0;
+   for (; starts[i]; ++i) {
+      if (i >= r->count || r->r[i].lo != starts[i] || r->r[i].hi != starts[i] + 32)
+         abort();
+   }
+   if (r->all || r->count != i)
+      abort();
+}
+
+static void check_dispatch_reuse(void)
+{
+   memset(&cmd, 0, sizeof(cmd));
+   cmd.vk.base.device = &dev.vk;
+   struct g2_track *t = &cmd.state.g2_track;
+   struct g2_ranges *a = t->a[PANVK_SUBQUEUE_COMPUTE];
+   struct g2_ranges *w = t->w[PANVK_SUBQUEUE_COMPUTE];
+   struct panvk_descriptor_state *ds = &cmd.state.compute.desc_state;
+   struct panvk_descriptor_set first = {0}, next = {0};
+   struct panvk_shader writer = {0}, reader = {0}, image = {0};
+   writer.desc_info.g2_mem = (struct panvk_g2_mem_info){
+      .valid = true, .count = 1, .use = {{.dyn = 1, .count = 1, .write = 1}},
+   };
+   reader.desc_info.g2_mem = writer.desc_info.g2_mem;
+   reader.desc_info.g2_mem.use[0].index = 1;
+   reader.desc_info.g2_mem.use[0].write = false;
+   image.desc_info.g2_mem = writer.desc_info.g2_mem;
+   image.desc_info.g2_mem.simg_count = 1;
+   first.dyn_bufs[0].dev_addr = 0x1000;
+   next.dyn_bufs[0].dev_addr = 0x2000;
+   next.dyn_bufs[1].dev_addr = 0x3000;
+   first.dyn_bufs[0].size = next.dyn_bufs[0].size = next.dyn_bufs[1].size = 32;
+   ds->sets[0] = &first;
+   compute_state_set_dirty(&cmd, DESC_STATE);
+   track_dispatch(&writer);
+
+   /* A temporary sentinel distinguishes a skipped scan from an idempotent add. */
+   first.dyn_bufs[0].dev_addr = 0x9000;
+   compute_state_set_dirty(&cmd, PUSH_UNIFORMS);
+   track_dispatch(&writer);
+   g2_track_barrier(t, BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT));
+   compute_state_set_dirty(&cmd, PUSH_UNIFORMS);
+   track_dispatch(&writer);
+   first.dyn_bufs[0].dev_addr = 0x1000;
+   expect_ranges(&w[1], (uint64_t[]){0x1000, 0});
+   expect_ranges(&a[0], (uint64_t[]){0x1000, 0});
+
+   ds->dyn_buf_offsets[0][0] = 256;
+   compute_state_set_dirty(&cmd, DESC_STATE);
+   track_dispatch(&writer);
+   ds->sets[0] = &next;
+   compute_state_set_dirty(&cmd, DESC_STATE);
+   track_dispatch(&writer);
+   track_dispatch(&reader);
+   expect_ranges(&w[1], (uint64_t[]){0x1000, 0x1100, 0x2100, 0});
+   expect_ranges(&a[1], (uint64_t[]){0x1000, 0x1100, 0x2100, 0x3000, 0});
+   g2_track_barrier(t, BITFIELD_BIT(PANVK_SUBQUEUE_COMPUTE));
+   expect_ranges(&a[0], (uint64_t[]){0x1000, 0x1100, 0x2100, 0x3000, 0});
+   if (!g2_ranges_empty(&w[1]) || !g2_ranges_empty(&a[1]))
+      abort();
+   track_dispatch(&reader);
+   expect_ranges(&a[1], (uint64_t[]){0x3000, 0});
+   if (!g2_ranges_empty(&w[1]))
+      abort();
+
+   cmd.state.g2_meta_compute = 1;
+   cmd.state.g2_xfer_known = true;
+   cmd.state.g2_xfer_w[0] = 0x4000;
+   cmd.state.g2_xfer_w[1] = 0x4020;
+   cmd.state.g2_xfer_r[0] = 0x5000;
+   cmd.state.g2_xfer_r[1] = 0x5020;
+   track_dispatch(&reader);
+   expect_ranges(&w[1], (uint64_t[]){0x4000, 0});
+   expect_ranges(&a[1], (uint64_t[]){0x3000, 0x4000, 0x5000, 0});
+   cmd.state.g2_meta_compute = 0;
+   compute_state_set_dirty(&cmd, CS);
+   compute_state_set_dirty(&cmd, DESC_STATE);
+   track_dispatch(&writer);
+   expect_ranges(&w[1], (uint64_t[]){0x2100, 0x4000, 0});
+
+   /* The unresolved read-only image widens accesses but not buffer writes.
+    * A second dispatch must still visit its descriptors with clean state.
+    */
+   track_dispatch(&image);
+   next.dyn_bufs[0].dev_addr = 0x6000;
+   track_dispatch(&image);
+   if (!a[1].all)
+      abort();
+   expect_ranges(&w[1], (uint64_t[]){0x2100, 0x4000, 0x6100, 0});
+
+   /* Even a clean re-dispatch must notice unaccounted compute work. */
+   track_dispatch(&writer);
+   struct cs_block block = {0};
+   cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder.blocks.stack = &block;
+   track_dispatch(&writer);
+   cmd.state.cs[PANVK_SUBQUEUE_COMPUTE].builder.blocks.stack = NULL;
+   if (!w[1].all || !cmd.state.g2_cc.w[1].all)
       abort();
 }
 
@@ -154,6 +269,7 @@ static void check(bool secondary, unsigned active, uint64_t bytes, bool wls, boo
 int main(void)
 {
    check_dispatch_ranges();
+   check_dispatch_reuse();
    check_tls_desc();
    const char *budget = getenv("PANVK_G2_WLS_BUDGET_MB");
    if (!budget || !getenv("PANVK_G2_VT_TRACK"))
