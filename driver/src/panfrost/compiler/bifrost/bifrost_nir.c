@@ -867,14 +867,14 @@ pan_g2_empty_if(void)
    return debug_get_option_g2_empty_if();
 }
 
-/* PAN_G2_CBUF_ADDR (default 0): TOTK's vertex shaders address constant buffers word by word as
+/* PAN_G2_CBUF_ADDR (default 2): TOTK's vertex shaders address constant buffers word by word as
  *   o = B + k;  addr = (min(o >> 4, 0xfff) << 4) + (((o >> 2) & 3) << 2)
  * where B is a multiple of 16 (an index times 48, plus 16), one such chain per 32-bit load
  * (vs 70ce26fa: 252 loads, 504 shifts). When B has at least s low zero bits, (B + k) >> s is
  * (B + (k & ~(2^s - 1))) >> s, and bits [s, s + w) of B + k are those of k when B has s + w low
  * zero bits; both hold with 32-bit wrap-around. Rewriting them leaves the words of one vec4
  * differing by constants only, so CSE shares the clamp and the vectorizer merges the loads. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_cbuf_addr, "PAN_G2_CBUF_ADDR", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_cbuf_addr, "PAN_G2_CBUF_ADDR", 2)
 
 unsigned
 pan_g2_cbuf_addr(void)
