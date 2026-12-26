@@ -27,6 +27,7 @@ sh tools/wsl-build.sh <标签> --pkg
 - 把 WSL clone 切到工作树的 HEAD，再打上 `git diff HEAD -- driver`，所以不用先提交。新建的文件要先 `git add -N`，否则不在 diff 里。`REV=<提交>` 构建某个提交本身。
 - 产物在 `tools/work/builds/<标签>/`：`libvulkan_panfrost.so` 和 ZIP。标签必须是新的，否则应用不会换掉已装的驱动。实验构建按 `exp<N>` 递增编号。
 - `driver/build.sh` 构建完会检查 NEEDED 里没有 `libc++.so`（有的话应用一创建设备就闪退）。
+- exp531b 起，Android 和 Linux 构建脚本以绝对路径传入 `-fprofile-use=` 时，Meson 跟踪 `driver/android/pgo/driver.profdata`。用 `sha256sum driver/android/pgo/driver.profdata` 核对目标端 `compile_commands.json` 中的 `-DPANVK_G2_PROFILE_<完整摘要>`。同路径换内容应重编，仅更新时间戳或设 `PGO=off` 后再换数据不应因该文件重编。性能对照用相同配置和计数重建基线（2.72 §139）。
 - 改了 `src/panfrost/compiler` 里的结构体以后，要先重编 host 的 `panfrost_compile`，再删掉 `libpan_shaders_v*` 重新生成。
 - 补帧模式 5（LSFG）要 `BUILD_ENV="LSFG=1" sh tools/wsl-build.sh <标签> --pkg`（exp284 起）。它把 `driver/src/panfrost/vulkan/lsfg/`（GPL-3.0-or-later，来自 TOTKDroid / Eden / lsfg-vk）编进驱动，这样出的驱动整体按 GPL-3.0-or-later。不带 `LSFG=1` 的构建里没有这部分。`Lossless.dll` 是用户买的软件里的文件，它和从里面读出来的着色器都不能进仓库、不能发给外部服务。
 

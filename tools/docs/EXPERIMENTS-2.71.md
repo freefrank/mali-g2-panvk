@@ -1242,3 +1242,9 @@ Policy marker: biblioklept
      | Linux canopy | −1.66 / 12 | +2.05 / 8 | +1.24 / 9 | +2.49 / 9 | −3.27 / 11 |
 
      - Resilio `out531.tgz`（SHA256 前缀 `10dfa691`）电脑复算一致，见 `tools/work/tg/results531/{out,freq}`。原型和试验位已撤回，未发布，未换常驻。复建 Linux 与 §136 同为 `47bbbf75`。Android 重复构建均为 `e3dc1c5b`，与 §136 的 `3a882b75` 不同，`.text` 大 128 字节。保持其他对象不变，仅将 11 个架构的 `pan_texture.c` 按初版 PGO 数据（`0a8172a`）重编并重新链接，完整复现 `3a882b75`。改用 `00cac80` 的计数则得到 `936cd5af`。原增量构建未跟踪同路径的性能数据更新。
+
+139. **按 PGO 数据内容触发增量重编（exp531b，`03964fd`，2026-12-25）。** 修复 §138 同路径更新后混用旧计数的问题。`driver/meson.build` 匹配构建脚本传入的 `-fprofile-use=` 绝对路径，跟踪 `android/pgo/driver.profdata`，把 SHA256 写入目标端 C / C++ 全局编译参数。
+
+     - WSL 的 NDK 最小项目在同一路径将数据从 `0a8172a` 换为 `f58b54e`，主项目 C、C++ 和子项目 C 三项均重编。仅 `touch` 或关闭 PGO 后再换数据均未触发重编。
+     - 实际构建通过。Android 1108 条、Linux 1041 条带 PGO 的编译命令均含摘要前缀 `c740b02f`，主机 1084 条均不含。Android 库 `750c2190`，Linux 仍为 `47bbbf75`。两端过期计数警告分别 186 / 231 条，各有 1 条枚举转换警告，Android 另有 2 条弃用警告。Linux sysroot 的 C++ 头文件仍使部分对象重复编译，库哈希未变。
+     - 平板 UID 10328 用 Android `750c2190` 回放 §131 的 top / trunk / canopy，各 2 帧、每帧 1 pass，输出均与 llvmpipe 参考逐字节相同，FLOW / SPILL 检查无报错。未测帧率，未发布，未换常驻。
