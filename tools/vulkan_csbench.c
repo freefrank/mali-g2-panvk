@@ -377,6 +377,8 @@ main(int argc, char **argv)
                ty = &ids[ty->a];
             }
             if (ty->op == 26) r->type = VK_DESCRIPTOR_TYPE_SAMPLER;
+            else if (!R && ty->op == 27 && ids[ty->a].op == 25 && ids[ty->a].b <= 3)
+               r->type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             else if (ty->op == 25)
                r->type = code[ty->words + 7] == 2 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             else if (ty->op == 30)
