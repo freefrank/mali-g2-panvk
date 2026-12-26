@@ -3,6 +3,7 @@
 Run self-tests without arguments, or compare two v15 binaries. The default
 input format is PANVK_G2_DUMP_BIN. Pass --raw for replay_nir binaries.
 Use --compacted-size BYTES when only the direct scalar TLS offsets may change.
+Use --scan-reverse with one binary to find exclusively reversed scalar TLS pairs.
 Only direct TLS ordering is checked. Arbitrary pointer aliasing, operand register
 hazards and divergent execution outside the logical CFG require other checks.
 """
@@ -116,6 +117,58 @@ def check_widths(code):
     return violations
 
 
+def scan_reverse_pairs(code):
+    """Find direct 8-byte slots with one reversed store pair and only paired loads.
+
+    This screens instruction shapes. It does not establish indirect aliasing,
+    register hazards or the correctness of an eventual rewrite.
+    Unknown instructions or sub-word direct TLS exclude the whole program.
+    """
+    targets = set()
+    slots = collections.defaultdict(list)
+    for pc, ins in enumerate(code):
+        if ins[0] == "UNKNOWN":
+            return []
+        if ins[0] == "BRANCH":
+            offset = ins[2]["offset"]
+            target = pc + 1 + offset // 8
+            if offset % 8 or not 0 <= target < len(code):
+                raise ValueError(f"Invalid branch target at {pc}")
+            targets.add(target)
+        try:
+            access = direct_tls(ins)
+        except ValueError:
+            # Sub-word TLS accesses can alias a candidate scalar slot.
+            return []
+        if access is not None:
+            _, start, end, _ = access
+            for base in range(start // 8 * 8, end, 8):
+                slots[base].append((pc, access))
+
+    candidates = []
+    for base, accesses in sorted(slots.items()):
+        if (base < 0 or len(accesses) < 4 or len(accesses) % 2 or
+                sum(access[0] == "STORE" for _, access in accesses) != 2):
+            continue
+        pairs = []
+        for left, right in zip(accesses[::2], accesses[1::2]):
+            first, last = left[0], right[0]
+            low, high = sorted((left[1], right[1]), key=lambda access: access[1])
+            op, start, end, reg = low
+            other_op, high_start, high_end, other_reg = high
+            if (last != first + 1 or last in targets or
+                    code[first][2].get("flow") == 15 or op != other_op or
+                    (start, end, high_start, high_end) != (base, base + 4, base + 4, base + 8) or
+                    other_reg % 2 or not 0 <= other_reg < 63 or reg != other_reg + 1 or
+                    any(code[pc][2].get("sr_count") != 1 for pc in (first, last)) or
+                    code[first][2].get("access", 0) != code[last][2].get("access", 0)):
+                break
+            pairs.append(dict(op=op, pcs=[first, last], register=other_reg))
+        else:
+            candidates.append(dict(offset=base, pairs=pairs))
+    return candidates
+
+
 def successors(code, i):
     name, _, f = code[i]
     if name == "PAD" or f.get("flow") == 15:
@@ -221,10 +274,21 @@ def main():
     parser.add_argument("baseline", nargs="?", type=Path)
     parser.add_argument("candidate", nargs="?", type=Path)
     parser.add_argument("--raw", action="store_true")
-    parser.add_argument("--compacted-size", type=int, help="verify a TLS remap into this many bytes")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--compacted-size", type=int, help="verify a TLS remap into this many bytes")
+    modes.add_argument("--scan-reverse", action="store_true",
+                       help="screen one binary for exclusively reversed scalar TLS pairs")
     args = parser.parse_args()
     if args.compacted_size is not None and not args.candidate:
         parser.error("--compacted-size requires two binaries")
+    if args.scan_reverse:
+        if args.baseline is None or args.candidate is not None:
+            parser.error("--scan-reverse requires exactly one binary")
+        code = load_code(args.baseline, args.raw)
+        print(json.dumps(dict(result=str(args.baseline), code_words=len(code),
+                              unknown=sum(i[0] == "UNKNOWN" for i in code),
+                              reverse_tls_candidates=scan_reverse_pairs(code)), indent=2))
+        return
     if args.baseline is None:
         self_test()
         return
