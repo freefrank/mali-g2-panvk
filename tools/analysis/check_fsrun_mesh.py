@@ -32,13 +32,14 @@ def main():
         (d / "bad").write_bytes(struct.pack("<3H", 0, 1, 4))
         (d / "short").write_bytes(bytes(5))
 
-        def check(status=0, **options):
+        def check(status=0, *, blank=0, **options):
             settings = {**env, **{"FSRUN_" + k: str(v) for k, v in options.items()}}
             (d / "result").unlink(missing_ok=True)
             r = subprocess.run(command, env=settings, cwd=d, capture_output=True, timeout=30)
             if r.returncode != status:
                 raise RuntimeError((options, r.returncode, r.stderr[-400:]))
-            if status == 0 and (d / "result").read_bytes() != bytes((255, 0, 255, 255)) * 512:
+            row = bytes(blank * 4) + bytes((255, 0, 255, 255)) * (32 - blank)
+            if status == 0 and (d / "result").read_bytes() != row * 16:
                 raise RuntimeError(f"Wrong pixels for {options}")
 
         check(VERTICES=6, VERTEX_FILE="expanded")
@@ -52,6 +53,18 @@ def main():
         check(2, VERTEX_STRIDE=4)
         check(2, VERTEX_STRIDE=9)
         check(2, INSTANCES=0)
+        depth = dict(INDEX16="u16", DEPTH=1)
+        check(**depth, DSCLEAR=1, blank=16)
+        check(**depth, DSCLEAR=2)
+        check(**depth, DSCLEAR=1, DEPTH_REVERSE=1, DSCLEAR_DEPTH=0.3)
+        check(**depth, DSCLEAR=1, DEPTH_REVERSE=1, DSCLEAR_DEPTH=0.75, DSCLEAR_WIDTH=28, blank=28)
+        check(**depth, DSCLEAR=2, DEPTH_REVERSE=1, DSCLEAR_DEPTH=0.75, DSCLEAR_WIDTH=28)
+        check(2, **depth, DEPTH_REVERSE=2)
+        check(2, **depth, DSCLEAR_WIDTH=3)
+        for width in ("", "2x", 0, 33):
+            check(2, **depth, DSCLEAR=1, DSCLEAR_WIDTH=width)
+        for z in ("", "nan", "0.1x", -1, 1.1):
+            check(2, **depth, DSCLEAR=1, DSCLEAR_DEPTH=z)
         print("Mesh draw checks passed")
 
 

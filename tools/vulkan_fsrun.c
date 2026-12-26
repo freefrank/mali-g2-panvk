@@ -95,10 +95,13 @@
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
  *   FSRUN_RECORD_KHZ=path     sample a CPU frequency file before and after each timed loop
  *   FSRUN_DEPTH=1             add a D32 depth attachment (cleared to 1.0), depth test
- *                             LESS_OR_EQUAL with depth write, so every draw of a pass passes
+ *                             LESS_OR_EQUAL with depth write
+ *   FSRUN_DEPTH_REVERSE=1     with FSRUN_DEPTH, clear to 0.0 and use GREATER_OR_EQUAL
+ *   FSRUN_DSCLEAR_WIDTH=n     width in pixels of the left clear rectangle (default w / 2)
+ *   FSRUN_DSCLEAR_DEPTH=f     depth of that rectangle in [0, 1] (default 0.25)
  *   FSRUN_DSCLEAR=1|2         with FSRUN_DEPTH: the colour targets are cleared to zero, the draws
  *                             are at depth 0.5, and vkCmdClearAttachments sets the depth of the left
- *                             half to 0.25, before the draws (1: the left half must stay zero) or
+ *                             half to 0.25 by default, before the draws (1) or
  *                             after them (2: the image must be the one without the clear). A
  *                             depth-only clear inside a pass with colour attachments; the result
  *                             line's zero= counts the all-zero bytes of target 0
@@ -985,6 +988,37 @@ main(int argc, char **argv)
       if (!khz) { perror("FSRUN_RECORD_KHZ"); return 1; }
    }
    const uint32_t dsclear = with_depth && getenv("FSRUN_DSCLEAR") ? strtoul(getenv("FSRUN_DSCLEAR"), NULL, 10) : 0;
+   const char *reverse = getenv("FSRUN_DEPTH_REVERSE");
+   const char *clear_width = getenv("FSRUN_DSCLEAR_WIDTH");
+   const char *clear_depth = getenv("FSRUN_DSCLEAR_DEPTH");
+   if (reverse && (!with_depth || (strcmp(reverse, "0") && strcmp(reverse, "1")))) {
+      fprintf(stderr, "FSRUN_DEPTH_REVERSE requires FSRUN_DEPTH and a value of 0 or 1\n");
+      return 2;
+   }
+   const int reverse_z = reverse && !strcmp(reverse, "1");
+   uint32_t ds_width = w / 2;
+   float ds_depth = 0.25f;
+   if ((clear_width || clear_depth) && dsclear != 1 && dsclear != 2) {
+      fprintf(stderr, "Depth rectangle overrides require FSRUN_DEPTH and FSRUN_DSCLEAR=1 or 2\n");
+      return 2;
+   }
+   if (clear_width) {
+      char *end;
+      unsigned long n = strtoul(clear_width, &end, 10);
+      if (*clear_width < '1' || *clear_width > '9' || *end || !n || n > w) {
+         fprintf(stderr, "FSRUN_DSCLEAR_WIDTH must be in [1, %u]\n", w);
+         return 2;
+      }
+      ds_width = n;
+   }
+   if (clear_depth) {
+      char *end;
+      ds_depth = strtof(clear_depth, &end);
+      if (end == clear_depth || *end || !isfinite(ds_depth) || ds_depth < 0 || ds_depth > 1) {
+         fprintf(stderr, "FSRUN_DSCLEAR_DEPTH must be in [0, 1]\n");
+         return 2;
+      }
+   }
    VkAttachmentDescription att_all[MAX_RT + 1];
    VkImageView view_all[MAX_RT + 1];
    VkAttachmentReference depth_ref = {n_rt, VK_IMAGE_LAYOUT_GENERAL};
@@ -1468,7 +1502,8 @@ main(int argc, char **argv)
    VkPipelineDepthStencilStateCreateInfo dss = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
       .depthTestEnable = VK_TRUE, .depthWriteEnable = VK_TRUE,
-      .depthCompareOp = VK_COMPARE_OP_LESS_OR_EQUAL, .maxDepthBounds = 1.0f};
+      .depthCompareOp = reverse_z ? VK_COMPARE_OP_GREATER_OR_EQUAL : VK_COMPARE_OP_LESS_OR_EQUAL,
+      .maxDepthBounds = 1.0f};
    VkGraphicsPipelineCreateInfo gpi = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
       .stageCount = 2, .pStages = stages, .pVertexInputState = &vis,
       .pInputAssemblyState = &ias, .pViewportState = &vps, .pRasterizationState = &rs,
@@ -1497,8 +1532,8 @@ main(int argc, char **argv)
    /* Frame commands. */
    VkViewport vp = {0, 0, (float)w, (float)h, dsclear ? 0.5f : 0, dsclear ? 0.5f : 1};
    const VkClearAttachment ds_att = {.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
-      .clearValue.depthStencil.depth = 0.25f};
-   const VkClearRect ds_rect = {.rect = {{0, 0}, {w / 2, h}}, .baseArrayLayer = 0, .layerCount = 1};
+      .clearValue.depthStencil.depth = ds_depth};
+   const VkClearRect ds_rect = {.rect = {{0, 0}, {ds_width, h}}, .baseArrayLayer = 0, .layerCount = 1};
    const uint32_t cclear = !compute && getenv("FSRUN_CCLEAR") ? strtoul(getenv("FSRUN_CCLEAR"), NULL, 10) : 0;
    const VkClearAttachment c_att = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT, .colorAttachment = 0,
       .clearValue.color.float32 = {0.25f, 0.5f, 0.75f, 1.0f}};
@@ -1554,7 +1589,7 @@ main(int argc, char **argv)
       }
       VkClearValue clears[MAX_RT + 1];
       memset(clears, 0, sizeof(clears));
-      clears[n_rt].depthStencil.depth = 1.0f;
+      clears[n_rt].depthStencil.depth = reverse_z ? 0.0f : 1.0f;
       VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
          .renderPass = rp, .framebuffer = fb, .renderArea = sc,
          .clearValueCount = with_depth || dsclear || cclear || blend ? n_rt + 1 : 0, .pClearValues = clears};
