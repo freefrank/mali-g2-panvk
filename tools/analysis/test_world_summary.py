@@ -5,11 +5,27 @@ from tempfile import TemporaryDirectory
 
 from fsrun_summary import RECORD
 from world_compare import compare
-from world_summary import counters, display, display_stats, window_clocks, window_displays, workload
+from world_summary import carry_stats, counters, display, display_stats, window_clocks, window_displays, workload
 from world_trends import association, trends
 
 
 class GameSummaryTest(unittest.TestCase):
+    def test_carry_counts_only_complete_periods(self):
+        rows = [f"{t}.001 42 43 I MESA : g2 carry: cmdbufs=100 idle=2 ahead=3 split={n} waits:"
+                for t, n in [(10, 99), (15, 98), (20, 2), (25, 3), (30, 97)]]
+
+        def measure(lines):
+            return carry_stats(lines, 42, 11_000_000_000, 26_000_000_000)
+
+        self.assertEqual(measure(rows), dict(intervals=2, duration_ms=10000,
+                                             cmdbufs=200, splits=5, splits_per_s=0.5))
+        self.assertEqual(measure([r.split("split=")[0] + "split=0 waits:" for r in rows])["splits"], 0)
+        for bad in (rows[:2], rows[:2] + rows[3:], rows[::-1],
+                    [rows[0].replace("42", "41"), *rows[1:]],
+                    [rows[0].replace("43", "41"), *rows[1:]]):
+            with self.assertRaises(ValueError):
+                measure(bad)
+
     @staticmethod
     def window(t, ddr, frames=100):
         clocks = dict(samples=2, big_limit_mhz=3024, gpu_mhz=1593.6,

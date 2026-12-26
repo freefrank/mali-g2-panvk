@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# Usage: sh world519.sh <new|old> [benchNNN] from a fresh shell-owned staging directory.
+# Usage: sh world519.sh <new|old> [benchNNN [--batch-split]] from a fresh shell-owned staging directory.
 # See BUILD_AND_TEST.md for the app-private inputs. Do not use elevated privileges.
 set -u
 [ "$(id -u)" = 2000 ] || exit 2
@@ -8,6 +8,8 @@ case "$tag" in old|new) ;; *) exit 2;; esac
 pkg=com.totkrecompandroid
 bench=${2:-bench519}
 case "$bench" in bench[0-9][0-9][0-9]) ;; *) exit 2;; esac
+[ "$#" -le 3 ] || exit 2
+case ${3:-} in ""|--batch-split) ;; *) exit 2;; esac
 base=/data/user/0/$pkg/files/$bench/$tag
 # Android hides other UIDs from pidof on this tablet.
 game_pid() {
@@ -20,6 +22,11 @@ args="LARECOMP_NO_LAUNCHER=1,LARECOMP_VK_DRIVER=$base/libvulkan_panfrost.so,LARE
 args="$args,LARECOMP_SAVE_DIR=$base/save,LARECOMP_SAVE_SEED=save-out-base,LARECOMP_SETTINGS=$base/test.ini"
 args="$args,LARECOMP_UNLOCKED_FPS=60,LARECOMP_CUTSCENE_FPS30=0,PANVK_G2_FRAMEGEN=0,LARECOMP_BENCHMARK_CONFIG=1,LARECOMP_TIMING_TRACE=1"
 args="$args,LARECOMP_INPUT=600:A:6,750:A:6,900:A:6,1100:A:6,1300:A:6,1500:A:6"
+if [ "${3:-}" = --batch-split ]; then
+  mode=0
+  [ "$tag" = new ] && mode=1
+  args="$args,PANVK_G2_VT_TRACK=2530,PANVK_G2_BATCH_SPLIT=$mode"
+fi
 pid=
 sample=
 finish() {
@@ -40,7 +47,10 @@ while :; do
   p=$(game_pid)
   if [ -z "$pid" ] && [ "$t" -lt 10 ] && [ -z "$p" ]; then sleep 0.3; continue; fi
   [ -n "$p" ] && [ "$p" = "${pid:-$p}" ] || { echo "exited $t"; exit 7; }
-  pid=$p
+  if [ -z "$pid" ]; then
+    pid=$p
+    echo "$pid" > pid
+  fi
   pages=$(awk -v p="$pid" '$1==p {print $2}' /proc/xgpu/gpu_memory)
   free=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
   if [ "${pages:-0}" -gt 1441792 ] || [ "${free:-0}" -lt 1500000 ]; then

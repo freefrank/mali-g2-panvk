@@ -686,6 +686,10 @@ shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 
 
 换轮次可用第二参数 `bench` 加三位数字（默认 `bench519`）。例如在新的 `stage523` 目录执行 `sh world519.sh old bench523`、`sh world519.sh new bench523`，事先按上文准备 `files/bench523/{old,new}`，汇总路径也改为 `stage523`。提前停止和采样器失败均返回非零状态，退出时清理采样进程。
 
+**同库对照（2.72 §192）。** 在 `files/bench563/{old,new}` 放入同一份驱动，在新的 `stage563` 目录依次运行 `sh world519.sh old bench563 --batch-split` 和 `sh world519.sh new bench563 --batch-split`。第三参数让两轮都用 `PANVK_G2_VT_TRACK=2530`（Android 默认 2274 加位 8），只切换 `PANVK_G2_BATCH_SPLIT`，old 为 0、new 为 1。
+
+脚本将本次启动的进程号写入 `$tag/pid`。每轮由 shell 读取并把数值传给应用 UID（本机 10252），由后者执行 `logcat -d --pid="$pid" -v threadtime -v monotonic | grep -E 'vt.track=|g2 carry:'`。将结果保存为本轮的 `carry.txt`，在下文的 `world_summary.py` 命令加 `--carry "/data/local/tmp/mali-g2/stage563/$tag/carry.txt"`，目录也换成对应轮次。汇总器按 PID 和单个报告线程核对日志，只计完全落在稳态内的相邻报告，间隔超出 4.9–5.2 秒时拒绝计算速率。`split` 是每个约 5 秒报告期内仍需软件拆分的次数。按单调时间对齐下文的匹配窗口，结合帧率和耗时判断收益，不能只看拆分次数。
+
 应用 UID 从本轮 `game.log` 仅提取以 `[vk] t=`、`[matrix-scale]`、`[gpu-submissions]`、`[present-waits]` 开头的行，交给 shell 存为对应子目录的 `game`。平板上将 [world_summary.py](../analysis/world_summary.py) 与 `fsrun_summary.py` 放在一起，在有写权限的工作目录对每轮运行 `python3 -B world_summary.py "/data/local/tmp/mali-g2/stage519/$tag" --windows "$tag.windows" > "$tag.json"`（`tag=new` 或 `old`）。经 Resilio 只回传摘要和窗口，核对后清理本轮平板临时目录。
 
 取 GPU 采样起点后第 4–46 秒内完整的约 2 秒游戏窗，按单调时间戳近似对齐。每窗按样本中点合计 512 项计数，按游戏帧数归一。游戏帧率取帧号差除以时长，上屏帧率取去重后的实际显示间隔，`over25_ms` 和 `over50_ms` 是间隔个数。提交和等待日志按结束帧选窗、按帧数加权，覆盖帧数另列。`clocks_100_140` 保留脚本第 100–140 秒的频率及温度均值。

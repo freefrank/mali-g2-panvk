@@ -10,6 +10,35 @@ from statistics import mean
 from fsrun_summary import COUNTERS, RECORD
 
 
+def carry_stats(lines, pid, start_ns, end_ns):
+    """Count complete five-second reports in a single queue's steady window."""
+    previous = thread = None
+    intervals = duration_ms = splits = buffers = 0
+    for line in lines:
+        if "g2 carry:" not in line:
+            continue
+        row = re.match(r"\s*(\d+)\.(\d{3})\s+(\d+)\s+(\d+)\s+.*?g2 carry: "
+                       r"cmdbufs=(\d+) idle=\d+ ahead=\d+ split=(\d+)\b", line)
+        if not row or int(row[3]) != pid:
+            raise ValueError("Invalid carry timestamp, process or fields")
+        stamp = int(row[1]) * 1000 + int(row[2])
+        if thread is not None and (row[4] != thread or stamp <= previous):
+            raise ValueError("Mixed or unordered carry reports")
+        if previous is not None and start_ns <= previous * 10**6 and stamp * 10**6 <= end_ns:
+            # A missing log line would stretch the denominator over two periods.
+            if not 4900 <= stamp - previous <= 5200:
+                raise ValueError("Irregular carry report interval")
+            intervals += 1
+            duration_ms += stamp - previous
+            buffers += int(row[5])
+            splits += int(row[6])
+        previous, thread = stamp, row[4]
+    if not intervals:
+        raise ValueError("No complete carry reports in game window")
+    return dict(intervals=intervals, duration_ms=duration_ms, cmdbufs=buffers,
+                splits=splits, splits_per_s=round(splits * 1000 / duration_ms, 3))
+
+
 def display_stamps(lines):
     # The ring overlaps across dumps. Column 2 is actual present time.
     stamps = set()
@@ -203,8 +232,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("folder", type=Path)
     parser.add_argument("--windows", type=Path, help="save all 512 counter sums per game interval")
+    parser.add_argument("--carry", type=Path, help="single-queue logcat -v threadtime -v monotonic output")
     args = parser.parse_args()
     result = summarize(args.folder)
+    if args.carry:
+        pid = int((args.folder / "pid").read_text())
+        result["carry"] = carry_stats(args.carry.read_text().splitlines(), pid, *result["window_ns"])
     windows = result["gpu"].pop("windows")
     if args.windows:
         args.windows.write_text(json.dumps(windows, separators=(",", ":")) + "\n")
