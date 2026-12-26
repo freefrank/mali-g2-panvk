@@ -32,6 +32,40 @@ class FsrunSummaryTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(log("compute 0", 0, 10).splitlines(), io.BytesIO(raw), graphics=True)
 
+    def test_multiple_targets_imply_graphics(self):
+        data = sample(0, 60) + sample(10, 42)
+        text = log("ref", 0, 10) + log("alt", 10, 20)
+        for targets in (1, 2, 8):
+            lines = text.replace("rt=0", f"rt={targets}").splitlines()
+            for graphics in (False, True):
+                with self.subTest(targets=targets, graphics=graphics):
+                    result = summarize(lines, io.BytesIO(data), graphics=graphics, targets=targets,
+                                       paired_baseline="ref", metrics=True)
+                    counts = {r["mode"]: r["per_pass"]["ITER_COMP_ACTIVE"] for r in result["medians"]}
+                    self.assertEqual(counts, {"ref": 10, "alt": 7})
+                    self.assertNotIn("no_fragment_pairs", result["paired_metrics"][0])
+
+    def test_exact_target_count_including_warmup(self):
+        data = sample(0, 1) + sample(10, 1)
+        first = log("ref", 0, 10).replace("rt=0", "rt=2")
+        for graphics in (False, True):
+            with self.assertRaises(ValueError):
+                summarize(first.splitlines(), io.BytesIO(data), graphics=graphics)
+        for count in (0, 1, 3, 8):
+            second = log("alt", 10, 20).replace("rt=0", f"rt={count}")
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "rt=2"):
+                summarize((first + second).splitlines(), io.BytesIO(data), targets=2)
+        warmup = log("ref", 0, 10)
+        measured = log("alt", 10, 20).replace("rt=0", "rt=2")
+        with self.assertRaisesRegex(ValueError, "rt=2"):
+            summarize((warmup + measured).splitlines(), io.BytesIO(data), targets=2, skip=1)
+
+    def test_invalid_target_count(self):
+        for count in (-1, 0, 9):
+            lines = log("ref", 0, 10).replace("rt=0", f"rt={count}").splitlines()
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "--targets"):
+                summarize(lines, io.BytesIO(sample(0, 1)), targets=count)
+
     def test_counter_indices_match_g2_layout(self):
         path = Path(__file__).resolve().parents[1] / "references/libGPUCounters-2.5.0/Mali G2.xml"
         if not path.is_file():

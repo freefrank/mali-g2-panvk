@@ -23,7 +23,10 @@ COUNTERS = {
 RECORD = struct.Struct("<514Q")
 
 
-def windows(lines, skip, graphics=False):
+def windows(lines, skip, graphics=False, *, targets=None):
+    if targets is not None and targets not in range(1, 9):
+        raise ValueError("--targets must be between 1 and 8")
+    expected_rt = int(graphics) if targets is None else targets
     pending = None
     last = 0
     hashes = {}
@@ -45,8 +48,8 @@ def windows(lines, skip, graphics=False):
             last = end
             fields = dict(re.findall(r"(\w+)=(\S+)", line))
             frames, passes = int(fields["frames"]), int(fields["passes"])
-            if frames < 1 or passes < 1 or int(fields["rt"]) != int(graphics):
-                raise ValueError("Expected a nonempty " + ("single-target graphics" if graphics else "compute") + " run")
+            if frames < 1 or passes < 1 or int(fields["rt"]) != expected_rt:
+                raise ValueError(f"Expected a nonempty run with rt={expected_rt} for {case} {mode}")
             if skip:
                 skip -= 1
                 continue
@@ -150,11 +153,12 @@ def metric_changes(pairs):
     return metrics
 
 
-def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False,
+def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False, targets=None,
               window_totals=False, metrics=False):
     if metrics and paired_baseline is None:
         raise ValueError("--paired-metrics requires --paired-baseline")
-    runs = windows(lines, skip, graphics)
+    runs = windows(lines, skip, graphics, targets=targets)
+    graphics = graphics or targets is not None
     if window_totals:
         for run in runs:
             run["counters"] = [0] * 512
@@ -219,7 +223,9 @@ def main():
     parser.add_argument("log", type=Path, help="prefix FSRUN_WINDOW lines with '[case] mode '")
     parser.add_argument("counters", type=Path)
     parser.add_argument("--graphics", action="store_true",
-                        help="expect one render target and report counters per render pass")
+                        help="report counters per render pass, expecting one target unless --targets is set")
+    parser.add_argument("--targets", type=int, choices=range(1, 9),
+                        help="expect exactly this many graphics render targets and report per pass")
     parser.add_argument("--skip", type=int, default=0, help="discard leading warmup runs")
     parser.add_argument("--paired-baseline", metavar="MODE",
                         help="pair successive runs per case, dropping pairs past counter end")
@@ -234,7 +240,7 @@ def main():
     try:
         with args.log.open(encoding="utf-8") as log, args.counters.open("rb") as stream:
             summary = summarize(log, stream, args.skip, args.paired_baseline,
-                                graphics=args.graphics, window_totals=args.window_totals,
+                                graphics=args.graphics, targets=args.targets, window_totals=args.window_totals,
                                 metrics=args.paired_metrics)
             print(json.dumps(summary, indent=None if args.window_totals else 2))
     except (ValueError, KeyError, OSError) as error:

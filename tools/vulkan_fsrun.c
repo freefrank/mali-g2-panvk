@@ -73,7 +73,8 @@
  *   FSRUN_PASSES=n            render passes or ordered compute dispatches per submission
  *   FSRUN_ORDERED=1           order successive colour writes between graphics passes
  *   FSRUN_SAMPLES=1|2|4|8     colour samples per pixel without sample shading or depth.
- *                             Resolve target 0 only for readback, outside the timed passes.
+ *                             Resolve the selected target for readback outside the timed passes.
+ *   FSRUN_RT=0..7             select a graphics colour attachment for hash and dump (default 0)
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
@@ -590,9 +591,23 @@ main(int argc, char **argv)
    if (n_rt < 1) n_rt = 1;
    if (compute) n_rt = 0; /* the first storage image is the target */
    if (n_rt > MAX_RT) { fprintf(stderr, "too many colour outputs\n"); return 1; }
+   const char *rt_index = getenv("FSRUN_RT");
+   uint32_t selected_rt = 0;
+   if (rt_index) {
+      if (compute || *rt_index < '0' || *rt_index > '7' || rt_index[1] ||
+          (uint32_t)(*rt_index - '0') >= n_rt) {
+         fprintf(stderr, "FSRUN_RT requires a graphics colour attachment index in 0..7 below rt=%u\n", n_rt);
+         return 1;
+      }
+      selected_rt = *rt_index - '0';
+   }
    VkFormat rt_format[MAX_RT];
    for (uint32_t i = 0; i < n_rt; i++)
       rt_format[i] = argc > 6 + (int)i ? strtoul(argv[6 + i], NULL, 10) : VK_FORMAT_R16G16B16A16_SFLOAT;
+   if (rt_index && !bytes_per_texel(rt_format[selected_rt])) {
+      fprintf(stderr, "FSRUN_RT: unsupported readback format %u\n", rt_format[selected_rt]);
+      return 1;
+   }
 
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    if (!library) { fprintf(stderr, "%s\n", dlerror()); return 1; }
@@ -850,9 +865,8 @@ main(int argc, char **argv)
    VkFramebuffer fb = VK_NULL_HANDLE;
    if (!compute)
       CHECK(vkCreateFramebuffer(device, &fi, NULL, &fb));
-   /* Read back colour target 0 or the selected compute storage image. */
-   VkImage out_image = compute ? VK_NULL_HANDLE : rt[0];
-   VkFormat out_format = compute ? VK_FORMAT_UNDEFINED : rt_format[0];
+   VkImage out_image = compute ? VK_NULL_HANDLE : rt[selected_rt];
+   VkFormat out_format = compute ? VK_FORMAT_UNDEFINED : rt_format[selected_rt];
    const char *output = getenv("FSRUN_OUTPUT");
    uint8_t *out_ssbo = NULL;
    size_t out_ssbo_bytes = 0;
