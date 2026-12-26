@@ -44,7 +44,7 @@ va_lut_index_16(uint16_t imm)
    return bi_null();
 }
 
-UNUSED static bi_index
+bi_index
 va_lut_index_8(uint8_t imm)
 {
    uint8_t *arr8 = (uint8_t *)valhall_immediates;

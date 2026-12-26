@@ -1420,6 +1420,7 @@ typedef struct {
    unsigned g2_latency;
    unsigned g2_lat_off;
    bool g2_lat_used;
+   bool g2_folded_imm;
    bool g2_lat_candidate;
    bool g2_lat_limit_matters;
 

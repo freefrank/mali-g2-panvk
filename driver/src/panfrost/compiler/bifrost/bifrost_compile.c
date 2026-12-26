@@ -5229,6 +5229,128 @@ g2_coalesce_word_copies(bi_context *ctx)
    }
 }
 
+static bool
+g2_fold_immediate(struct pan_fau_layout *fau, const bi_instr *mov, bi_instr *use)
+{
+   const struct va_opcode_info *op = &valhall_opcodes[use->op];
+   if (op->unit > VA_UNIT_SFU || !op->has_dest || op->nr_staging_dests ||
+       op->nr_staging_srcs || op->nr_srcs != use->nr_srcs ||
+       bi_get_opcode_props(use)->message || bi_side_effects(use) || bi_instr_uses_helpers(use) ||
+       use->op == BI_OPCODE_MMUL_F32 || use->op == BI_OPCODE_MMUL_V2F16 ||
+       use->op == BI_OPCODE_MMUL_V4S8 || use->op == BI_OPCODE_MMUL_V4U8)
+      return false;
+
+   unsigned slot = ~0u;
+   bi_foreach_src(use, s) {
+      const bi_index src = use->src[s];
+      if (src.type != BI_INDEX_REGISTER)
+         continue;
+      if (src.offset || bi_count_read_registers(use, s) != 1 ||
+          va_src_info(use->op, s).size == VA_SIZE_64)
+         return false;
+      if (src.value == mov->dest[0].value) {
+         if (slot != ~0u || va_src_info(use->op, s).size != VA_SIZE_32)
+            return false;
+         slot = s;
+      }
+   }
+   if (slot == ~0u)
+      return false;
+
+   /* Only src0 can widen a LUT byte. Swap the AND operands only for a
+    * zero shift and an unmodified word, and avoid signed byte extension.
+    */
+   if (use->op == BI_OPCODE_LSHIFT_AND_I32 && slot == 1 && mov->index < 128 &&
+       bi_is_value_equiv(use->src[1], mov->dest[0]) &&
+       bi_is_value_equiv(use->src[0], bi_strip_index(use->src[0])) &&
+       bi_is_word_equiv(use->src[2], va_zero_lut())) {
+      bi_index lut = va_lut_index_8(mov->index);
+      if (!bi_is_null(lut)) {
+         bi_index x = use->src[0], mask = use->src[1];
+         use->src[0] = lut;
+         use->src[1] = x;
+         if (va_validate_fau(use))
+            return true;
+         use->src[0] = x;
+         use->src[1] = mask;
+      }
+   }
+
+   /* Do not allocate a word if repairing the FAU conflict would need
+    * another register. The existing allocation is already final.
+    */
+   int found = pan_lookup_pushed_imm(fau, mov->index);
+   unsigned word = found < 0 ? fau->count : (unsigned)found;
+   if (word >= MIN2(fau->max, 128))
+      return false;
+
+   bi_index old = use->src[slot];
+   bi_replace_src(use, slot, bi_fau((enum bir_fau)(BIR_FAU_UNIFORM | (word >> 1)), word & 1));
+   if (!va_validate_fau(use)) {
+      use->src[slot] = old;
+      return false;
+   }
+
+   if (found < 0)
+      pan_fau_emit_const(fau, mov->index);
+   return true;
+}
+
+static void
+g2_fold_fragment_immediates(bi_context *ctx)
+{
+   bool candidate = false;
+   uint64_t partial = 0;
+   bi_foreach_instr_global(ctx, I) {
+      candidate |= I->op == BI_OPCODE_IADD_IMM_I32;
+      bi_foreach_dest(I, d) {
+         if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
+            partial |= bi_instr_write_mask(I);
+      }
+   }
+
+   if (!candidate)
+      return;
+
+   /* Walk backwards. only[r] names the sole consumer before the next
+    * definition, or NULL for a live-out value or multiple consumers.
+    * Exclude partial writes because liveness is tracked in whole words.
+    */
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      bi_instr *only[BI_MAX_REGS] = {0};
+      uint64_t live = block->reg_live_out;
+      bi_foreach_instr_in_block_safe_rev(block, I) {
+         if (I->op == BI_OPCODE_IADD_IMM_I32 && !I->saturate && g2_immutable_move(I)) {
+            unsigned r = I->dest[0].value;
+            if (only[r] && !(partial & BITFIELD64_BIT(r)) &&
+                g2_fold_immediate(ctx->info.fau, I, only[r])) {
+               ctx->g2_folded_imm = true;
+               only[r] = NULL;
+               live &= ~BITFIELD64_BIT(r);
+               bi_remove_instruction(I);
+               continue;
+            }
+         }
+
+         if (bi_is_branch(I) || I->op == BI_OPCODE_BLEND)
+            memset(only, 0, sizeof(only));
+         bi_foreach_dest(I, d) {
+            if (I->dest[d].type != BI_INDEX_REGISTER)
+               continue;
+            uint64_t written = BITFIELD64_MASK(bi_count_write_registers(I, d)) << I->dest[d].value;
+            live &= ~written;
+            u_foreach_bit64(r, written)
+               only[r] = NULL;
+         }
+         uint64_t read = bi_instr_read_mask(I, false);
+         u_foreach_bit64(r, read)
+            only[r] = (live & BITFIELD64_BIT(r)) ? NULL : I;
+         live |= read;
+      }
+   }
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -5261,6 +5383,11 @@ bi_opt_post_ra(bi_context *ctx)
    if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
        (pan_g2_gcm_vn() & BITFIELD_BIT(5)))
       g2_coalesce_word_copies(ctx);
+
+   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT && !ctx->nir->info.internal &&
+       !ctx->inputs->is_blend && ctx->inputs->fau.promote_immediates &&
+       (pan_g2_latency() & BITFIELD_BIT(21)))
+      g2_fold_fragment_immediates(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
@@ -6076,7 +6203,18 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
                 other->spills + other->fills <= ctx->spills + ctx->fills &&
                 other->info.work_reg_count <= ctx->info.work_reg_count &&
                 other->info.tls_size <= ctx->info.tls_size &&
-                (binary->size - offset) * 20 <= (end - offset) * 19;
+                /* Folding can shrink both variants into the same padded size.
+                 * Only use static instruction counts as a tie-breaker for
+                 * loop-free programs: GCM can increase work per iteration.
+                 */
+                ((binary->size - offset) * 20 <= (end - offset) * 19 ||
+                 ((ctx->g2_folded_imm || other->g2_folded_imm) &&
+                  !ctx->loop_count && !other->loop_count &&
+                  stats->valhall.instrs < stats_first.valhall.instrs &&
+                  stats->valhall.cycles <= stats_first.valhall.cycles &&
+                  stats->valhall.ls <= stats_first.valhall.ls &&
+                  stats->valhall.t <= stats_first.valhall.t &&
+                  binary->size <= end));
          if (keep) {
             ralloc_free(ctx);
             ctx = other;

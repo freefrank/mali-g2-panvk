@@ -785,6 +785,44 @@ fs_indexed 1 156 0 && fs_indexed 1 156 256
 
 索引 53687091、107374182 配合范围 240，仅用于诊断第 0、1 列的 32 位字节偏移回绕，参考图按回绕计算。
 
+### 片元立即数折叠
+
+exp541c（2.72 §149）在同库上切换 `PAN_G2_LATENCY` 位 21。设 `FSRUN` 和 `DRIVER` 为 [vulkan_fsrun](../vulkan_fsrun.c) 和驱动库的绝对路径，`platform` 为 `android` 或 `linux`。在空目录准备以下本地输入，游戏文件不入库。
+
+- 从 `tools/work/lorspv/` 取 `present.spv`、`ramp.ubo`、`fxaa-s.push`、`up-s.push`。
+- 从 `tools/work/lor-if104/sgtotk/spv/` 取 `4-6dc68f4b.spv`、`4-f9802975.spv`、`4-2fd8430f.spv`。另需原回放的 `ubo-patf.bin` 和 `fsrun_vary16.vert.spv`。本机 WSL 的 `/root/v541.0IkIpp/sendb/` 留有输入副本，`up-s.push` 在同级 `send/` 下。
+
+```sh
+run_fs() (
+  set -eu
+  export FSRUN_ROBUST=1 MESA_SHADER_CACHE_DISABLE=true FSRUN_RT=all
+  unset FSRUN_CCLEAR FSRUN_VS FSRUN_PUSH FSRUN_VS_SHARED
+  case "$1" in
+    fxaa|up)
+      export FSRUN_TEX_SIZE=480x320 FSRUN_TEX_FORMAT_b0=37 FSRUN_TEX_FORMAT_b2=37
+      export FSRUN_TEX_FORMAT_b4=37 FSRUN_UBO_b3=ramp.ubo FSRUN_PUSH="$1-s.push"
+      spv=present.spv fmt=37 w=480 h=320
+      if [ "$1" = up ]; then w=852 h=568; fi ;;
+    *)
+      export FSRUN_TEX_SIZE=256x256 FSRUN_VS=fsrun_vary16.vert.spv FSRUN_VS_SHARED=1
+      for b in 0 1 3 4 6 7 9 11 13 17 18 19 20 21 22; do
+        export "FSRUN_UBO_b$b=ubo-patf.bin"
+      done
+      spv="4-$1.spv" fmt=97 w=256 h=256 ;;
+  esac
+  base=0
+  if [ "$platform" = linux ]; then base=96; fi
+  for mode in 0 1; do
+    PAN_G2_LATENCY=$((base + mode * 2097152)) FSRUN_DUMP="$platform-$1-$mode.raw" \
+      "$FSRUN" "$DRIVER" "$spv" "$w" "$h" 2 "$fmt"
+  done
+  cmp "$platform-$1-0.raw" "$platform-$1-1.raw"
+)
+for i in fxaa up 6dc68f4b f9802975 2fd8430f; do run_fs "$i" || exit 1; done
+```
+
+计时去掉 `FSRUN_DUMP`，每窗口 20 帧，用 `fsrun_pair.py` 交错两档。exp541b 每例 6 个会话、24 对，每帧 FXAA 18 遍、升采样 6 遍、TOTK 各 36 遍。exp541c 只复测机器码变化的 LOR，8 个会话、32 对，分别 30、10 遍。合成输入只用于同一模块的对照。
+
 ### 顶点阶段按索引读取 UBO
 
 exp482a 起分别设置 `PAN_G2_UBO_PUSH=23`（默认）和 `PAN_G2_UBO_PUSH=87`（开启位 6）运行下列对照。两档都用同一个驱动文件。
