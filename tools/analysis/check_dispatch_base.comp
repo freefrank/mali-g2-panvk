@@ -1,0 +1,22 @@
+#version 450
+
+layout(local_size_x = 4, local_size_y = 3, local_size_z = 2) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Output { uint words[]; };
+layout(push_constant) uniform Params { uint batch; };
+
+void main()
+{
+    // Each dispatch has a distinct X count. Keep push constants unchanged
+    // between dispatches so they cannot force a refresh of stale sysvals.
+    uvec3 group = gl_WorkGroupID % uvec3(5, 3, 2);
+    uint slot = batch * 5u + gl_NumWorkGroups.x - 1u;
+    uint g = (group.z * 3u + group.y) * 5u + group.x;
+    uint offset = ((slot * 30u + g) * 24u + gl_LocalInvocationIndex) * 9u;
+    if (batch >= 4u || gl_NumWorkGroups.x == 0u || gl_NumWorkGroups.x > 5u)
+        return;
+    for (uint i = 0; i < 3; i++) {
+        words[offset + i] = gl_WorkGroupID[i];
+        words[offset + 3u + i] = gl_GlobalInvocationID[i];
+        words[offset + 6u + i] = gl_NumWorkGroups[i];
+    }
+}
