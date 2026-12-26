@@ -729,6 +729,27 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
   **多附件回读（2.72 §125、§128）**。图形回放用 `FSRUN_RT` 选择计算哈希和导出数据的颜色附件，默认 0，数字索引为 0–7 且小于实际附件数。单采样可设 `FSRUN_RT=all`，按附件顺序无填充拼接后计算哈希并导出。各附件起始偏移须同时按 4 字节和自身 texel 大小对齐，否则拒绝。MSAA 仍逐张指定数字索引，计时外解析所选附件。`python3 fsrun_summary.py out.log perf.bin --targets 2 --paired-baseline old --paired-metrics` 要求各窗口恰有两个颜色附件，按 pass 汇总。`--targets` 可取 1–8，单用 `--graphics` 仍要求一个附件。计算回放取消 `FSRUN_RT`，不传上述图形参数。
 
+  **颜色写掩码回归。** `FSRUN_WRITE_MASK` 仅用于图形管线，默认每个颜色附件为 15。显式指定时，按附件顺序各给一个 0–15 的十进制数，逗号分隔，R/G/B/A 对应的掩码值分别为 1/2/4/8。不同附件使用不同掩码要求 `independentBlend`。本例关闭混合、逻辑操作和 alpha-to-one。用 `FSRUN_CCLEAR=1` 初始化未写入的通道，并保留左半屏清屏值。
+
+  在空目录编译[分层顶点程序](../fixtures/fsrun_colormask.vert)和[片元程序](../fixtures/fsrun_colormask.frag)。每个平台使用同一批 SPIR-V，设 `FSRUN` 为支持写掩码的回放程序，`DRIVER` 为对应驱动库，`tag` 依次用 `old`、`new`、`lvp`（主机 llvmpipe）。
+
+  ```sh
+  glslangValidator -V "$REPO/tools/fixtures/fsrun_colormask.vert" -o vert.spv
+  glslangValidator -V -DLAYERS=1 "$REPO/tools/fixtures/fsrun_colormask.frag" -o frag.spv
+  glslangValidator -V -DLAYERS=1 -DMRT=1 "$REPO/tools/fixtures/fsrun_colormask.frag" -o mrt.spv
+  (
+    set -e
+    export FSRUN_VS=vert.spv FSRUN_VERTICES=18 FSRUN_CCLEAR=1
+    FSRUN_WRITE_MASK=1 FSRUN_DUMP="$tag-r" "$FSRUN" "$DRIVER" frag.spv 160 81 1 100
+    for m in 3 1; do
+      FSRUN_WRITE_MASK=$m FSRUN_DUMP="$tag-rg$m" "$FSRUN" "$DRIVER" frag.spv 160 81 1 83
+    done
+    FSRUN_RT=all FSRUN_WRITE_MASK=1,3,5 FSRUN_DUMP="$tag-mrt" "$FSRUN" "$DRIVER" mrt.spv 160 81 1 100 83 37
+  )
+  ```
+
+  格式 100 的掩码 1 和格式 83 的掩码 3 覆盖全部实际通道。格式 83 改用 1 时，G 须保留清屏值。多附件的第三张仅写 R、B。将三套完整回读放在同一目录，执行 `(set -e; for i in r rg3 rg1 mrt; do cmp "old-$i" "new-$i"; cmp "lvp-$i" "new-$i"; done)`，逐字节核对整图。
+
   **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
 
   2.72 §142 起另报外存写入量及停顿、LSC 读写、DVS 和 varying 计数。图形回放加 `--graphics --paired-metrics` 及 `--paired-baseline old`，可看 `position_wait_per_warp`（位置等待 / 位置 warp）和 `tiler_cycles_per_triangle`（分块活跃周期 / 三角形）。任一侧分母为零时跳过该对的相应比值。

@@ -79,6 +79,8 @@
  *   FSRUN_RT=0..7             select a graphics colour attachment for hash and dump (default 0)
  *   FSRUN_RT=all              concatenate single-sample colour targets in attachment order
  *                             (each offset must be aligned to 4 bytes and its texel size)
+ *   FSRUN_WRITE_MASK=15,7,0   decimal RGBA bitmask (0..15) per colour target, default 15
+ *                             unwritten channels need defined initial contents for readback
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
@@ -459,6 +461,11 @@ main(int argc, char **argv)
          memcpy(local, &spv[i + 3], sizeof(local));
    }
    if (!entry) { fprintf(stderr, "no fragment or compute entry point\n"); return 1; }
+   const char *write_mask = getenv("FSRUN_WRITE_MASK");
+   if (compute && write_mask) {
+      fprintf(stderr, "FSRUN_WRITE_MASK requires a graphics pipeline\n");
+      return 2;
+   }
    uint32_t gx = 0, gy = 0;
    if (getenv("FSRUN_GROUPS") && (!compute || !parse_extent(getenv("FSRUN_GROUPS"), &gx, &gy, NULL))) {
       fprintf(stderr, "FSRUN_GROUPS requires a compute shader and positive XxY\n");
@@ -611,6 +618,22 @@ main(int argc, char **argv)
    if (n_rt < 1) n_rt = 1;
    if (compute) n_rt = 0; /* the first storage image is the target */
    if (n_rt > MAX_RT) { fprintf(stderr, "too many colour outputs\n"); return 1; }
+   VkPipelineColorBlendAttachmentState cba[MAX_RT] = {0};
+   for (uint32_t i = 0; i < n_rt; i++) {
+      cba[i].colorWriteMask = 0xf;
+      if (!write_mask)
+         continue;
+      char *end;
+      errno = 0;
+      unsigned long mask = strtoul(write_mask, &end, 10);
+      if (*write_mask < '0' || *write_mask > '9' || errno || mask > 15 ||
+          *end != (i + 1 < n_rt ? ',' : '\0')) {
+         fprintf(stderr, "FSRUN_WRITE_MASK requires exactly %u comma-separated decimal masks in 0..15\n", n_rt);
+         return 2;
+      }
+      cba[i].colorWriteMask = mask;
+      write_mask = end + 1;
+   }
    const char *rt_index = getenv("FSRUN_RT");
    const int all_rt = !compute && rt_index && !strcmp(rt_index, "all");
    uint32_t selected_rt = 0;
@@ -686,6 +709,12 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceMemoryProperties(physical, &mp);
    VkPhysicalDeviceFeatures features;
    vkGetPhysicalDeviceFeatures(physical, &features);
+   for (uint32_t i = 1; i < n_rt; i++) {
+      if (!features.independentBlend && cba[i].colorWriteMask != cba[0].colorWriteMask) {
+         fprintf(stderr, "Different FSRUN_WRITE_MASK values require independentBlend\n");
+         return 2;
+      }
+   }
    if (robust && !features.robustBufferAccess) {
       fprintf(stderr, "FSRUN_ROBUST requires robustBufferAccess\n");
       return 1;
@@ -1305,9 +1334,6 @@ main(int argc, char **argv)
    VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
       .rasterizationSamples = samples};
-   VkPipelineColorBlendAttachmentState cba[MAX_RT];
-   for (uint32_t i = 0; i < n_rt; i++)
-      cba[i] = (VkPipelineColorBlendAttachmentState){.colorWriteMask = 0xf};
    VkPipelineColorBlendStateCreateInfo cbs = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
       .attachmentCount = n_rt, .pAttachments = cba};
