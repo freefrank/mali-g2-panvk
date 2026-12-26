@@ -81,6 +81,8 @@
  *                             (each offset must be aligned to 4 bytes and its texel size)
  *   FSRUN_WRITE_MASK=15,7,0   decimal RGBA bitmask (0..15) per colour target, default 15
  *                             unwritten channels need defined initial contents for readback
+ *   FSRUN_BLEND=over|straight|add  premultiplied over, straight alpha or additive on all targets
+ *                             (default disabled). Clears to zero except RT0 with FSRUN_CCLEAR=2.
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
  *   FSRUN_REBIND=1            bind alternating sets before every draw, including in FSRUN_RECORD.
@@ -475,6 +477,12 @@ main(int argc, char **argv)
       fprintf(stderr, "FSRUN_WRITE_MASK requires a graphics pipeline\n");
       return 2;
    }
+   const char *blend = getenv("FSRUN_BLEND");
+   if (blend && (compute || (strcmp(blend, "over") && strcmp(blend, "straight") &&
+                             strcmp(blend, "add")))) {
+      fprintf(stderr, "FSRUN_BLEND requires graphics and one of over, straight, add\n");
+      return 2;
+   }
    uint32_t gx = 0, gy = 0;
    if (getenv("FSRUN_GROUPS") && (!compute || !parse_extent(getenv("FSRUN_GROUPS"), &gx, &gy, NULL))) {
       fprintf(stderr, "FSRUN_GROUPS requires a compute shader and positive XxY\n");
@@ -638,6 +646,15 @@ main(int argc, char **argv)
    VkPipelineColorBlendAttachmentState cba[MAX_RT] = {0};
    for (uint32_t i = 0; i < n_rt; i++) {
       cba[i].colorWriteMask = 0xf;
+      if (blend) {
+         cba[i].blendEnable = VK_TRUE;
+         cba[i].colorBlendOp = cba[i].alphaBlendOp = VK_BLEND_OP_ADD;
+         cba[i].srcColorBlendFactor =
+            !strcmp(blend, "straight") ? VK_BLEND_FACTOR_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+         cba[i].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+         cba[i].dstColorBlendFactor = cba[i].dstAlphaBlendFactor =
+            !strcmp(blend, "add") ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+      }
       if (!write_mask)
          continue;
       char *end;
@@ -896,6 +913,15 @@ main(int argc, char **argv)
    VkAttachmentReference ref[MAX_RT];
    for (uint32_t i = 0; i < n_rt; i++) {
       VkImageUsageFlags usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+      if (blend) {
+         LOAD(vkGetPhysicalDeviceFormatProperties);
+         VkFormatProperties format_props;
+         vkGetPhysicalDeviceFormatProperties(physical, rt_format[i], &format_props);
+         if (!(format_props.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT)) {
+            fprintf(stderr, "FSRUN_BLEND unsupported for target %u format %u\n", i, rt_format[i]);
+            return 2;
+         }
+      }
       if (samples == VK_SAMPLE_COUNT_1_BIT) {
          usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
       } else {
@@ -908,8 +934,10 @@ main(int argc, char **argv)
       }
       IMAGE(rt[i], rt_view[i], rt_format[i], w, h, usage, samples);
       att[i] = (VkAttachmentDescription){.format = rt_format[i], .samples = samples,
-         .loadOp = getenv("FSRUN_CCLEAR") && atoi(getenv("FSRUN_CCLEAR")) == 2 ? VK_ATTACHMENT_LOAD_OP_LOAD :
-                   getenv("FSRUN_DSCLEAR") || getenv("FSRUN_CCLEAR") ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+         .loadOp = (!blend || i == 0) && getenv("FSRUN_CCLEAR") && atoi(getenv("FSRUN_CCLEAR")) == 2
+                   ? VK_ATTACHMENT_LOAD_OP_LOAD
+                   : blend || getenv("FSRUN_DSCLEAR") || getenv("FSRUN_CCLEAR")
+                   ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
          .stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
          .stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
@@ -1465,7 +1493,7 @@ main(int argc, char **argv)
       clears[n_rt].depthStencil.depth = 1.0f;
       VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
          .renderPass = rp, .framebuffer = fb, .renderArea = sc,
-         .clearValueCount = with_depth || dsclear || cclear ? n_rt + 1 : 0, .pClearValues = clears};
+         .clearValueCount = with_depth || dsclear || cclear || blend ? n_rt + 1 : 0, .pClearValues = clears};
       vkCmdBeginRenderPass(cmds[1], &rbi, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
