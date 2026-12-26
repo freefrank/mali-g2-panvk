@@ -8,6 +8,7 @@
 
 struct pan_nir_fs_outputs {
    bool has_pan_ops;
+   nir_def *depth_src;
    nir_variable *depth;
    nir_variable *stencil;
    nir_variable *coverage;
@@ -40,6 +41,12 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    const char *name;
    switch (io.location) {
    case FRAG_RESULT_DEPTH:
+      if (!out->depth && data->num_components == 1 && data->bit_size == 32 &&
+          intrin->instr.block->cf_node.parent == &b->impl->cf_node &&
+          nir_intrinsic_write_mask(intrin) == 1 && !nir_intrinsic_component(intrin))
+         out->depth_src = data;
+      else
+         out->depth_src = NULL;
       var = &out->depth;
       name = "depth_tmp";
       break;
@@ -87,21 +94,52 @@ gather_output_intrin(nir_builder *b, nir_intrinsic_instr *intrin, void *_data)
    return true;
 }
 
-static bool
-is_discard(const nir_instr *instr)
+static nir_instr *
+last_discard(nir_function_impl *impl, nir_def *depth)
 {
-   if (instr->type != nir_instr_type_intrinsic)
-      return false;
+   nir_instr *last = NULL;
+   nir_instr *producer = depth ? nir_def_instr(depth) : NULL;
+   if (producer && producer->block->cf_node.parent != &impl->cf_node)
+      return NULL;
 
-   switch (nir_instr_as_intrinsic(instr)->intrinsic) {
-   case nir_intrinsic_terminate:
-   case nir_intrinsic_terminate_if:
-   case nir_intrinsic_demote:
-   case nir_intrinsic_demote_if:
-      return true;
-   default:
-      return false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr == producer)
+            producer = NULL;
+
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+
+         const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         switch (intr->intrinsic) {
+         case nir_intrinsic_terminate:
+         case nir_intrinsic_terminate_if:
+         case nir_intrinsic_demote:
+         case nir_intrinsic_demote_if:
+            if (!producer)
+               last = instr;
+            break;
+         case nir_intrinsic_ddx:
+         case nir_intrinsic_ddy:
+         case nir_intrinsic_ddx_fine:
+         case nir_intrinsic_ddy_fine:
+         case nir_intrinsic_ddx_coarse:
+         case nir_intrinsic_ddy_coarse:
+            break;
+         default:
+            if (depth && (intr->intrinsic == nir_intrinsic_load_helper_invocation ||
+                          intr->intrinsic == nir_intrinsic_is_helper_invocation ||
+                          intr->intrinsic == nir_intrinsic_load_sample_mask_in ||
+                          intr->intrinsic == nir_intrinsic_load_cumulative_coverage_pan ||
+                          intr->intrinsic == nir_intrinsic_load_tile_pan ||
+                          intr->intrinsic == nir_intrinsic_load_tile_res_pan ||
+                          nir_intrinsic_has_semantic(intr, NIR_INTRINSIC_SUBGROUP)))
+               return NULL;
+            break;
+         }
+      }
    }
+   return last;
 }
 
 bool
@@ -138,15 +176,9 @@ pan_nir_lower_fs_outputs(nir_shader *shader, unsigned atest_mode,
    /* The vendor compiler puts ATEST right after the last discard of a long shader: the
     * coverage is final there, so the depth / stencil update need not wait for the rest. */
    nir_def *early_coverage = NULL;
-   if (atest_mode == 2 && !out.coverage && !out.depth && !out.stencil) {
-      nir_instr *last = NULL;
-      nir_foreach_block(block, impl) {
-         nir_foreach_instr(instr, block) {
-            if (is_discard(instr))
-               last = instr;
-         }
-      }
-
+   const bool early_zs = atest_mode == 3 && out.depth_src;
+   if (((atest_mode == 2 && !out.depth) || early_zs) && !out.coverage && !out.stencil) {
+      nir_instr *last = last_discard(impl, out.depth_src);
       if (last) {
          nir_cf_node *node = &last->block->cf_node;
          if (node->parent == &impl->cf_node) {
@@ -154,10 +186,14 @@ pan_nir_lower_fs_outputs(nir_shader *shader, unsigned atest_mode,
          } else {
             while (node->parent != &impl->cf_node)
                node = node->parent;
-            b->cursor = nir_after_cf_node(node);
+            b->cursor = nir_after_phis(nir_cf_node_as_block(nir_cf_node_next(node)));
          }
          early_coverage = nir_atest_pan(b, nir_load_cumulative_coverage_pan(b),
                                         nir_imm_float(b, 1.0f));
+         if (early_zs)
+            early_coverage = nir_zs_emit_pan(b, early_coverage, out.depth_src,
+                                             nir_undef(b, 1, 32),
+                                             .flags = BITFIELD_BIT(FRAG_RESULT_DEPTH));
       }
    }
 
@@ -197,7 +233,8 @@ pan_nir_lower_fs_outputs(nir_shader *shader, unsigned atest_mode,
       coverage = nir_atest_pan(b, coverage, alpha);
 
    /* We discard depth/stencil writes if early fragment tests is forced. */
-   if ((out.depth || out.stencil) && !shader->info.fs.early_fragment_tests) {
+   if ((out.depth || out.stencil) && !early_coverage &&
+       !shader->info.fs.early_fragment_tests) {
       /* EMIT_ZS requires an ATEST */
       assert(!skip_atest);
 

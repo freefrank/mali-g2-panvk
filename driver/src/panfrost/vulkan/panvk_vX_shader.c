@@ -792,6 +792,31 @@ g2_state_a2c_off(const struct vk_graphics_pipeline_state *state)
           !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_ALPHA_TO_COVERAGE_ENABLE);
 }
 
+static bool
+g2_early_zs_state(const struct vk_graphics_pipeline_state *state)
+{
+   return g2_state_a2c_off(state) &&
+          state->ms->rasterization_samples == VK_SAMPLE_COUNT_1_BIT &&
+          !BITSET_TEST(state->dynamic, MESA_VK_DYNAMIC_MS_RASTERIZATION_SAMPLES);
+}
+
+static bool
+g2_early_zs(const nir_shader *nir, const struct vk_graphics_pipeline_state *state)
+{
+   const struct shader_info *info = &nir->info;
+
+   return PAN_ARCH == 15 && (pan_g2_no_atest() & 16) &&
+          (info->outputs_written & BITFIELD64_BIT(FRAG_RESULT_DEPTH)) &&
+          info->fs.uses_discard && g2_early_zs_state(state) &&
+          !info->fs.early_fragment_tests && !info->fs.post_depth_coverage &&
+          !info->fs.sample_mask_in_declared && !info->fs.uses_sample_shading &&
+          !info->fs.pixel_interlock_ordered && !info->fs.pixel_interlock_unordered &&
+          !info->fs.sample_interlock_ordered && !info->fs.sample_interlock_unordered &&
+          !info->writes_memory && !info->outputs_read && !info->fs.uses_fbfetch_output &&
+          !info->uses_wide_subgroup_intrinsics && !info->uses_control_barrier &&
+          !info->uses_memory_barrier;
+}
+
 static void
 panvk_hash_state(struct vk_physical_device *device,
                  const struct vk_graphics_pipeline_state *state,
@@ -816,6 +841,11 @@ panvk_hash_state(struct vk_physical_device *device,
 
       if (state->ial)
          _mesa_blake3_update(&blake3_ctx, state->ial, sizeof(*state->ial));
+
+      if (PAN_ARCH == 15 && (pan_g2_no_atest() & 16)) {
+         const bool early_zs = g2_early_zs_state(state);
+         _mesa_blake3_update(&blake3_ctx, &early_zs, sizeof(early_zs));
+      }
 
       if (pan_g2_no_atest() & 4) {
          bool a2c_off = g2_state_a2c_off(state);
@@ -4529,7 +4559,8 @@ panvk_compile_shader(struct panvk_device *dev,
        */
       const bool a2c_off = g2_state_a2c_off(state);
       NIR_PASS(_, nir, pan_nir_lower_fs_outputs,
-               pan_g2_fs_skip_atest(nir, PAN_ARCH, a2c_off)    ? 1
+               g2_early_zs(nir, state)                         ? 3
+               : pan_g2_fs_skip_atest(nir, PAN_ARCH, a2c_off)  ? 1
                : pan_g2_fs_early_atest(nir, PAN_ARCH, a2c_off) ? 2
                                                                : 0,
                0 /* fragcolor_nr_cbufs */);
