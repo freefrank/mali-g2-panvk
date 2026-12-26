@@ -59,6 +59,9 @@ def main():
         exe = Path(tmp) / "check_draw_params"
         build_test(args.build.resolve(), exe, "draw")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_used_vb"
+        build_test(args.build.resolve(), exe, "draw")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_attachment_reads"
         build_test(args.build.resolve(), exe, "draw")
         subprocess.run([exe], check=True)

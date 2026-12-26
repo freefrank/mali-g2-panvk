@@ -1258,6 +1258,25 @@ vs_attribs_read(const struct panvk_cmd_buffer *cmdbuf)
    return read >> VERT_ATTRIB_GENERIC0;
 }
 
+#if PAN_ARCH == 15
+static uint32_t
+g2_used_vbs(const struct panvk_cmd_buffer *cmdbuf, uint32_t attribs_read)
+{
+   const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
+   if (unlikely(cmdbuf->state.gfx.poly.last || cmdbuf->state.gfx.gs.shader ||
+                panvk_shader_xfb_variant(cmdbuf->state.gfx.vs.shader)))
+      return UINT32_MAX;
+
+   uint32_t mask = 0;
+   u_foreach_bit(i, vi->attributes_valid & attribs_read) {
+      const uint32_t binding = vi->attributes[i].binding;
+      if (binding < MAX_VBS)
+         mask |= BITFIELD_BIT(binding);
+   }
+   return mask;
+}
+#endif
+
 static void
 prepare_vi(struct panvk_cmd_buffer *cmdbuf)
 {
@@ -1279,6 +1298,8 @@ prepare_vi(struct panvk_cmd_buffer *cmdbuf)
 
    cmdbuf->state.gfx.vi.attribs_changing_on_base_instance = 0;
    u_foreach_bit(i, attribs) {
+      if (PAN_ARCH == 15 && vi->attributes[i].binding >= MAX_VBS)
+         continue;
       const struct vk_vertex_binding_state *binding =
          &vi->bindings[vi->attributes[i].binding];
       const uint32_t stride =
@@ -1385,9 +1406,19 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyns->vi;
 
-   uint32_t vb_count = 0;
-   u_foreach_bit(i, vi->attributes_valid)
-      vb_count = MAX2(vi->attributes[i].binding + 1, vb_count);
+   uint32_t vb_mask = UINT32_MAX;
+#if PAN_ARCH == 15
+   vb_mask = g2_used_vbs(cmdbuf, attribs_read);
+#endif
+   if (vb_mask == UINT32_MAX) {
+      uint32_t count = 0;
+      u_foreach_bit(i, vi->attributes_valid) {
+         if (PAN_ARCH != 15 || vi->attributes[i].binding < MAX_VBS)
+            count = MAX2(vi->attributes[i].binding + 1, count);
+      }
+      vb_mask = BITFIELD_MASK(count);
+   }
+   const uint32_t vb_count = util_last_bit(vb_mask);
 
    uint32_t vb_offset = vs_desc_info->dyn_bufs.count + MAX_VS_ATTRIBS + 1;
    uint32_t desc_count = vb_offset + vb_count;
@@ -1404,7 +1435,8 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    for (uint32_t r = 0; r < repeat_count; r++) {
       u_foreach_bit(i, attribs_read) {
-         if (vi->attributes_valid & BITFIELD_BIT(i)) {
+         if ((vi->attributes_valid & BITFIELD_BIT(i)) &&
+             (PAN_ARCH != 15 || vi->attributes[i].binding < MAX_VBS)) {
             emit_vs_attrib(cmdbuf, i, vb_offset,
                            (struct mali_attribute_packed *)(&descs[i]));
          } else {
@@ -1425,7 +1457,7 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
          desc_state, vs_desc_info,
          (struct mali_buffer_packed *)(&descs[MAX_VS_ATTRIBS + 1]));
 
-      for (uint32_t i = 0; i < vb_count; i++) {
+      u_foreach_bit(i, vb_mask) {
          const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[i];
          const bool nulldesc = (vb->address == 0 && vb->size == 0);
 
@@ -6391,7 +6423,13 @@ g2_draw_mem_fill(struct g2_draw_mem *d, struct panvk_cmd_buffer *cmdbuf,
    d->promo = d->count;
 
    const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
-   u_foreach_bit(i, vi->bindings_valid) {
+   uint32_t bindings = vi->bindings_valid;
+   if (bindings & (bindings - 1)) {
+      const uint32_t read = vs_attribs_read(cmdbuf);
+      if (vi->attributes_valid & ~read)
+         bindings &= g2_used_vbs(cmdbuf, read);
+   }
+   u_foreach_bit(i, bindings) {
       if (i >= cmdbuf->state.gfx.vb.count)
          continue;
       const struct panvk_attrib_buf *vb = &cmdbuf->state.gfx.vb.bufs[i];
