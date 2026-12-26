@@ -405,6 +405,8 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    将 `REPO`、`FSRUN`、`SPV` 分别设为仓库、主机 [vulkan_fsrun](../vulkan_fsrun.c) 和原始模块的绝对路径。示例的 `FSRUN_GROUPS` 为 80×46，输出为 1920×368。`FSRUN_TEX_SIZE_s<S>b<N>` 和 `FSRUN_TEX_FILE_s<S>b<N>` 指定单张图的尺寸和紧排 mip 0 原始数据。按捕获启用 `robustBufferAccess`，独立的 `FSRUN_ROBUST_IMAGE` 默认关闭。
 
+   `FSRUN_ROBUST_IMAGE=1` 要求 Vulkan 1.3 和 `robustImageAccess`。此时回放工具还会根据片元或计算主模块的 `OpCapability` 声明，按需请求 `runtimeDescriptorArray` 和 `shaderDemoteToHelperInvocation`。不扫描另传的顶点模块（2.72 §166）。
+
    ```sh
    python3 "$REPO/tools/analysis/gfxr_fsrun.py" dr/*_dr.json 196843 case
    cd case
@@ -914,6 +916,48 @@ cmp result.bin ref/1-0.raw
 ```sh
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
+
+**片元 TLS 回读复用（2.72 §166）。** 上述 `check_dispatch.py` 包含 [30 项 BIR 正反例](../analysis/check_tls_fills.c)，检查指令顺序、回读宽度及重复运行的结果，成功时输出 `v15 TLS fill reuse passed`。仅切换 `PAN_G2_SPILL` 位 10，Android 用 `base=785`，Linux 用 `base=787`。
+
+在仓库根目录运行 `python3 tools/fixtures/fsrun_canopy_light.py "$DIR"`，按[脚本](../fixtures/fsrun_canopy_light.py)头部的 SHA256 核对本地 `deferred_canopy_light_sun_sky-a.spv`。同步后进入生成目录，将 `SPV` 和 `DRIVER` 设为模块和驱动的绝对路径。每个平台分别回读有灯和无灯两套输入。
+
+```sh
+(
+  set -e
+  . ./env.sh
+  export FSRUN_RT=all FSRUN_PASSES=1 FSRUN_ORDERED=1 PANVK_G2_PASS_MERGE=0
+  export MESA_SHADER_CACHE_DISABLE=true PAN_G2_FLOW_CHECK=1 PAN_G2_SPILL_CHECK=1
+  for lights in lights unlit; do
+    for bit in 0 1024; do
+      PAN_G2_SPILL=$((base | bit)) FSRUN_SSBO_b22="$lights.bin" FSRUN_DUMP="$base-$lights-$bit.raw" \
+        vulkan_fsrun "$DRIVER" "$SPV" 256 144 1 97 97
+    done
+    cmp "$base-$lights-0.raw" "$base-$lights-1024.raw"
+  done
+  if cmp -s "$base-lights-0.raw" "$base-unlit-0.raw"; then exit 1; fi
+)
+```
+
+每份回读包含两张 RGBA16F 附件，共 589824 字节。检查第一张的 RGB 随灯光变化，第二张全零。同一输入开关前后须逐字节一致。
+
+**多渲染目标回归（2.72 §167）。** [check_mrt.c](../analysis/check_mrt.c) 在寄存器压力调度和延迟调度后检查 2、5 个目标的颜色写入顺序，保留两条独立读取提前执行的机会。另用空目录生成[冰面输入](../fixtures/fsrun_ice.py)，需 `glslangValidator`、`spirv-val` 和单独提供的 `ice_plane-a.spv`（SHA256 `39c7a56aa01c3dc4fdac53f02a2682236d903636de0e44be8371acc979f8a362`）。将生成目录同步到设备，在新 shell 中执行回放，避免继承光照样本的纹理绑定。
+
+~~~sh
+# 主机，当前目录为空
+python3 "$REPO/tools/fixtures/fsrun_ice.py"
+# 设备，进入同步后的目录，提供驱动、回放工具和片元模块的绝对路径
+(
+  set -e
+  . ./env.sh
+  export FSRUN_ORDERED=1 FSRUN_PASSES=1 PANVK_G2_PASS_MERGE=0 MESA_SHADER_CACHE_DISABLE=true
+  for lat in 0 32 64 96; do
+    PAN_G2_LATENCY=$lat FSRUN_DUMP="ice-$lat.raw" "$FSRUN" "$DRIVER" "$ICE_SPV" 128 72 1 97 100 98 98 100
+    cmp ice-0.raw "ice-$lat.raw"
+  done
+)
+~~~
+
+每份 221184 字节，依次为 RGBA16F、R32F、R32U、R32U、R32F。必须比较全部五个附件，单看第一个会漏掉 §167 的覆盖。这里只检查颜色，绑定 20 的原子计数和 21 的像素列表未回读。128×72 单采样时，8 MiB 列表每进程最多允许累计 910 次绘制，流式回放计入预热和顺序平衡用的绘制。
 
 **分支汇合后读取共享内存（2.72 §158）。** 上述 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [9 项 NIR 回归](../analysis/check_shared_select.c)，成功时输出 `shared select: 9 cases passed`。普通索引、同一值兼作固定输入、索引重复使用这三例应合并读取。分支内有写入或屏障、结果另有用途、基址不同、易失读取或存在第二对不同输入时，保留原有两次读取。变换前后均检查 NIR 和 SSA 支配关系。
 

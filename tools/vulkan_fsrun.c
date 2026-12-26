@@ -28,7 +28,8 @@
  *   FSRUN_GROUPS=XxY          explicit compute group counts, independent of output size
  *   FSRUN_INDIRECT=1          submit FSRUN_GROUPS through a host-filled indirect buffer
  *   FSRUN_ROBUST=1            require robustBufferAccess
- *   FSRUN_ROBUST_IMAGE=1      require robustImageAccess (Vulkan 1.3)
+ *   FSRUN_ROBUST_IMAGE=1      require robustImageAccess (Vulkan 1.3), plus runtimeDescriptorArray
+ *                             and shaderDemoteToHelperInvocation if declared by the main module
  *   FSRUN_STREAM=1            reuse the pipeline, read one run command per line until EOF
  *   FSRUN_WINDOW=1            print submit loop bounds in CLOCK_MONOTONIC_RAW ns
  *   FSRUN_TEX_FORMAT_b<N>=F   VkFormat of that image: 97 RGBA16F (default), 100 R32F, 37 RGBA8,
@@ -129,10 +130,11 @@
 #define MAX_RT 8
 #define MAX_VERTEX_ATTRS 16
 
-enum { OpName = 5, OpEntryPoint = 15, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23,
+enum { OpName = 5, OpEntryPoint = 15, OpCapability = 17, OpTypeInt = 21, OpTypeFloat = 22, OpTypeVector = 23,
        OpTypeMatrix = 24, OpTypeImage = 25, OpTypeSampler = 26, OpTypeSampledImage = 27,
        OpTypeArray = 28, OpTypeRuntimeArray = 29, OpTypeStruct = 30, OpTypePointer = 32,
        OpConstant = 43, OpVariable = 59, OpDecorate = 71, OpMemberDecorate = 72 };
+enum { CapRuntimeDescriptorArray = 5302, CapDemoteToHelperInvocation = 5379 };
 enum { DecBlock = 2, DecBufferBlock = 3, DecArrayStride = 6, DecBuiltIn = 11, DecLocation = 30,
        DecBinding = 33, DecDescriptorSet = 34, DecOffset = 35 };
 enum { ScUniformConstant = 0, ScInput = 1, ScUniform = 2, ScOutput = 3, ScPushConstant = 9,
@@ -434,10 +436,19 @@ main(int argc, char **argv)
    def = calloc(spv_bound, sizeof(*def));
    const char *entry = NULL;
    int compute = 0;
+   int runtime_array = 0, demote = 0;
    uint32_t local[3] = {1, 1, 1};
    for (uint32_t i = 5; i < spv_words; i += spv[i] >> 16) {
       uint32_t op = spv[i] & 0xffff;
-      if (!(spv[i] >> 16)) { fprintf(stderr, "bad SPIR-V\n"); return 1; }
+      uint32_t words = spv[i] >> 16;
+      if (!words || words > spv_words - i || (op == OpCapability && words != 2)) {
+         fprintf(stderr, "bad SPIR-V\n");
+         return 1;
+      }
+      if (op == OpCapability) {
+         runtime_array |= spv[i + 1] == CapRuntimeDescriptorArray;
+         demote |= spv[i + 1] == CapDemoteToHelperInvocation;
+      }
       if (op >= OpTypeInt && op <= OpTypePointer && op != 31) def[spv[i + 1]] = i;
       if (op == OpConstant || op == OpVariable) def[spv[i + 2]] = i;
       if (op == OpEntryPoint && (spv[i + 1] == 4 || spv[i + 1] == 5) && !entry) {
@@ -693,6 +704,17 @@ main(int argc, char **argv)
    VkPhysicalDeviceImageRobustnessFeatures image_features = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_ROBUSTNESS_FEATURES,
       .pNext = bda ? &bda_features : NULL, .robustImageAccess = VK_TRUE};
+   /* Only the Vulkan 1.3 path chains image_features into device creation. */
+   VkPhysicalDeviceDescriptorIndexingFeatures indexing_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES,
+      .pNext = image_features.pNext, .runtimeDescriptorArray = VK_TRUE};
+   if (runtime_array)
+      image_features.pNext = &indexing_features;
+   VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote_features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES,
+      .pNext = image_features.pNext, .shaderDemoteToHelperInvocation = VK_TRUE};
+   if (demote)
+      image_features.pNext = &demote_features;
    VkDeviceCreateInfo device_info = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .pNext = robust_image ? (void *)&image_features : bda ? &bda_features : NULL,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &queue_info, .pEnabledFeatures = &features};
