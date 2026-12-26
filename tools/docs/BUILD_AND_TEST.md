@@ -796,6 +796,29 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
   每个负载单独保存标准输出，每次调用前向日志写一行 `old` 或 `new`，相邻两次各用一个版本。开启采频时用 `python3 tools/analysis/fsrun_record.py coord.log --passes 96 --skip 16` 复算。每档列出两个版本的中位数和相邻进程的配对变化。配对统计要求双方在该档各有至少 4 个样本，可用 `--min-samples` 调整。
 
+  **逐次重绑描述符集（2.72 §180）。** `FSRUN_REBIND=1` 在每次绘制前交替绑定两套描述符，首套用原 UBO，另一套仅翻转副本首字节的最低位。跨 pass 延续顺序。仅支持恰有一个非动态 UBO 描述符的图形绘制，不能设 `FSRUN_SET`、`FSRUN_UBO_RANGE` 或其逐绑定覆盖，也不能只编译。未设或设为 0 时沿用原绑定方式。
+
+  在空目录编译[同一份 GLSL](../fixtures/fsrun_rebind.glsl) 的三个模块。同步后在新 shell 中先回读，不指定 UBO 文件，使用默认全零输入。
+
+  ```sh
+  src="$REPO/tools/fixtures/fsrun_rebind.glsl"
+  glslangValidator -V -S frag "$src" -o frag.spv
+  glslangValidator -V -S vert -DVERT=1 "$src" -o vert.spv
+  glslangValidator -V -S frag -DSHARED=1 "$src" -o shared.spv
+  (
+    set -e
+    export FSRUN_REBIND=1 FSRUN_ORDERED=1 FSRUN_DRAWS=3
+    for m in frag shared; do
+      if [ "$m" = shared ]; then export FSRUN_VS=vert.spv FSRUN_VS_SHARED=1; fi
+      for p in 1 2; do
+        FSRUN_PASSES=$p FSRUN_DUMP="$m-$p.raw" "$FSRUN" "$DRIVER" "$m.spv" 8 8 1 37
+      done
+    done
+  )
+  ```
+
+  两种管线的整图都应在绘制总数为奇数时全红、偶数时全绿。共享布局用顶点和片元阶段分别控制红、绿通道。按上例计时时去掉 `FSRUN_DUMP`，保留对应的顶点设置，开启 `FSRUN_RECORD=1`。此时 `thread_ns / draws` 包括每次 `vkCmdBindDescriptorSets` 和 `vkCmdDraw`，关闭重绑时仍只计绘制循环。
+
   **只读 SSBO 的录制开销（2.72 §108）。** 在仓库根目录设定输出目录 `DIR`，运行 `python3 tools/fixtures/fsrun_draw_reads.py "$DIR"`。脚本用 `glslangValidator` 和 `spirv-val` 生成并验证 0、4、24 个只读缓冲区的三对顶点和片元程序。将 6 个 `.spv` 放到平板同一目录，令 `DIR` 指向该目录，`OLD` 和 `NEW` 指向两版 glibc 驱动库，在新日志目录运行。
 
   ```sh

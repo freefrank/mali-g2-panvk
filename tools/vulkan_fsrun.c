@@ -83,6 +83,9 @@
  *                             unwritten channels need defined initial contents for readback
  *   FSRUN_DRAWS=n             full-screen draws per render pass (default 1): overdraw with the
  *                             same shader and state
+ *   FSRUN_REBIND=1            bind alternating sets before every draw, including in FSRUN_RECORD.
+ *                             One static UBO only. Set B flips bit 0 of byte 0 of A's data.
+ *                             Start with A and continue alternating across passes.
  *   FSRUN_RECORD=1            time each graphics draw loop and stop before submitting the draws
  *   FSRUN_RECORD_KHZ=path     sample a CPU frequency file before and after each timed loop
  *   FSRUN_DEPTH=1             add a D32 depth attachment (cleared to 1.0), depth test
@@ -410,6 +413,12 @@ main(int argc, char **argv)
       passes = count;
    }
    const int only_set = getenv("FSRUN_SET") != NULL;
+   const char *rebind_opt = getenv("FSRUN_REBIND");
+   const int rebind = rebind_opt && !strcmp(rebind_opt, "1");
+   if (rebind_opt && !rebind && strcmp(rebind_opt, "0")) {
+      fprintf(stderr, "FSRUN_REBIND must be 0 or 1\n");
+      return 2;
+   }
    uint32_t want_set = only_set ? strtoul(getenv("FSRUN_SET"), NULL, 10) : 0;
    if (want_set >= MAX_SETS) { fprintf(stderr, "FSRUN_SET: at most %u sets\n", MAX_SETS - 1); return 1; }
    const int compile_only = getenv("FSRUN_COMPILE_ONLY") && getenv("FSRUN_COMPILE_ONLY")[0] == '1';
@@ -606,6 +615,14 @@ main(int argc, char **argv)
          default: fprintf(stderr, "binding %u: unsupported type\n", b->binding); return 1;
          }
       }
+   }
+   if (rebind && (compute || compile_only || only_set || n_bindings != 1 ||
+                  bindings[0].type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+                  bindings[0].count != 1 || getenv("FSRUN_UBO_RANGE") ||
+                  env_sb("FSRUN_UBO_RANGE", bindings[0].set, bindings[0].binding))) {
+      fprintf(stderr, "FSRUN_REBIND requires graphics draws with one non-dynamic UBO, "
+                      "without FSRUN_SET or FSRUN_UBO_RANGE\n");
+      return 2;
    }
    fprintf(stderr, "FSRUN_REFLECT bindings=%u:", n_bindings);
    for (uint32_t i = 0; i < n_bindings; i++)
@@ -994,9 +1011,12 @@ main(int argc, char **argv)
    VkPipelineLayout layout;
    CHECK(vkCreatePipelineLayout(device, &pli, NULL, &layout));
    VkDescriptorSet sets[MAX_SETS] = {VK_NULL_HANDLE};
+   VkDescriptorSet alternate = VK_NULL_HANDLE;
    if (n_bindings) {
+      if (rebind)
+         ps[0].descriptorCount++;
       VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-         .maxSets = n_sets, .poolSizeCount = n_bindings, .pPoolSizes = ps};
+         .maxSets = n_sets + rebind, .poolSizeCount = n_bindings, .pPoolSizes = ps};
       VkDescriptorPool pool;
       CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &pool));
       for (uint32_t s = 0; s <= max_set; s++) {
@@ -1005,6 +1025,8 @@ main(int argc, char **argv)
          VkDescriptorSetAllocateInfo dsai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dsl[s]};
          CHECK(vkAllocateDescriptorSets(device, &dsai, &sets[s]));
+         if (rebind)
+            CHECK(vkAllocateDescriptorSets(device, &dsai, &alternate));
       }
    }
 
@@ -1037,6 +1059,7 @@ main(int argc, char **argv)
                  b->set, b->binding);
          return 2;
       }
+      VkDescriptorBufferInfo alternate_info = {0};
       VkDescriptorImageInfo *dii = calloc(b->count, sizeof(*dii));
       VkDescriptorBufferInfo *dbi = calloc(b->count, sizeof(*dbi));
       VkSampler anisotropic = VK_NULL_HANDLE;
@@ -1240,6 +1263,12 @@ main(int argc, char **argv)
             memset(mapped, 0xa5, lead);
             memset(mapped + lead, 0, size);
             if (data) memcpy(mapped + lead, data, file_size);
+            if (rebind) {
+               BUFFER(other, other_map, size, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
+               memcpy(other_map, mapped, size);
+               other_map[0] ^= 1;
+               alternate_info = (VkDescriptorBufferInfo){other, 0, VK_WHOLE_SIZE};
+            }
             if (ssbo && compute) {
                char key[32];
                snprintf(key, sizeof(key), "s%ub%u", b->set, b->binding);
@@ -1267,6 +1296,11 @@ main(int argc, char **argv)
          .dstBinding = b->binding, .descriptorCount = b->count, .descriptorType = b->type,
          .pImageInfo = dii, .pBufferInfo = dbi};
       vkUpdateDescriptorSets(device, 1, &wds, 0, NULL);
+      if (rebind) {
+         wds.dstSet = alternate;
+         wds.pBufferInfo = &alternate_info;
+         vkUpdateDescriptorSets(device, 1, &wds, 0, NULL);
+      }
       free(dii);
       free(dbi);
    }
@@ -1416,6 +1450,7 @@ main(int argc, char **argv)
                        gy ? gy : (h + local[1] - 1) / local[1], 1);
    }
    const int ordered = getenv("FSRUN_ORDERED") && atoi(getenv("FSRUN_ORDERED"));
+   uint32_t next_set = 0;
    for (uint32_t p = 0; p < passes && !compute; p++) {
       if (p && ordered) {
          const VkMemoryBarrier order = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1434,7 +1469,7 @@ main(int argc, char **argv)
       vkCmdBeginRenderPass(cmds[1], &rbi, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (uint32_t s = 0; s <= max_set; s++)
-         if (set_bindings[s])
+         if (set_bindings[s] && !rebind)
             vkCmdBindDescriptorSets(cmds[1], VK_PIPELINE_BIND_POINT_GRAPHICS, layout, s, 1, &sets[s], set_dyn[s], dyn_offs);
       vkCmdSetViewport(cmds[1], 0, 1, &vp);
       vkCmdSetScissor(cmds[1], 0, 1, cclear ? &sc_right : &sc);
@@ -1450,8 +1485,16 @@ main(int argc, char **argv)
          perror("clock_gettime");
          return 1;
       }
-      for (uint32_t d = 0; d < (draws ? draws : 1); d++)
-         vkCmdDraw(cmds[1], vertices, 1, 0, 0);
+      if (rebind) {
+         for (uint32_t d = 0; d < (draws ? draws : 1); d++) {
+            vkCmdBindDescriptorSets(cmds[1], bind_point, layout, max_set, 1,
+                                    next_set++ & 1 ? &alternate : &sets[max_set], 0, NULL);
+            vkCmdDraw(cmds[1], vertices, 1, 0, 0);
+         }
+      } else {
+         for (uint32_t d = 0; d < (draws ? draws : 1); d++)
+            vkCmdDraw(cmds[1], vertices, 1, 0, 0);
+      }
       if (record) {
          if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &after)) {
             perror("clock_gettime");
