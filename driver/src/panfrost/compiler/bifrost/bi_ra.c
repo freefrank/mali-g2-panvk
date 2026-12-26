@@ -379,6 +379,11 @@ bi_make_affinity(uint64_t clobber, unsigned count, bool split_file, unsigned arc
       return ~(clobbered | (BITFIELD64_MASK(32) << 32));
    }
 
+   /* A vector built one word at a time comes with count 1 and its offset shifted in by the
+    * caller: the registers past a smaller limit have to be taken, or it hangs over the end. */
+   if (reg_end < 64)
+      clobbered |= ~BITFIELD64_MASK(reg_end);
+
    /* Don't allocate past the end of the register file */
    if (count > 1) {
       unsigned excess = count - 1;

@@ -786,6 +786,17 @@ va_g2_validate_flow(bi_context *ctx)
       }
 
       g2_check_block(ctx, blk, &st, &bad);
+
+      /* What the program declares is all a thread gets */
+      const uint64_t past = ctx->info.work_reg_count >= 64
+                               ? 0 : ~BITFIELD64_MASK(ctx->info.work_reg_count);
+      bi_foreach_instr_in_block(blk, I) {
+         if ((bi_read_mask(I) | bi_write_mask(I)) & past) {
+            fprintf(stderr, "FLOW_CHECK block %u op %s uses registers past %u\n", blk->index,
+                    bi_get_opcode_props(I)->name, ctx->info.work_reg_count);
+            bad++;
+         }
+      }
    }
 
    ralloc_free(out);
