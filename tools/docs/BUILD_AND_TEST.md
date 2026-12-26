@@ -965,7 +965,7 @@ CSRUN_DUMP="$out/dump" "$CSRUN" "$DRIVER" 8 65536 2 "$out"/[0-9]*.spv
 python tools/analysis/spill_pressure.py --groups 8 "$out"/dump/[0-9]*.spv.out
 ```
 
-核对 `differ=0` 和 CPU 对照的输出数。在 Mali 上分别用 `PAN_G2_SPILL=1` 和 `3` 对照。每次用新的输出目录，输入文件保留数字文件名。只做离线编译时，用 `CSB_R=0`、`PAN_G2_RA_STATS=1`、`PAN_G2_SPILL_CHECK=1`、`PAN_G2_FLOW_CHECK=1`、`PANVK_G2_MARK=1`、`MESA_SHADER_CACHE_DISABLE=true` 配合 [vulkan_csbench](../vulkan_csbench.c) 和 [fakekbase](../fakekbase/run.sh)。`RA_RETRY` 记录候选选择，`panvk mark: compiled` 记录最终二进制。shaderdb 可能报告多个候选，最后一条未必被采用。离线编译不验证 GPU 输出。 `CSB_R=0` 只建管线，跳过每个绑定的资源初始化和描述符集分配，支持一维常量长度的描述符数组。实际执行时仍跳过这类数组。
+核对 `differ=0` 和 CPU 对照的输出数。在 Mali 上分别用 `PAN_G2_SPILL=1` 和 `3` 对照。每次用新的输出目录，输入文件保留数字文件名。只做离线编译时，用 `CSB_R=0`、`PAN_G2_RA_STATS=1`、`PAN_G2_SPILL_CHECK=1`、`PAN_G2_FLOW_CHECK=1`、`PANVK_G2_MARK=1`、`MESA_SHADER_CACHE_DISABLE=true` 配合 [vulkan_csbench](../vulkan_csbench.c) 和 [fakekbase](../fakekbase/run.sh)。`RA_RETRY` 记录候选选择，`panvk mark: compiled` 记录最终二进制。shaderdb 可能报告多个候选，最后一条未必被采用。离线编译不验证 GPU 输出。 `CSB_R=0` 只建管线，跳过每个绑定的资源初始化和描述符集分配，支持一维常量长度的描述符数组。实际执行时仍跳过这类数组。 `CSB_R=0` 也支持 SPIR-V `OpTypeSampledImage` 的 1D、2D、3D、Cube 组合图像采样器及其一维定长数组，纯录制和实际派发模式仍跳过这类程序（2.72 §124）。
 
 - 每帧计数器：在仓库根目录跑 `python tools/analysis/perframe.py '<正则>' 标签=tools/work/lor-if104/sgtotk/cN/b1@<fps> ...`。GPU 占比：`tools/analysis/busy.py`。热度加权的指令构成：`tools/analysis/unitsrc.py`、`movsrc.py`（输入是 `PANVK_G2_FS_PROFILE` 加 `DUMP_BIN` 的结果）。
 - LOR 每帧 GPU 周期：`python tools/analysis/lorcpf.py <cnt.json>...`（chain391 计数器模式的结果），`--ratio a.json b.json` 列出每帧变化超过 3% 的计数器（2.70 §3）。改了游戏设置时每帧 tile 数或三角形数可能变，行末标 `TILES!=TRIS` 时两种都不可靠，要用那一轮 `.log` 里游戏自己的 `frame=` 计数核对（2.70 §9）。
