@@ -7,6 +7,8 @@ out=${1:?output directory}
 mkdir -p "$out"
 glslangValidator -V --target-env vulkan1.1 --vn work_spv -o "$out/work_spv.h" "$src/work.comp"
 glslangValidator -V --target-env vulkan1.1 -DBENCH_SHARED=1 --vn tile_spv -o "$out/tile_spv.h" "$src/work.comp"
+glslangValidator -V --target-env vulkan1.1 --vn draw_vs_spv -o "$out/draw_vs_spv.h" "$src/draw.vert"
+glslangValidator -V --target-env vulkan1.1 --vn draw_ps_spv -o "$out/draw_ps_spv.h" "$src/draw.frag"
 [ "${2:-}" != headers ] || exit 0
 target=${2:?host or arm64}
 v3=${VKD3D_SOURCE:-/root/v3/src}
@@ -24,6 +26,8 @@ case "$target" in
     *) echo "expected headers, host or arm64" >&2; exit 2 ;;
 esac
 flags=(-std=gnu11 -O2 -Wall -I"$out" -I"$v3/khronos/Vulkan-Headers/include")
-"${cc[@]}" "${flags[@]}" "$src/vk.c" "${vk_lib[@]}" -l:libvulkan.so.1 -o "$out/vk-$target"
-"${cc[@]}" "${flags[@]}" -I"$v3/include" -I"$build/include" "$src/dx.c" \
-    -L"$build/libs/d3d12" -lvkd3d-proton-d3d12 "${vk_lib[@]}" -l:libvulkan.so.1 -o "$out/dx-$target"
+for prefix in "" draw_; do
+    "${cc[@]}" "${flags[@]}" "$src/${prefix}vk.c" "${vk_lib[@]}" -l:libvulkan.so.1 -o "$out/${prefix}vk-$target"
+    "${cc[@]}" "${flags[@]}" -I"$v3/include" -I"$build/include" "$src/${prefix}dx.c" \
+        -L"$build/libs/d3d12" -lvkd3d-proton-d3d12 "${vk_lib[@]}" -l:libvulkan.so.1 -o "$out/${prefix}dx-$target"
+done

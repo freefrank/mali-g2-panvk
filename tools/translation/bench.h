@@ -1,4 +1,4 @@
-/* Shared protocol for the offscreen D3D12 and Vulkan dispatch probes. */
+/* Shared protocol for the offscreen D3D12 and Vulkan probes. */
 #pragma once
 #include <stdint.h>
 #include <stdio.h>
@@ -14,9 +14,14 @@
 #define MAX_INFLIGHT 4
 
 struct config {
+#ifdef BENCH_DRAW
+   unsigned layers, draws, samples, warmup, width, height, blend;
+#else
    unsigned groups, dispatches, samples, warmup, independent, wide, record_only, shared, inflight;
+#endif
 };
 
+#ifndef BENCH_DRAW
 struct batch_window {
    unsigned slot, wait_count, wait_first;
 };
@@ -31,6 +36,7 @@ batch_window(const struct config *c, unsigned frame)
       return (struct batch_window){slot, n < depth ? n : depth, 0};
    return (struct batch_window){slot, n >= depth, n % depth};
 }
+#endif
 
 static void
 adapter(const void *data, size_t bytes)
@@ -114,6 +120,7 @@ sample(const struct config *c, unsigned frame, uint64_t start,
          (struct timing){recorded - start, submitted - recorded, done - submitted, gpu_ns};
 }
 
+#ifndef BENCH_DRAW
 static uint32_t
 peer_mix(unsigned i)
 {
@@ -155,6 +162,7 @@ verify(const struct config *c, const uint32_t *values)
    printf("verified words=%u hash=%08x\n", words, hash);
    return 0;
 }
+#endif
 
 static unsigned
 arg(const char *str, unsigned max)
@@ -168,6 +176,7 @@ arg(const char *str, unsigned max)
    return (unsigned)n;
 }
 
+#ifndef BENCH_DRAW
 int run_bench(const struct config *c);
 
 int
@@ -253,3 +262,4 @@ main(int argc, char **argv)
    }
    return 0;
 }
+#endif
