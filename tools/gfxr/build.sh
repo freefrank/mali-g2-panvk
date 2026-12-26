@@ -21,6 +21,11 @@ case "${1:-layer}" in
         export PKG_CONFIG_SYSROOT_DIR=/root/mali-g2-project/driver/build-linux-sysroot
         export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/aarch64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
         if [ "${1:-layer}" = replay ]; then
+            patch_loop() {
+                tr -d '\r' < "$here/loop-timing.patch" | git -C "$src" apply "$@"
+            }
+            patch_loop
+            trap 'patch_loop -R' EXIT
             configure -B "$root/build-replay" -DCMAKE_TOOLCHAIN_FILE="$here/aarch64-linux.cmake" \
                 -DZLIB_USE_STATIC_LIBS=TRUE -DBUILD_WSI_XCB_SUPPORT=OFF -DBUILD_WSI_XLIB_SUPPORT=OFF \
                 -DBUILD_WSI_WAYLAND_SUPPORT=OFF -DBUILD_WSI_DISPLAY_SUPPORT=OFF -DHEADLESS=ON

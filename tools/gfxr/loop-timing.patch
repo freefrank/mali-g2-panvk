@@ -1,0 +1,35 @@
+diff --git a/framework/decode/vulkan_replay_frame_loop_consumer.cpp b/framework/decode/vulkan_replay_frame_loop_consumer.cpp
+index 54c62ed..4db98bf 100644
+--- a/framework/decode/vulkan_replay_frame_loop_consumer.cpp
++++ b/framework/decode/vulkan_replay_frame_loop_consumer.cpp
+@@ -24,2 +24,7 @@
+ #include "decode/decoder_util.h"
++#include <cstdio>
++#include <cstdlib>
++#include <time.h>
++#include <unistd.h>
++
+ #include "decode/vulkan_temporary_objects.h"
+@@ -2373,4 +2378,21 @@ void VulkanReplayFrameLoopConsumer::Process_vkQueuePresentKHR(const ApiCallInfo&
+-
++
++        const bool measure = std::getenv("G2_REPLAY_TIMING") != nullptr;
++        auto mark = [](const char* phase) {
++            timespec now{};
++            clock_gettime(CLOCK_MONOTONIC_RAW, &now);
++            std::fprintf(stderr, "G2_REPLAY %s %lld\n", phase, now.tv_sec * 1000000000LL + now.tv_nsec);
++            usleep(2000);
++        };
++        if (measure)
++        {
++            mark("present");
++        }
++
+         FixupDeviceObjects(queue_info->parent_id);
+         lifetime_tracker_.OnFrameEnd();
++        if (measure && !frame_loop_info_.IsFinalIteration())
++        {
++            CHECK_VK_RESULT(device_table->DeviceWaitIdle(device), "vkDeviceWaitIdle");
++            mark("restored");
++        }
+     }
