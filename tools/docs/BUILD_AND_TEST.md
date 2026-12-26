@@ -765,7 +765,7 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 - **大索引和负顶点偏移（2.72 §141）。** 默认录制策略下，清除上述测试变量，先跑 `vulkan_vinput "$DRIVER" 48 701 400`，再加 `VINPUT_LARGE_INDEX=1` 重跑。直接索引绘制的 `firstIndex` 加 65536、索引值加 17，`vertexOffset=-17` 抵消索引值变化。组合回归用 `VINPUT_LARGE_INDEX=1 VINPUT_RESUBMIT=1 VINPUT_COUNT=1 vulkan_vinput "$DRIVER" 32 749 192`，均应 `bad=0`。取消变量才可关闭大索引。
 - **图形着色器等待重排短测（2.72 §29）**。用普通用户将 `quick446.zip` 解压到可写且允许执行文件的目录，进入该目录，确认 `vulkan_vinput` 和 `vulkan_fsrun` 有执行权限。运行 `sh gfx_wait_check.sh <Android驱动绝对路径>`，无需 root。[脚本](../device/gfx_wait_check.sh) 对照 `PAN_G2_ISEL` 3899647 和 272335103。两组都应得到 `VINPUT_RESULT programs=4 bad=0`，随后看到 `dual matched` 和 `shadow matched`。若顶点测试失败，保留原结果，再用 `VINPUT_REBIND_STRIDES=1 sh gfx_wait_check.sh <Android驱动绝对路径>` 隔离动态步长状态复用。此时仅在启用动态步长的绘制前重绑全部顶点缓冲，随机输入与 CPU 参考不变。默认不设置该变量，设为 0 也会触发重绑。
 - 几何着色器和细分着色器：`vulkan_gstess <驱动.so> <输出文件> [用例]`（`tools/gstess-build.sh`），我们的 Android 库要带 `PANVK_G2_GS=1 PANVK_G2_TESS=1`；再对原厂跑一次，`vulkan_gstess cmp <a> <b>` 逐像素比。预期只有 `count` 用例不同，那是原厂和它自己的 `multi` 不一致（2.72 §7）。
-- Transform feedback：`vulkan_xfb <驱动.so> <输出文件>`（`tools/xfb-build.sh`），我们的 Android 库再加 `PANVK_G2_XFB=1 PANVK_G2_ROBUST_IMAGE2=1`；对原厂也跑一次，`vulkan_xfb cmp <原厂> <我们的>`。预期 `bad=12/220`，都是原厂不合规范（2.72 第 13 条）。
+- Transform feedback 用 `tools/xfb-build.sh` 构建。测试我们的 Android 库时运行 `PANVK_G2_XFB=1 PANVK_G2_ROBUST_IMAGE2=1 PANVK_G2_GS=1 PANVK_G2_TESS=1 vulkan_xfb <驱动.so> <输出文件>`。[测试程序](../vulkan_xfb.c) 创建设备时同时请求几何和曲面细分着色器，漏掉后两个开关会使 `vkCreateDevice` 返回 `VK_ERROR_FEATURE_NOT_PRESENT`（−8）。§200 与上版对照 220/220 项一致。对原厂另跑一次 `vulkan_xfb <驱动.so> <输出文件>`，用 `vulkan_xfb cmp <原厂> <我们的>` 比较。预期 `bad=12/220`，都是原厂不合规范（2.72 第 13 条）。
 - 图像越界：`vulkan_imgrobust <驱动.so>`（`tools/imgrobust-build.sh`），开关同上，预期 224 组全过。
 - 逐采样着色：`vulkan_sampleid <驱动.so> [输出文件]`（`tools/sampleid-build.sh`），预期 `SID_RESULT bad=0/24`，不用和原厂比。
 - 平板的 toybox：`gunzip -f` 覆盖旧文件时不截断，旧文件更大就会留下尾巴，md5 对不上，先 `rm` 再解压；`grep` 里的 `\|` 不可靠，用 `grep -E`。
@@ -1375,7 +1375,7 @@ FSRUN_VS="$TOP_VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
 python3 tools/analysis/check_fsrun_mesh.py "$FSRUN" /usr/lib/x86_64-linux-gnu/libvulkan_lvp.so
 ```
 
-**顶点缓冲跟踪（2.72 §199）。** [check_dispatch.py](../analysis/check_dispatch.py) 在直接绘制参数检查后运行 [check_used_vb.c](../analysis/check_used_vb.c)，核对顶点属性到缓冲绑定的映射、实际跟踪的读取范围、缺失绑定及特殊管线的保守回退，以及顶点输入变化后的描述符失效。
+**顶点缓冲跟踪（2.72 §199–200）。** [check_dispatch.py](../analysis/check_dispatch.py) 在直接绘制参数检查后运行 [check_used_vb.c](../analysis/check_used_vb.c)，核对顶点属性到缓冲绑定的映射、实际跟踪的读取范围、缺失绑定及特殊管线的保守回退，以及顶点输入变化后的描述符失效。v15 缓存顶点着色器读取的属性和使用的缓冲绑定掩码。检查覆盖更换顶点着色器或动态输入布局后刷新缓存、位置 31 的实例属性在步幅变为零后不再随基实例变化，以及仅更换顶点缓冲时仍跟踪新地址。
 
 **带 varying 的顶点回放（2.72 §144）。** 在 top 的深度检查之外，uv 读取位置 0 的纹理坐标，lit 还读取位置 1、3、4 的输出。`VS_DIR` 指向本地顶点 SPIR-V 目录，哈希见输入脚本。按平台分别设置 `DIR`，基线 `mask` 取 Android 0、Linux 96。逐项比较开关前后的完整回读。仅复现历史提交 `000e248` 时可用 1048576 / 1048672 对照，该试验已撤回。
 
