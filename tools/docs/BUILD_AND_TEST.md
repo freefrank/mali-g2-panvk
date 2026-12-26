@@ -785,6 +785,19 @@ fs_indexed 1 156 0 && fs_indexed 1 156 256
 
 索引 53687091、107374182 配合范围 240，仅用于诊断第 0、1 列的 32 位字节偏移回绕，参考图按回绕计算。
 
+### 回放驱动差分传输
+
+当平板仍有上次的测试库时，可用 [fsrun_delta.py](../analysis/fsrun_delta.py) 只同步变化的内容。电脑上保留该基准库的逐字节副本。Android 和 Linux 分别生成差分，使用不同文件名。
+
+```sh
+# 电脑
+python3 tools/analysis/fsrun_delta.py make base.so trial.so trial.delta
+# Resilio Sync 同步脚本和差分后，在平板的临时回放目录执行
+python3 fsrun_delta.py apply base.so trial.delta restored.so
+```
+
+两条命令都打印新库的 SHA-256。还原时校验基准库和新库，全部通过后才用临时文件替换输出。输出路径须与两个输入不同。基准不一致时先同步与电脑相同的基准或直接同步新库。只操作回放目录，保留常驻驱动。
+
 ### 片元立即数折叠
 
 exp541c（2.72 §149）在同库上切换 `PAN_G2_LATENCY` 位 21。设 `FSRUN` 和 `DRIVER` 为 [vulkan_fsrun](../vulkan_fsrun.c) 和驱动库的绝对路径，`platform` 为 `android` 或 `linux`。在空目录准备以下本地输入，游戏文件不入库。
