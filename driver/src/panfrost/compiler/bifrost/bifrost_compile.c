@@ -5351,6 +5351,128 @@ g2_fold_fragment_immediates(bi_context *ctx)
    }
 }
 
+static bool
+g2_pair_tex(const bi_instr *I)
+{
+   return (I->op == BI_OPCODE_TEX_SINGLE || I->op == BI_OPCODE_TEX_FETCH ||
+           I->op == BI_OPCODE_TEX_GATHER) &&
+          !I->tex_dual_comps && I->nr_dests == 1 && I->dest[0].type == BI_INDEX_REGISTER &&
+          valhall_opcodes[I->op].sr_write_count;
+}
+
+static bool
+g2_pair_alu(bi_instr *I)
+{
+   const struct va_opcode_info *op = &valhall_opcodes[I->op];
+   if (op->unit > VA_UNIT_SFU || !op->has_dest || op->nr_staging_dests ||
+       op->nr_staging_srcs || op->nr_srcs != I->nr_srcs || I->nr_dests != 1 ||
+       I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].swizzle != BI_SWIZZLE_H01 ||
+       bi_get_opcode_props(I)->message || bi_side_effects(I) || bi_instr_uses_helpers(I) ||
+       I->op == BI_OPCODE_MMUL_F32 || I->op == BI_OPCODE_MMUL_V2F16 ||
+       I->op == BI_OPCODE_MMUL_V4S8 || I->op == BI_OPCODE_MMUL_V4U8)
+      return false;
+
+   bi_foreach_src(I, s) {
+      bi_index src = I->src[s];
+      if (src.type == BI_INDEX_FAU && !(src.value & (BIR_FAU_UNIFORM | BIR_FAU_IMMEDIATE)))
+         return false;
+      if (src.type == BI_INDEX_REGISTER &&
+          (src.offset || bi_count_read_registers(I, s) != 1 ||
+           va_src_info(I->op, s).size == VA_SIZE_64))
+         return false;
+   }
+   return true;
+}
+
+static void
+g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserved)
+{
+   bi_instr *defer[16], *first = next;
+   unsigned distance = 0;
+   do {
+      if (first->link.prev == &block->instructions)
+         return;
+      first = bi_prev_op(first);
+      if (g2_pair_tex(first))
+         break;
+      if (++distance > ARRAY_SIZE(defer) || !g2_pair_alu(first))
+         return;
+   } while (true);
+
+   uint64_t result = bi_instr_write_mask(first);
+   uint64_t remaining = result, reads = 0, writes = 0;
+   uint64_t busy = reserved | *live | result | bi_instr_read_mask(first, false);
+   unsigned count = 0;
+   for (bi_instr *I = bi_next_op(first);; I = bi_next_op(I)) {
+      uint64_t r = bi_instr_read_mask(I, false), w = bi_instr_write_mask(I);
+      busy |= r | w;
+      if ((r & (remaining | writes)) || (w & (reads | writes))) {
+         if (I == next)
+            return;
+         defer[count++] = I;
+         reads |= r & ~remaining;
+         writes |= w;
+      }
+      remaining &= ~w;
+      if (I == next)
+         break;
+   }
+
+   if (!count || remaining == result || (remaining & (*live | reserved)))
+      return;
+
+   uint64_t starts = ~busy & UINT64_C(0x5555555555555555);
+   for (unsigned i = 1; i < bi_count_write_registers(first, 0); i++)
+      starts &= ~busy >> i;
+   if (!starts)
+      return;
+
+   const unsigned base = ffsll(starts) - 1, old = first->dest[0].value;
+   first->dest[0].value = base;
+   remaining = result;
+   for (bi_instr *I = bi_next_op(first); I != next; I = bi_next_op(I)) {
+      bi_foreach_src(I, s) {
+         bi_index *src = &I->src[s];
+         if (src->type == BI_INDEX_REGISTER && (remaining & BITFIELD64_BIT(src->value)))
+            src->value = base + (src->value - old);
+      }
+      remaining &= ~bi_instr_write_mask(I);
+   }
+
+   while (count) {
+      bi_instr *I = defer[--count];
+      bi_remove_instruction(I);
+      list_add(&I->link, &next->link);
+      *live = bi_postra_liveness_ins(*live, I);
+   }
+}
+
+static void
+g2_overlap_textures(bi_context *ctx)
+{
+   uint64_t reserved = BITFIELD64_MASK(16) | ~BITFIELD64_MASK(ctx->info.work_reg_count);
+   unsigned textures = 0;
+   bi_foreach_instr_global(ctx, I) {
+      textures += g2_pair_tex(I);
+      bi_foreach_dest(I, d) {
+         if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
+            reserved |= bi_instr_write_mask(I);
+      }
+   }
+   if (textures < 2)
+      return;
+
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      uint64_t live = block->reg_live_out;
+      bi_foreach_instr_in_block_rev(block, I) {
+         if (g2_pair_tex(I))
+            g2_overlap_tex(block, I, &live, reserved);
+         live = bi_postra_liveness_ins(live, I);
+      }
+   }
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -5388,6 +5510,11 @@ bi_opt_post_ra(bi_context *ctx)
        !ctx->inputs->is_blend && ctx->inputs->fau.promote_immediates &&
        (pan_g2_latency() & BITFIELD_BIT(21)))
       g2_fold_fragment_immediates(ctx);
+
+   if (ctx->arch == 15 && !ctx->nir->info.internal && !ctx->inputs->is_blend &&
+       (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
+       (pan_g2_latency() & BITFIELD_BIT(22)))
+      g2_overlap_textures(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
