@@ -13,6 +13,7 @@ from pathlib import Path
 # Two timestamps followed by four 128-counter blocks, Mali G2.xml order.
 COUNTERS = {
     "GPU_ACTIVE": 6, "ITER_COMP_ACTIVE": 34, "EXEC_CORE_ACTIVE": 412,
+    "ITER_COMP_JOB_COMPLETED": 35, "ITER_COMP_TASK_COMPLETED": 36, "COMPUTE_WARPS": 410,
     "ITER_FRAG_ACTIVE": 50, "TILER_ACTIVE": 134, "TRIANGLES": 136,
     "FRAG_WARPS": 395, "FRAG_QUADS_RAST": 397, "FRAG_PTILES": 404,
     "QUAD_FPK_KILLER": 406, "CALL_BLEND_SHADER": 420, "BLEND_ISSUE": 493,
@@ -218,7 +219,10 @@ def paired_metrics(runs, baseline, graphics, clocks=None):
 def metric_changes(pairs, graphics=False):
     metrics = {}
     ratios = {"position_wait_per_warp": ("PRIMASSY_POS_SHADER_WAIT", "POS_SHADER_WARPS"),
-              "tiler_cycles_per_triangle": ("TILER_ACTIVE", "TRIANGLES")} if graphics else {}
+              "tiler_cycles_per_triangle": ("TILER_ACTIVE", "TRIANGLES")} if graphics else {
+                  "tasks_per_job": ("ITER_COMP_TASK_COMPLETED", "ITER_COMP_JOB_COMPLETED"),
+                  "compute_cycles_per_warp": ("ITER_COMP_ACTIVE", "COMPUTE_WARPS"),
+              }
     for key in ("submit_us", *COUNTERS, *ratios):
         changes = []
         by_first = defaultdict(list)

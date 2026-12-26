@@ -18,6 +18,26 @@ def log(label, start, end, digest="abc", us=10):
 
 
 class FsrunSummaryTest(unittest.TestCase):
+    def test_compute_tasks_and_cycles_use_observed_work(self):
+        lines, rows = [], []
+        for i, (mode, jobs, tasks, warps, cycles) in enumerate([
+                ("ref", 4, 128, 256, 1024), ("new", 3, 48, 192, 576),
+                ("new", 0, 1, 0, 30), ("ref", 1, 32, 16, 64)]):
+            t = i * 10
+            lines.extend(log(mode, t, t + 10).splitlines())
+            row = [t, t + 10] + [0] * 512
+            row[34], row[35], row[36], row[410] = cycles, jobs, tasks, warps
+            rows.append(RECORD.pack(*row))
+        for detail in (True, False):
+            result = summarize(lines, io.BytesIO(b"".join(rows)), paired_baseline="ref",
+                               metrics=True, window_totals=detail)
+            metrics = result["paired_metrics"][0]["metrics"]
+            self.assertEqual(metrics["tasks_per_job"]["pairs"], 1)
+            self.assertEqual(metrics["tasks_per_job"]["median_pct"], -50)
+            self.assertEqual(metrics["compute_cycles_per_warp"]["pairs"], 1)
+            self.assertEqual(metrics["compute_cycles_per_warp"]["median_pct"], -25)
+            self.assertEqual(metrics["ITER_COMP_TASK_COMPLETED"]["pairs"], 2)
+
     def test_held_clocks_clip_intervals_and_require_coverage(self):
         rows = [[t, t + 1, 5, 9, t] for t in [0, 2, 6, 8, 14]]
         run = dict(start=1, end=11)
