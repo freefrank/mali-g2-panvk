@@ -1989,8 +1989,8 @@ bi_register_allocate(bi_context *ctx)
    ctx->info.tls_size = spill_count;
    bi_install_registers(ctx, l);
    if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
-       ctx->info.work_reg_count == BI_MAX_REGS && no_scratch &&
-       spill_count && spill_count <= 256 &&
+       !ctx->nir->info.internal && ctx->info.work_reg_count == BI_MAX_REGS &&
+       no_scratch && spill_count && spill_count <= 256 &&
        (pan_g2_spill() & (BITFIELD_BIT(2) | BITFIELD_BIT(4))) &&
        g2_keep_spills_in_registers(ctx, spill_count)) {
       const unsigned spills = ctx->spills, fills = ctx->fills;
