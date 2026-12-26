@@ -551,6 +551,16 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
 结果：先 `su` 把 `sgtotk/cN` 复制到 `/data/local/tmp/` 下的临时目录并 `chmod`，再 `adb pull`（计数器 JSON 很小），用完删掉临时目录；截图要裁掉右侧约 15% 再看，原图看完删掉。
 
+### TOTKDroid 监视堡实测
+
+2.72 §126 用 0.5.3-beta、系统调频。应用退出后，由应用 UID（本机 10252）为每轮新建 `files/bench519/{new,old}`，沿用应用的 SELinux 类别，分别放入 `libvulkan_panfrost.so` 和仅含 `frame_rate = unlocked` 的 `test.ini`。每轮从相同的 `save-out-base` 独立复制存档，保持默认 Mali 动态画质。脚本指定 `LARECOMP_UNLOCKED_FPS=60`、`PANVK_G2_FRAMEGEN=0`，不改常驻库。
+
+shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 `sh world519.sh new`、`sh world519.sh old`。[脚本](../device/world519.sh)自建对应子目录，按 PID 监视内存，约第 70 秒起采 SurfaceFlinger 的游戏 BLAST 层，约第 95 秒起用相对阶段目录的 `../bin/counter_timeline` 每 5 ms 采 50 秒。可在本轮子目录新建 `stop` 提前结束。
+
+应用 UID 从本轮 `game.log` 仅提取以 `[vk] t=`、`[matrix-scale]`、`[gpu-submissions]`、`[present-waits]` 开头的行，交给 shell 存为对应子目录的 `game`。平板上将 [world_summary.py](../analysis/world_summary.py) 与 `fsrun_summary.py` 放在一起，在有写权限的工作目录对每轮运行 `python3 -B world_summary.py "/data/local/tmp/mali-g2/stage519/$tag" --windows "$tag.windows" > "$tag.json"`（`tag=new` 或 `old`）。经 Resilio 只回传摘要和窗口，核对后清理本轮平板临时目录。
+
+取 GPU 采样起点后第 4–46 秒内完整的约 2 秒游戏窗，按单调时间戳近似对齐。每窗按样本中点合计 512 项计数，按游戏帧数归一。游戏帧率取帧号差除以时长，上屏帧率取去重后的实际显示间隔，`over25_ms` 和 `over50_ms` 是间隔个数。提交和等待日志按结束帧选窗、按帧数加权，覆盖帧数另列。频率和温度另取脚本第 100–140 秒。
+
 ### Eden（Switch 模拟器）
 
 - 脚本在 [../device/eden/](../device/eden/)，链的写法见 [chain424.sh](../device/chains/chain424.sh)。Eden 没有「所有文件访问」，驱动开关只能用属性。
