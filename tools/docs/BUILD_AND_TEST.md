@@ -1450,7 +1450,7 @@ PAN_G2_LATENCY="$mask" FSRUN_VS="$DIR/wide.vert.spv" FSRUN_VS_SHARED=1 FSRUN_ROB
 
 核对两档完整回读后，取消 `FSRUN_DUMP`，设 `FSRUN_PASSES=4`，每窗 7 帧，`--sessions 3 --pairs 12`。终版从 `N=6` 起才可能改变提示，§142 计时用的原型未设宽度门槛。
 
-**混合顶点属性（2.72 §133）。** 从仓库根目录生成合成顶点和 UBO，`VS` 分别指向本地 `c375/panvk-spv/0-39245cd5.spv`（四骨）和 `0-c6d2c1aa.spv`（单骨），SHA256 见[脚本](../fixtures/fsrun_skin.py)。每顶点 12 个浮点分量和 4 个无符号骨骼索引，共 64 字节。每个驱动、程序和模式分别指定 `DUMP`。
+**混合顶点属性（2.72 §133、§197）。** 从仓库根目录生成合成顶点和 UBO，`VS` 分别指向本地 `c375/panvk-spv/0-39245cd5.spv`（四骨）和 `0-c6d2c1aa.spv`（单骨），SHA256 见[脚本](../fixtures/fsrun_skin.py)。每顶点 12 个浮点分量和 4 个无符号骨骼索引，共 64 字节。每个驱动、程序和模式分别指定 `DUMP`。
 
 ```sh
 python3 tools/fixtures/fsrun_skin.py "$DIR"
@@ -1462,7 +1462,11 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
   vulkan_fsrun "$DRIVER" "$DIR/skin.frag.spv" 128 128 1 37
 ```
 
-用 `mode=0` 和 `2` 对照。exp529a 起两端默认 2，回退用 0，§129 旧库只用 0 和 1。与 llvmpipe 逐字节核对 65536 字节输出，再去掉 `FSRUN_DUMP` 计时。
+§133 用 `mode=0` 和 `2` 对照。exp529a 起两端默认 2，回退用 0，§129 旧库只用 0 和 1。与 llvmpipe 逐字节核对 65536 字节输出，再去掉 `FSRUN_DUMP` 计时。
+
+§197（exp566a）用 `mode=2` 和 `3` 对照。[地址测试](../analysis/check_cbuf_addr.c)已通过 216 项检查。执行 `python3 tools/fixtures/fsrun_skin.py "$DIR" --edges`，正常输入沿用 `mesh.bin` 和 `b5.bin`，边界输入将两者分别换成 `edge.bin` 和 `edge5.bin`，保持 `FSRUN_ROBUST=1`。两组输入、单骨和四骨、Linux 和 Android 两端、两种模式共 16 幅输出，均与 llvmpipe 逐字节一致。
+
+正常输入和视口外输入分别以 `--pairs 32 --sessions 8` 交错计时，每窗 8 帧，设 `FSRUN_PASSES=4`。视口外输入用 `clip.bin` 配原 `b5.bin`，将全部顶点移出视口，仅用于区分开销来源。正常输入未见一致收益，默认仍为 2。
 
 **派发录制与追踪回归（2.72 §116）。** CPU 计时用本地 `tools/work/tg/repeat510/repeat.py` 和专用 `repeatcpu`，仅录制命令，三进程轮换先后顺序，分别测 `FSRUN_INDIRECT=0` 和 1。验证追踪时另用正常提交的回放，按 `repeat510/itest.sh` 对直接派发、间接派发、动态渲染各跑两次。关闭时取消 `MESA_GPU_TRACES` 和 `MESA_GPU_TRACEFILE`，开启时设 `MESA_GPU_TRACES=print_csv`，用 `MESA_GPU_TRACEFILE` 指定各自的 CSV 绝对路径。核对开关两档的输出哈希，跨版本比较去掉时间戳后的 dispatch / render 事件载荷及各自出现次数。
 
