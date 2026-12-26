@@ -83,7 +83,43 @@ def exclusive_fragments(sets, fragments, freq, intervals):
             for jobs, t in ticks.most_common(8)]
 
 
-def counter_profile(gpu, shaders, freq, counters, fragments=None):
+def fragment_passes(gpu, layouts, fragments, frames, sets, freq, isolated):
+    """Combine identical pass signatures across positions, keeping query modes apart."""
+    groups = collections.defaultdict(list)
+    for idx, (seq, (_, count, shaders)) in fragments.items():
+        start, end = gpu["pprof"][idx][:2]
+        if idx not in layouts or shaders is None or not 0 < start <= end:
+            continue
+        draws = frames[seq]["fragment_draws"][idx % 32768]
+        queries = sum(bool(d.get("sample_id")) for d in draws)
+        tagged = sum("sample_id" in d for d in draws)
+        mode = ("untagged" if not tagged else "all" if queries == count else
+                "none" if not queries and tagged == count else "mixed")
+        groups[layouts[idx], shaders, mode].append((idx, seq, count))
+
+    rows = []
+    for (layout, shaders, mode), jobs in groups.items():
+        ticks = sum(sets.get(frozenset([i]), 0) for i, _, _ in jobs)
+        if not ticks:
+            continue
+        hits = len({seq for _, seq, _ in jobs})
+        row = dict(layout=layout, shaders=shaders, queries=mode,
+                   jobs=len(jobs), intervals=hits, draws=sum(n for _, _, n in jobs),
+                   mean_ms=round(ticks * 1000 / (freq * len(frames)), 4),
+                   ms_per_job=round(ticks * 1000 / (freq * len(jobs)), 4))
+        totals = collections.Counter()
+        for idx, _, _ in jobs:
+            totals.update(isolated.get(idx, {}))
+        if totals["samples"] >= 8:
+            row["isolated"] = dict(samples=totals["samples"], ms=round(totals["ns"] / 1e6, 3),
+                                   raster_quads=totals["FRAG_QUADS_RAST"],
+                                   early_kills=totals["FRAG_QUADS_EZS_KILL"],
+                                   late_tests=totals["FRAG_LZS_TEST"], late_kills=totals["FRAG_LZS_KILL"])
+        rows.append((ticks, row))
+    return [row for _, row in sorted(rows, key=lambda pair: -pair[0])[:12]]
+
+
+def counter_profile(gpu, shaders, freq, counters, fragments=None, isolated=None):
     """Attribute only complete, isolated samples on a shared nanosecond clock."""
     if freq != 1_000_000_000 or not counters or len(counters) % (514 * 8):
         return {"skipped": "unknown clock or counter layout"}
@@ -138,6 +174,12 @@ def counter_profile(gpu, shaders, freq, counters, fragments=None):
             x = groups[tuple(sorted(key for _, key in keys))]
             for name, index in FRAGMENT_COUNTERS.items():
                 x[name] += row[index]
+            if (isolated is not None and len(active) == 1 and row[COUNTERS["ITER_FRAG_ACTIVE"]]
+                    and not row[COUNTERS["ITER_COMP_ACTIVE"]] and not row[COUNTERS["TILER_ACTIVE"]]):
+                sample = isolated.setdefault(active[0][3], collections.Counter())
+                sample.update(samples=1, ns=b - a)
+                for name, index in FRAGMENT_COUNTERS.items():
+                    sample[name] += row[index]
         else:
             continue
         x.update(samples=1, ns=b - a, core=row[COUNTERS["EXEC_CORE_ACTIVE"]],
@@ -188,6 +230,7 @@ def analyze(text, pid=None, *, counters=None, profile=None):
     shaders = {}
     shapes = {}
     fragments = {}
+    layouts = {}
     frames = []
     current = None
     processes = set()
@@ -212,6 +255,10 @@ def analyze(text, pid=None, *, counters=None, profile=None):
             if idx in gpu[kind]:
                 raise ValueError(f"Repeated {kind} ID {idx}, split the log by process and capture")
             gpu[kind][idx] = list(map(int, words[-n:]))
+            if kind == "pprof" and profile is not None and len(words) == 16:
+                layout = " ".join(words[2:9])
+                if re.fullmatch(r"\d+x\d+ t\d+ rt\d+ z\d+ ld[0-9a-f]+ st[0-9a-f]+ f\d+", layout):
+                    layouts[idx] = layout
             if kind == "pprofcs":
                 shaders[idx] = words[2]
                 local = re.fullmatch(r"(\d+)x(\d+)x(\d+)", words[4])
@@ -365,8 +412,15 @@ def analyze(text, pid=None, *, counters=None, profile=None):
                 groups = exclusive_fragments(fragment_sets, fragments, freq, len(output))
                 if groups:
                     profile["exclusive_fragment_groups"] = groups
+            isolated = {}
             if counters is not None:
-                profile.update(counter_profile(gpu, shaders, freq, counters, fragments))
+                profile.update(counter_profile(gpu, shaders, freq, counters, fragments, isolated))
+                if "skipped" in profile or profile.get("activity_correlation", {}).get("ITER_FRAG_ACTIVE", 0) < 0.7:
+                    isolated.clear()
+            if layouts and fragment_sets:
+                passes = fragment_passes(gpu, layouts, fragments, output, fragment_sets, freq, isolated)
+                if passes:
+                    profile["fragment_passes"] = passes
     return output
 
 

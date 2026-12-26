@@ -451,6 +451,10 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    | `early_kill_per_raster_pct` | 早期剔除的 quad 占比，`FRAG_QUADS_EZS_KILL / FRAG_QUADS_RAST` |
    | `late_kill_per_test_pct` | 晚期测试的剔除比例，`FRAG_LZS_KILL / FRAG_LZS_TEST` |
 
+   `profile.fragment_passes`（2.72 §206）跨作业位置，按附件布局 `layout`、片元程序哈希集合 `shaders` 和查询状态 `queries` 合并，按单个片元作业独占 GPU 的累计时长列出前 12 组。每个作业中，所有绘制的 `sample_id` 均非零为 `all`，均有标记且全为 0 为 `none`，均无标记为 `untagged`，其余为 `mixed`。查询会改变绘制状态，开关两档的时长要分开比较。独占时段排除与其他已记录作业重叠的部分，仍可能含等待，不能当作可节省时间。`mean_ms` 用累计独占时长除以全部完整 present 区间数，`ms_per_job` 则除以该组全部命中作业数 `jobs`。`intervals` 仅表示命中过该组的区间数。
+
+   `isolated` 还要求计数器对齐通过、片元活动相关系数至少为 0.7，样本两端各扩 25 微秒后仍只由一个片元作业完整覆盖，且硬件片元活动非零、计算和 tiler 活动均为零。同组至少 8 个合格样本才列出采样时长 `ms`、光栅化 quad、早期剔除、晚期测试及剔除计数。Android 实测 16 个完整窗口，平板汇总与主机复算一致。
+
    平板摘要和上述 `read --counters` 还提供 `profile.exclusive_fragment_groups`（2.72 §170）。它沿用 `fragment_groups` 的分组方式，按 GPU 时间戳统计只有该组片元作业活跃的时段，排除与计算、tiler、其他 present 区间或无法归组的作业重叠的部分。按累计时长保留前 8 组，时长可能含等待。`intervals` 是该组出现独占时段的完整 present 区间数，`mean_ms` 用累计时长除以**全部完整区间数**，未出现该组的区间也计入分母。此项不要求 1 GHz，计数器对齐失败导致的 `skipped` 不影响它。若任一完整区间的 `missing_gpu` 非零，或整份日志没有符合条件的时段，则省略此项。
 
    `PANVK_G2_PASS_PROF=4` 时，`frames.json` 的每条 `fragment_draws` 记录增加 `sample_id` 和 `passed_samples`，前者对应日志中的 `sample=` 和 `coverage` 编号。编号 0 表示未分配计数器。未分配、缺少回读或片元起止时间戳无效时，`passed_samples` 为 `null`。只有 `passed_samples=0` 才表示实测零个通过样本。编号按录制分配，重复提交同一命令缓冲会累加到同一计数器。

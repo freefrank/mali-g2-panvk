@@ -21,12 +21,36 @@ def fragment(slot, start, end, shader="deadbeef"):
 
 
 class ComputeSummaryTests(unittest.TestCase):
+    def test_pass_signatures_survive_position_changes_and_separate_queries(self):
+        def job(slot, start, end, *, query=None, store=1):
+            text = fragment(slot, start, end).replace(
+                "rt1 d1 p1", f"rt1 z0 ld0 st{store:x} f84 d1 p1 w68")
+            if query is not None:
+                text = text.replace("ftex=3", f"ftex=3 sample={query}")
+            return text
+
+        log = (event(0, "pprof begin freq=1000") + event(1, "frame_boundary 1")
+               + job(4, 10, 20, query=0) + job(5, 15, 18, store=2)
+               + event(2, "frame_boundary 2") + job(6, 22, 24, query=9)
+               + job(7, 26, 34, query=0) + job(8, 35, 36, store=2)
+               + event(3, "frame_boundary 3") + record(8, 11, 13))
+        profile = {}
+        analyze(log, profile=profile)
+        none, measured, untagged = profile["fragment_passes"]
+        self.assertEqual((none["queries"], none["jobs"], none["intervals"]), ("none", 2, 2))
+        # Neither the other fragment nor the compute dispatch counts as isolated time.
+        self.assertEqual(none["mean_ms"], (10 - 3 - 2 + 8) / 2)
+        self.assertEqual((measured["queries"], measured["mean_ms"]), ("all", 1))
+        self.assertEqual((untagged["queries"], untagged["ms_per_job"]), ("untagged", 0.5))
+        self.assertNotEqual(untagged["layout"], none["layout"])
+        self.assertNotIn("isolated", none)
+
     def fragments(self, suffixes, extra="", *, raster=False):
         log = event(0, "pprof begin freq=1000000000") + event(1, "frame_boundary 1")
         for slot, suffix in enumerate(suffixes, 2):
             log += event(1, f"draw slot={slot} vs=01234567 bytes=128 {suffix}")
             log += event(1, f"pprofjob slot={slot} why=0 passes=1 draws=1")
-            log += f" pprof {32768+slot} 32x16 t256 rt1 d1 p1 1000000 2100000 0 0\n"
+            log += f" pprof {32768+slot} 32x16 t256 rt1 z1 ld0 st1 f84 d1 p1 w68 1000000 2100000 0 0\n"
         log += event(1, "dispatch_id 1 precomp=0") + record(1, 1, 900000)
         log += event(2, "frame_boundary 2") + extra
         counters = bytearray()
@@ -55,6 +79,14 @@ class ComputeSummaryTests(unittest.TestCase):
         self.assertIsNone(group["partial_quads_pct"])
         self.assertIsNone(group["early_kill_per_raster_pct"])
         self.assertIsNone(group["late_kill_per_test_pct"])
+        self.assertNotIn("fragment_passes", profile)
+
+    def test_isolated_pass_counters(self):
+        tag = "fs=deadbeef fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3"
+        _, profile = self.fragments([tag], raster=True)
+        row, = profile["fragment_passes"]
+        self.assertEqual(row["isolated"], dict(samples=9, ms=0.9, raster_quads=120,
+                                               early_kills=27, late_tests=72, late_kills=18))
 
     def test_fragment_ratios_pool_only_complete_samples(self):
         _, profile = self.fragments(["", ""], raster=True)
