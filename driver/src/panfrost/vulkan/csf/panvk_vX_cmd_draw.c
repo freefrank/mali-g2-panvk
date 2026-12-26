@@ -2619,9 +2619,16 @@ init_layer_fragment_state(const struct pan_fb_desc_info *info,
    struct pan_fb_crc_rt_info crc_info;
    const bool has_crc = GENX(pan_fb_get_crc_rt_info)(info, &crc_info);
    /* Not when others can write its memory (panvk_g2_alias_add()). */
-   const bool crc_read =
-      has_crc && !p_atomic_read(&pan_image_view_get_color_plane(store->rts[crc_info.rt].iview)
-                                    .image->props.crc_shared);
+   bool crc_read = false;
+   if (has_crc) {
+      const struct pan_image *img =
+         pan_image_view_get_color_plane(store->rts[crc_info.rt].iview).image;
+      const bool narrow_clear =
+         PAN_ARCH == 15 && drm_is_afbc(img->props.modifier) && load &&
+         pan_target_has_clear(&load->rts[crc_info.rt]) &&
+         (((fb->width_px - 1) & 15) < 4 || ((fb->height_px - 1) & 15) < 4);
+      crc_read = !narrow_clear && !p_atomic_read(&img->props.crc_shared);
+   }
    pan_pack(&fbd_data.flags0, FRAGMENT_FLAGS_0, cfg) {
       const bool force_clean_tile =
          ct.rts || ct.zs || ct.s || (has_crc && !g2_crc_intersect());
