@@ -10,9 +10,13 @@
  * Defaults sweep every layout and compare with separate and combined cases, twice.
  * ZS_TIMING=1 measures the second pass at 1280x736. Select one layout, compare and flag
  * combination without SSBO writes (their shader uses a fixed 64-pixel stride).
+ * ZS_REPEAT_PASS=1 adds a second identical LOAD pass without rebinding (flags 1 or 4224).
+ * Mode 2 first uses read-only depth, then read-only stencil (flags 4224). Timing covers both.
+ * ZS_RECORD_DRAWS=N times only recording N draws in the test pass, without submission.
  * The host predicts color, depth, stencil, occlusion, and per-pixel atomic results. Run with
  * PANVK_G2_ZS_EXP=0 and 1. Mode 2 is an unsafe negative control and should fail.
  */
+#define _POSIX_C_SOURCE 200809L
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <hardware/hwvulkan.h>
@@ -21,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include "zs_spv.h"
 
 static unsigned W = 64, H = 48;
@@ -152,6 +157,21 @@ main(int argc, char **argv)
        only_flags < -1 || only_flags > 8191 || iterations < 1 || iterations > 100 ||
        (only_flags >= 0 && (only_flags & 4096) && (only_flags & 76))) return 2;
    const int timing = getenv("ZS_TIMING") && !strcmp(getenv("ZS_TIMING"), "1");
+   const char *repeat = getenv("ZS_REPEAT_PASS");
+   const char *record = getenv("ZS_RECORD_DRAWS");
+   int repeat_pass = 0;
+   long draws = 0;
+   if (repeat) {
+      if (!strcmp(repeat, "1") && (only_flags == 1 || only_flags == 4224)) repeat_pass = 1;
+      else if (!strcmp(repeat, "2") && only_flags == 4224) repeat_pass = 2;
+      else return 2;
+   }
+   if (record) {
+      char *end;
+      draws = strtol(record, &end, 10);
+      if (*end || draws < 1 || draws > 65536 || timing || repeat_pass ||
+          only_layout < 0 || only_compare < 0 || only_flags < 0 || (only_flags & 32)) return 2;
+   }
    if (timing) {
       if (only_layout < 0 || only_compare < 0 || only_flags < 0 || (only_flags & 256)) return 2;
       W = 1280;
@@ -375,6 +395,7 @@ main(int argc, char **argv)
                continue;
             }
             VkPipeline test = pipeline(2 + depth_layout + ((flags & 256) ? 4 : 0), cmp, flags);
+            VkPipeline first = repeat_pass == 2 ? pipeline(2 + depth_layout, cmp, 1) : test;
             for (int iter = 0; iter < iterations; iter++) {
                struct params p = {(uint32_t)iter, ((flags & 2) != 0) | ((flags & CLAMP_FLAGS) ? 2u : 0u)};
                memset(mapped + hit_offset, 0, PIXELS * sizeof(uint32_t));
@@ -409,8 +430,27 @@ main(int argc, char **argv)
                rbi.renderPass = passes[1];
                if (timing) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 0);
                vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
-               vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, test);
+               vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, first);
                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptor, 0, NULL);
+               if (draws) {
+                  struct timespec start, stop;
+                  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &start)) return 1;
+                  for (long j = 0; j < draws; j++) vkCmdDraw(cmd, 3, 1, 0, 0);
+                  if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &stop)) return 1;
+                  vkCmdEndRenderPass(cmd);
+                  CHECK(vkEndCommandBuffer(cmd));
+                  long long ns = (stop.tv_sec - start.tv_sec) * 1000000000LL + stop.tv_nsec - start.tv_nsec;
+                  printf("ZS_RECORD iter=%d draws=%ld thread_ns=%lld\n", iter, draws, ns);
+                  continue;
+               }
+               if (repeat_pass) {
+                  vkCmdDraw(cmd, 3, 1, 0, 0);
+                  vkCmdEndRenderPass(cmd);
+                  vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                       0, 1, &barrier, 0, NULL, 0, NULL);
+                  vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                  if (first != test) vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, test);
+               }
                if (flags & 32)
                   vkCmdBeginQuery(cmd, query_pool, 0, enabled.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
                vkCmdDraw(cmd, 3, 1, 0, 0);
@@ -497,10 +537,12 @@ main(int argc, char **argv)
                failed += bad != 0;
                mismatches += bad;
             }
+            if (first != test) vkDestroyPipeline(device, first, NULL);
             vkDestroyPipeline(device, test, NULL);
          }
       }
    }
+   if (draws) return skipped ? 1 : 0;
    printf("ZS_RESULT dev=%s cases=%u failed=%u bad=%llu skipped=%u\n",
       props.deviceName, cases, failed, (unsigned long long)mismatches, skipped);
    return failed != 0;

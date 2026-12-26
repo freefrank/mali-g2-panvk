@@ -4219,6 +4219,10 @@ struct panvk_dcd_flags {
    uint8_t rt_written;
    uint8_t rt_read;
    bool fpk_kill;
+#if PAN_ARCH == 15
+   bool writes_zs;
+   uint8_t zs_inputs;
+#endif
 };
 
 static void
@@ -4238,6 +4242,13 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
    bool alpha_to_coverage = dyns->ms.alpha_to_coverage_enable;
    bool writes_z = writes_depth(cmdbuf);
    bool writes_s = writes_stencil(cmdbuf);
+   const bool reads_z = fs && z_attachment_read(fs, &dyns->ial);
+   const bool reads_s = fs && s_attachment_read(fs, &dyns->ial);
+#if PAN_ARCH == 15
+   out->writes_zs = writes_z || writes_s;
+   out->zs_inputs = (reads_z ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                    (reads_s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+#endif
    bool shader_modifies_coverage = false;
    uint8_t rt_mask = cmdbuf->state.gfx.render.bound_attachments &
                      MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS;
@@ -4271,8 +4282,7 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
          enum pan_earlyzs_zs_tilebuf_read zs_read =
             PAN_EARLYZS_ZS_TILEBUF_NOT_READ;
 
-         if (z_attachment_read(fs, &dyns->ial) ||
-             s_attachment_read(fs, &dyns->ial)) {
+         if (reads_z || reads_s) {
             if (writes_z || writes_s || PAN_ARCH != 10)
                zs_read = PAN_EARLYZS_ZS_TILEBUF_READ_NO_OPT;
             else
@@ -4545,8 +4555,8 @@ build_dcd_flags(struct panvk_cmd_buffer *cmdbuf,
       cfg.write_mask = out->rt_written;
 #if PAN_ARCH >= 11
       if (fs) {
-         cfg.no_shader_depth_read = !z_attachment_read(fs, &dyns->ial);
-         cfg.no_shader_stencil_read = !s_attachment_read(fs, &dyns->ial);
+         cfg.no_shader_depth_read = !reads_z;
+         cfg.no_shader_stencil_read = !reads_s;
       }
 #endif
 #if PAN_ARCH >= 13
@@ -4832,6 +4842,32 @@ g2_zs_log_draw(struct panvk_cmd_buffer *cmdbuf, const struct panvk_shader_varian
 }
 #endif
 
+#if PAN_ARCH == 15
+/* Beginning or splitting a pass dirties RENDER_STATE. Within it, shader,
+ * attachment mapping and depth/stencil test changes all rebuild the DCD. */
+static void
+g2_note_dcd_attachments(struct panvk_cmd_buffer *cmdbuf,
+                        const struct panvk_dcd_flags *flags)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   const struct vk_depth_stencil_state *ds = &cmdbuf->vk.dynamic_graphics_state.ds;
+   const bool z = has_depth_att(cmdbuf) && ds->depth.test_enable;
+   const bool s = has_stencil_att(cmdbuf) && ds->stencil.test_enable;
+
+   render->g2_rt_dirty |= flags->rt_written;
+   render->g2_rt_read |= flags->rt_read;
+   render->g2_zs_dirty |= flags->writes_zs;
+   render->g2_zs_used |= flags->zs_inputs | (z ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) |
+                         (s ? VK_IMAGE_ASPECT_STENCIL_BIT : 0);
+   render->g2_zs_read |=
+      flags->zs_inputs ||
+      (z && ds->depth.compare_op != VK_COMPARE_OP_ALWAYS &&
+       ds->depth.compare_op != VK_COMPARE_OP_NEVER) ||
+      (s && (ds->stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
+             ds->stencil.back.op.compare != VK_COMPARE_OP_ALWAYS));
+}
+#endif
+
 static void
 prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_shader_variant *fs,
@@ -4898,6 +4934,17 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
                      gfx_state_dirty(cmdbuf, RENDER_STATE);
 
 #if PAN_ARCH == 15
+   /* Neither of these requires a new DCD for every shader. */
+   const struct vk_dynamic_graphics_state *dyns = &cmdbuf->vk.dynamic_graphics_state;
+   uint8_t extra = dyns->rasterization_order_access &
+                   (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+   if (dyns->ds.depth.bounds_test.enable && has_depth_att(cmdbuf))
+      extra |= VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (unlikely(extra)) {
+      cmdbuf->state.gfx.render.g2_zs_used |= extra;
+      cmdbuf->state.gfx.render.g2_zs_read = true;
+   }
+
    if (fs && fs->info.fs.writes_depth &&
        (unlikely(panvk_g2_live_map != NULL) ||
         dyn_gfx_state_dirty(cmdbuf, RS_DEPTH_CLAMP_ENABLE) ||
@@ -4927,6 +4974,7 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
    build_dcd_flags(cmdbuf, fs, occlusion_mode, &dcd_flags, false);
 
 #if PAN_ARCH == 15
+   g2_note_dcd_attachments(cmdbuf, &dcd_flags);
    cmdbuf->state.gfx.fs.g2_dcd_unknown = false;
    enum g2_zs_guard_kind guard_kind = G2_ZS_GUARD_CONSERVATIVE;
    if (guard) {
@@ -5298,6 +5346,12 @@ g2_skip_unused_attachments(struct panvk_cmd_buffer *cmdbuf, struct g2_unused_att
          rtd[1] &= ~1u;
       }
    }
+
+   if (panvk_g2_diagnostics)
+      panvk_g2_trace("unused_applied layers=%u zsusemask=%u zsskipstore=%u zsskipload=%u "
+                     "rtnostore=%#x rtnopre=%#x",
+                     count, render->g2_zs_used, u.zs_nostore, u.zs_nopreload,
+                     u.rt_nostore, u.rt_nopreload);
 }
 #endif
 
@@ -5305,46 +5359,6 @@ static VkResult
 prepare_draw(struct panvk_cmd_buffer *cmdbuf,
              const struct panvk_draw_info *draw, uint64_t sample_addr)
 {
-#if PAN_ARCH == 15
-   {
-      struct panvk_rendering_state *zr = &cmdbuf->state.gfx.render;
-      const struct vk_dynamic_graphics_state *zdyns = &cmdbuf->vk.dynamic_graphics_state;
-      const struct panvk_shader_variant *zfs = panvk_shader_only_variant(get_fs(cmdbuf));
-
-      if (!zr->g2_zs_dirty && (writes_depth(cmdbuf) || writes_stencil(cmdbuf)))
-         zr->g2_zs_dirty = true;
-      if (!zr->g2_zs_read ||
-          (zr->g2_zs_used != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
-           zr->fb.store.zs.store && zr->fb.store.s.store)) {
-         const bool z_att = has_depth_att(cmdbuf), s_att = has_stencil_att(cmdbuf);
-         const VkCompareOp zcmp = zdyns->ds.depth.compare_op;
-         const bool z_test = z_att && zdyns->ds.depth.test_enable;
-         const bool s_test = s_att && zdyns->ds.stencil.test_enable;
-         const bool z_other =
-            (z_att && zdyns->ds.depth.bounds_test.enable) ||
-            (zdyns->rasterization_order_access & VK_IMAGE_ASPECT_DEPTH_BIT) ||
-            (zfs && z_attachment_read(zfs, &zdyns->ial));
-         const bool s_other =
-            (zdyns->rasterization_order_access & VK_IMAGE_ASPECT_STENCIL_BIT) ||
-            (zfs && s_attachment_read(zfs, &zdyns->ial));
-
-         if (z_test || z_other)
-            zr->g2_zs_used |= VK_IMAGE_ASPECT_DEPTH_BIT;
-         if (s_test || s_other)
-            zr->g2_zs_used |= VK_IMAGE_ASPECT_STENCIL_BIT;
-         if ((z_test && zcmp != VK_COMPARE_OP_ALWAYS && zcmp != VK_COMPARE_OP_NEVER) ||
-             (s_test && (zdyns->ds.stencil.front.op.compare != VK_COMPARE_OP_ALWAYS ||
-                         zdyns->ds.stencil.back.op.compare != VK_COMPARE_OP_ALWAYS)) ||
-             z_other || s_other)
-            zr->g2_zs_read = true;
-      }
-      if (zfs) {
-         zr->g2_rt_dirty |= color_attachment_written_mask(zfs, &zdyns->cal);
-         zr->g2_rt_read |= color_attachment_read_mask(
-            zfs, &zdyns->ial, zr->bound_attachments & MESA_VK_RP_ATTACHMENT_ANY_COLOR_BITS);
-      }
-   }
-#endif
    const struct panvk_shader_variant *vs = get_hw_vs(cmdbuf);
    const struct panvk_shader_variant *fs =
       panvk_shader_only_variant(get_fs(cmdbuf));
@@ -9710,6 +9724,11 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
 
    build_dcd_flags(cmdbuf, fs, cmdbuf->state.gfx.occlusion_query.mode,
                    &dcd_flags, false);
+#if PAN_ARCH == 15
+   /* g2_pm_draw() may have split the pass after CmdClearAttachments
+    * recorded the clear in the previous pass's attachment masks. */
+   g2_note_dcd_attachments(cmdbuf, &dcd_flags);
+#endif
 
    if (fixed_func_depth_write) {
       rs.depth_clamp_enable = true;

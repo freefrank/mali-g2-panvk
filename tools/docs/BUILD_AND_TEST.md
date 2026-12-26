@@ -644,6 +644,16 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
   ```
 
   对照组用 `PANVK_G2_UNUSED_ATT=3`，另将 192 分别换成 1（深度只读）、0（深度可写）、64（深度与模板都用）、4224（只做模板 EQUAL，保留原值）。4096 表示模板等于初始值 0x20 时通过，不能与 4、8、64 组合。计时模式要求指定单一布局、比较和 flags，因 SSBO 着色器行距固定为 64 像素，flags 不能含 256。在 1280×736 下用第二个 pass 前后的 `BOTTOM_OF_PIPE` 时间戳输出 `ZS_TIME` 的 `gpu_us`，仍逐像素核对。追踪中 `endpass` 的 `zsusemask` 表示使用情况，`zsskipstore`、`zsskipload` 分别表示拟跳过的写回和预载（深度 2、模板 4）。合并等后续处理会影响实际发出的命令，单看候选掩码不能确认已跳过。
+
+  §146 单测录制开销时关闭录制线程，每种 flags 跑 56 轮。每轮只测调用线程录制 2048 次 `vkCmdDraw` 的 CPU 时间（`ZS_RECORD thread_ns`），不提交、不回读。绘制数范围 1–65536，须指定单一布局、比较和 flags，不能带查询位 32，也不能与计时或重复 pass 模式混用。
+
+  ```sh
+  for flags in 1 4224 64; do
+    PANVK_G2_RECORD_THREAD=0 ZS_RECORD_DRAWS=2048 ./vulkan_zs "$DRIVER" 0 1 "$flags" 56
+  done
+  ```
+
+  验证合并时在上面的 `ZS_TIMING=1` 命令中加入 `ZS_REPEAT_PASS=1` 或 `2`，保持 `PANVK_G2_UNUSED_ATT=35`，分别测 `PANVK_G2_PASS_MERGE=0` 和 `1`。时间戳隔开准备段，覆盖两个 LOAD pass。模式 1 用 flags 1 或 4224，第二遍沿用绑定。模式 2 只接受 4224，先只读深度，再切管线只读模板。两端实测关合并时有两条 `unused_applied`，开合并时有一条。合并后模式 1 跳过未使用的一面，模式 2 两面都要预载。`unused_applied` 在重写描述符后记录，不能据此推算物理带宽。
 - 单个 shader：`vulkan_fsrun <驱动> <spv> <宽> <高> <帧数> [格式]`，`FSRUN_PASSES`、`FSRUN_DUMP` 等见源码开头。数值检查的例子：`fixtures/fsrun_logexp.frag` 加 `fsrun_logexp.py`。原厂驱动不要跑用到 set 1 资源的 TOTK shader（GPU 缺页）。
 - **复用进程做配对测试（2.72 §90）**。在 POSIX 环境用 [fsrun_pair.py](../analysis/fsrun_pair.py) 分别启动 `old.so` 和 `new.so`。先启动 `counter_timeline`，让 `perf.bin` 覆盖所有计时窗口，采样结束后再汇总。片元示例用 §88 的 `p3-15.spv`。
 
