@@ -825,7 +825,7 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
   vulkan_fsrun "$DRIVER" "$DIR/skin.frag.spv" 128 128 1 37
 ```
 
-用 `mode=0` 和 `2` 对照新库，§129 旧库仅用 0 和 1。与 llvmpipe 逐字节核对 65536 字节输出，再去掉 `FSRUN_DUMP` 计时。
+用 `mode=0` 和 `2` 对照。exp529a 起两端默认 2，回退用 0，§129 旧库只用 0 和 1。与 llvmpipe 逐字节核对 65536 字节输出，再去掉 `FSRUN_DUMP` 计时。
 
 **派发录制与追踪回归（2.72 §116）。** CPU 计时用本地 `tools/work/tg/repeat510/repeat.py` 和专用 `repeatcpu`，仅录制命令，三进程轮换先后顺序，分别测 `FSRUN_INDIRECT=0` 和 1。验证追踪时另用正常提交的回放，按 `repeat510/itest.sh` 对直接派发、间接派发、动态渲染各跑两次。关闭时取消 `MESA_GPU_TRACES` 和 `MESA_GPU_TRACEFILE`，开启时设 `MESA_GPU_TRACES=print_csv`，用 `MESA_GPU_TRACEFILE` 指定各自的 CSV 绝对路径。核对开关两档的输出哈希，跨版本比较去掉时间戳后的 dispatch / render 事件载荷及各自出现次数。
 
