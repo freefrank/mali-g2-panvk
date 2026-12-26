@@ -3266,7 +3266,15 @@ bifrost_make_unified_idvs_shader(nir_shader *nir)
 static void
 bifrost_handle_unified_idvs_shader(nir_shader *nir, unsigned arch)
 {
-   NIR_PASS(_, nir, bifrost_make_unified_idvs_shader);
+   if (arch == 15 && (pan_g2_latency() & BITFIELD_BIT(19)) &&
+       !nir->info.internal && nir->info.outputs_written == VARYING_BIT_POS &&
+       !nir->info.per_view_outputs && !nir->info.writes_memory &&
+       !nir->info.uses_memory_barrier && !nir->xfb_info) {
+      NIR_PASS(_, nir, nir_inline_sysval, nir_intrinsic_load_shader_output_pan,
+               VA_SHADER_OUTPUT_POSITION_BIT);
+   } else {
+      NIR_PASS(_, nir, bifrost_make_unified_idvs_shader);
+   }
 
    /* Clean up from specializing inside the previous pass. */
    bool progress = true;
