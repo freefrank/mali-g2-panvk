@@ -636,6 +636,18 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 - 带 storage 用途的压缩目标：`vulkan_afbcsto <驱动.so> [种子]`（`tools/afbcsto-build.sh`），每一步对这样的图像和禁止压缩的图像各做一遍，读回来必须一样。开关要一起扫：`PANVK_G2_AFBC_STORAGE=0` 应为 0；`=1` 必须有错，证明图像真的压缩了；`=2`、`=3` 应为 0，`PANVK_G2_RECORD_THREAD` 设成 1、2 也一样（exp409 起），日志里要有 `no longer compressed`，其中也要有 `(in a render pass)` 的。`=3` 会记住转换过的尺寸和格式，每种只转换一次，所以查转换要用 `=2`。
 - 随机同步测试 `vulkan_syncfuzz <驱动.so> <起始种子> <程序数> [每个程序的条目数]`（`tools/syncfuzz-build.sh`）：随机程序加一个按 Vulkan 规范写的模型，出错的程序自动缩短并打印，`SYNCFUZZ_SAVE=<目录>` 存成 `<种子>.prog`，把种子写成 `@<文件>` 就反复重跑它。`SYNCFUZZ_SECONDARY`、`SYNCFUZZ_RESET`、`SYNCFUZZ_REPEAT`、`SYNCFUZZ_DEPTH` 分别加上 secondary 命令缓冲、GPU 重置事件、重复使用旧值、深度附件（D24S8、D32F，写入、按相等测试、清除、采样、拷贝）连同纯深度 pass 和两个颜色目标，`SYNCFUZZ_AREA` 让一部分 pass 只渲染一小块（`fzn.sh` 的 `more` 几档开前三个，`depth` 几档开深度；exp364 及更早的驱动不要开 `RESET`，会 GPU 重置）。其他开关见源码开头。改了屏障、等待、合并、清除或地址追踪之后都要跑：[fzn.sh](../device/chains/fzn.sh)（`T=<标签> S=<起始种子> N=<每种设置的程序数> sh fzn.sh`，输出 `sgtotk/fz/<标签>.txt`，约每秒 30 个程序，`N=3000` 约 35 分钟）跑 19 种设置，全部要 `bad=0`；后面是负对照，应当出错的有哪些见 2.70 §49。换一个没用过的起始种子才有新程序。只跑一批用 [fz.sh](../device/chains/fz.sh)，它把正在试的开关都固定住，不受属性影响。原厂驱动可以直接跑（`/vendor/lib64/hw/vulkan.mali.so`），用来判断是模型错还是驱动错；但加了 `SYNCFUZZ_SECONDARY=3` 时原厂自己 600 个程序也错 9 个（屏障链经过没有工作的阶段，例如 CS→VS 再 VS→ALL），这时原厂出错不能说明模型错。它测不出漏掉的缓存失效，`vulkan_vtdep` 仍要跑。
 - 屏障和地址追踪（`PANVK_G2_VT_TRACK`、`BARRIER_*`）：[chain390.sh](../device/chains/chain390.sh) `<标签> "<值>..."` 跑 `vulkan_vtdep`（`tools/vtdep-build.sh`），每个值单跑一次、8 个进程同时跑一次；`<值>/1`、`<值>/2` 把每帧切成更多命令缓冲。全部要 0 错，负对照 `skip6` 必须出错。`VTDEP_PUSH=1` 改用 push 描述符绑定（Eden 的绑法）。`VTDEP_EVENT=5` / `6` 用源和目的都是全部阶段的 SetEvent + WaitEvents 代替屏障（Eden `WaitForIdle` 的做法，新旧两种接口）。`mrg-full` 先用六组不相干的拷贝和 pass 把令牌占满，再改写前一个 pass 还在读的内存。编译要在装了 NDK 的 WSL 发行版 `Ubuntu-26.04` 里跑；编完 `tools/vtdep_spv.h` 只是重新生成，不用提交。写入方有计算、片元、拷贝、经图像的拷贝和 `vkCmdFillBuffer`（fill 只配读第 8 个字的读取方）（2.70 §47、§48）。
+- **计算写图后的直接和间接采样（2.72 §156）**。将 `VTDEP` 和 `DRIVER` 分别设为同平台的 [vulkan_vtdep](../vulkan_vtdep.c) 可执行文件和驱动库路径。`VTDEP_ONLY=75` 单跑 `mrg-cinv`，每帧 32 步，每步直接派发两次写图，每次写完都采样。`VTDEP_CINV_INDIRECT=0` 直接派发采样，`1` 从参数缓冲区间接派发，`2` 在间接派发时每隔一步把第二次采样的 X、Y 或 Z 工作组数设为零，结果应保留第一次采样的值。不设该变量时直接派发采样，不输出逐帧计时。
+
+  ```sh
+  for mode in 0 1 2; do
+    VTDEP_ONLY=75 VTDEP_CINV_INDIRECT="$mode" "$VTDEP" "$DRIVER" 3 20000 0 || exit 1
+  done
+  ```
+
+  三帧校验每档应有 `mrg-cinv bad=0/96` 和 `VTDEP_RESULT bad=0`。宿主三档均为零错，故意改错间接参数偏移的负对照检出 48/96 步错误。
+
+  `VTDEP_CINV` 行的 `submit_wait_us` 用 `CLOCK_MONOTONIC_RAW` 从本帧首次 `vkQueueSubmit` 前计到 `vkWaitForFences` 返回，含绘制和回读拷贝，不含命令录制和 CPU 校验。`samples=64` 是录入的采样命令数，模式 2 只有 48 次非空。测性能时增加帧数，固定迭代数和命令缓冲切分方式，按相同模式和频率比较帧耗时中位数。
+
 - 提交顺序和 multiview：`vulkan_order <驱动> [order|view|all|lost] [次数]`（`tools/order-build.sh`），结尾要是 `ORDER_RESULT PASS`。改动提交、fence 或顶点输入寄存器后跑；`lost` 要带 `PANVK_G2_DIAGNOSTICS=1 KBASE_CSF_TEST_LOST=20`（2.69 §137）。
 - 屏障和写回相关的开关：在 8 个进程的负载下跑 `vulkan_unatt` 各模式，单跑回归看不出问题。
 - **分平面深度和模板（2.72 §145）**。在仓库根目录用 `sh tools/zs-build.sh` 生成 `tools/build/bin/vulkan_zs`。设备端运行 `./vulkan_zs "$DRIVER" -1 -1 -1 2`，默认 64×48，遍历 4 种布局、8 种比较、29 组 flags，各跑两次。新增 192（关闭深度测试，通过时递增模板）和 194（另加 discard）。实机 `PANVK_G2_PASS_MERGE=0/1` 与 `PANVK_G2_UNUSED_ATT=3/35` 四种组合各 1856 例零错误。

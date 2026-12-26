@@ -72,6 +72,9 @@
  * Each frame is cut into 4 command buffers, half of the cuts between a write and its read. The last
  * argument 1 cuts at every such place, 2 also submits each command buffer on its own, with no wait
  * in between.
+ * VTDEP_ONLY=75 VTDEP_CINV_INDIRECT=0|1|2 runs cinv with direct sampling, indirect sampling,
+ *   or indirect sampling with every other second read disabled by a zero group count.
+ *   Setting VTDEP_CINV_INDIRECT also prints submit-to-fence times for each cinv frame.
  * VTDEP_PUSH=1 in the environment binds the descriptors with vkCmdPushDescriptorSetKHR instead of a set, and
  * pushes them again before every draw and dispatch (Eden binds everything this way).
  * VTDEP_COPYBAR=1: in the dvs cases and in fs, vb, ringvb, ringfs and full of mrg, the barrier before a copy goes
@@ -98,6 +101,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "vtdep_spv.h"
@@ -125,7 +129,7 @@
    F(vkCmdEndRenderPass) F(vkCmdBindPipeline) F(vkCmdPushConstants) F(vkCmdDraw) \
    F(vkCmdDrawIndexed) F(vkCmdDrawIndirect) F(vkCmdBindVertexBuffers) F(vkCmdBindIndexBuffer) \
    F(vkCmdSetScissor) F(vkCmdSetViewport) F(vkCmdCopyImageToBuffer) F(vkCmdBindDescriptorSets) \
-   F(vkCmdDispatch) F(vkCreateQueryPool) F(vkCmdResetQueryPool) F(vkCmdCopyQueryPoolResults) F(vkCreateSampler) F(vkCmdCopyBufferToImage) F(vkCmdCopyImage) F(vkCreateFence) F(vkResetFences) F(vkWaitForFences) F(vkQueueSubmit) \
+   F(vkCmdDispatch) F(vkCmdDispatchIndirect) F(vkCreateQueryPool) F(vkCmdResetQueryPool) F(vkCmdCopyQueryPoolResults) F(vkCreateSampler) F(vkCmdCopyBufferToImage) F(vkCmdCopyImage) F(vkCreateFence) F(vkResetFences) F(vkWaitForFences) F(vkQueueSubmit) \
    F(vkGetBufferDeviceAddress) F(vkCreateEvent) F(vkCmdSetEvent) F(vkCmdWaitEvents) F(vkResetEvent)
 #define F(n) static PFN_##n n;
 DEVICE_FUNCS(F)
@@ -390,6 +394,17 @@ enum { R_VB, R_IB, R_IND, R_VSUBO, R_VSSSBO, R_FSUBO, R_BDA, R_BDAU, R_COUNT };
 static const char *wname[] = {"comp", "frag", "copy", "ximg", "fill"};
 static const char *rname[] = {"vb", "ib", "ind", "vsubo", "vsssbo", "fsubo", "bda", "bdau"};
 
+static uint64_t
+now_ns(void)
+{
+   struct timespec ts;
+   if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts)) {
+      perror("clock_gettime");
+      exit(1);
+   }
+   return (uint64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -407,6 +422,12 @@ main(int argc, char **argv)
    const int evmode = event_env ? atoi(event_env) : 0;
    const char *copybar_env = getenv("VTDEP_COPYBAR");
    const int copybar_on = copybar_env && atoi(copybar_env);
+   const char *cinv_env = getenv("VTDEP_CINV_INDIRECT");
+   if (cinv_env && (cinv_env[0] < '0' || cinv_env[0] > '2' || cinv_env[1])) {
+      fprintf(stderr, "VTDEP_CINV_INDIRECT must be 0, 1 or 2\n");
+      return 2;
+   }
+   const int cinv_mode = cinv_env ? cinv_env[0] - '0' : 0;
 
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    if (!library) { fprintf(stderr, "%s\n", dlerror()); return 1; }
@@ -652,6 +673,11 @@ main(int argc, char **argv)
          continue;
       const int mrg = c >= dvs0 + 2, dvs = c >= dvs0 && !mrg;
       const uint32_t mk = mrg ? c - (dvs0 + 2) : 0;
+      const int time_cinv = mrg && mk == M_CINV && cinv_env;
+      VkBuffer indirect = VK_NULL_HANDLE;
+      VkDispatchIndirectCommand *args = NULL;
+      if (time_cinv && cinv_mode)
+         indirect = buffer(2 * STEPS * sizeof(*args), VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, (void **)&args);
       const int img = c >= W_COUNT * R_COUNT + 4 && !dvs && !mrg, through = c == W_COUNT * R_COUNT + 3;
       const uint32_t wr = dvs || mrg ? W_COPY : img ? c - (W_COUNT * R_COUNT + 4) : through ? W_FRAG : c / R_COUNT;
       const uint32_t rd = dvs ? (c == dvs0 ? R_VSUBO : R_VB) : mrg ? (mk >= M_CP ? mk - M_CP : mk == M_VB || mk == M_RINGVB ? R_VB : mk == M_VSLATE || mk == M_VCV ? R_VSSSBO : R_FSUBO) : c % R_COUNT;
@@ -937,15 +963,30 @@ main(int argc, char **argv)
             }
             if (mrg && mk == M_CINV) {
                const VkPipelineStageFlags cs = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+               const uint32_t poison = cinv_mode == 2 ? v ^ 0x80000000u : 0xdead;
 
                pc.step = 0;
                for (uint32_t i = 0; i < 2; i++) {
-                  PUSH(i ? v : 0xdead);
+                  PUSH(i ? v : poison);
                   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c_tex);
                   vkCmdDispatch(cmd, 1, 1, 1);
                   stage_barrier(cmd, cs, VK_ACCESS_SHADER_WRITE_BIT, cs);
                   vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c_from_tex);
-                  vkCmdDispatch(cmd, 1, 1, 1);
+                  if (args) {
+                     const uint32_t idx = 2 * k + i;
+                     args[idx] = (VkDispatchIndirectCommand){1, 1, 1};
+                     if (cinv_mode == 2 && i && ((k + f) & 1)) {
+                        switch ((k + f) % 3) {
+                        case 0: args[idx].x = 0; break;
+                        case 1: args[idx].y = 0; break;
+                        case 2: args[idx].z = 0; break;
+                        }
+                        expect[k] = poison;
+                     }
+                     vkCmdDispatchIndirect(cmd, indirect, idx * sizeof(*args));
+                  } else {
+                     vkCmdDispatch(cmd, 1, 1, 1);
+                  }
                   stage_barrier(cmd, cs, VK_ACCESS_SHADER_WRITE_BIT, cs);
                }
                barrier(cmd);
@@ -1300,6 +1341,7 @@ main(int argc, char **argv)
          VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = cur + 1,
             .pCommandBuffers = cmds};
          CHECK(vkResetFences(device, 1, &fence));
+         const uint64_t submit_start = time_cinv ? now_ns() : 0;
          for (uint32_t i = 0; many == 2 && i < cur; i++) {
             si.commandBufferCount = 1;
             CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
@@ -1307,6 +1349,9 @@ main(int argc, char **argv)
          }
          CHECK(vkQueueSubmit(queue, 1, &si, fence));
          CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, 20ull * 1000 * 1000 * 1000));
+         if (time_cinv)
+            printf("VTDEP_CINV frame=%u mode=%d samples=%u submit_wait_us=%.3f\n",
+                   f, cinv_mode, 2 * STEPS, (now_ns() - submit_start) / 1000.0);
          for (uint32_t k = 0; ((evmode && evmode != 3) || (mrg && mk == M_EVFLUSH)) && k < STEPS; k++)
             CHECK(vkResetEvent(device, evs[k]));
          if (chain) {
