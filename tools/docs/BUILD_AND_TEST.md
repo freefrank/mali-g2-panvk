@@ -242,11 +242,11 @@ run_draw_case draws over 64 64 1 256 181
 run_draw_case control off 1280 720 6 1 181
 ```
 
-将 [draw_measure.py](../translation/draw_measure.py) 和 [measure.py](../translation/measure.py) 放在一起，可在平板上直接复算完整的正反序用例。例 `python3 -B draw_measure.py read wine/layers --require-vkd3d`。每个指标依次列出正序、反序的微秒值。`elapsed_mean` 是整轮墙钟除以批数，其他指标取逐批中位数。小图只有正序，单独核对日志。
+将 [draw_measure.py](../translation/draw_measure.py) 和 [measure.py](../translation/measure.py) 放在一起，可在平板上直接复算完整的正反序用例。例 `python3 -B draw_measure.py read wine/layers --require-vkd3d`。每个指标依次列出正序、反序的微秒值。`elapsed_mean` 是整轮墙钟除以批数，`record_submit`、`wait`、`gpu` 和 `batch` 取逐批中位数。小图只有正序，单独核对日志。
 
 也可以让脚本直接启动两轮测试。沿用上面的环境和空闲的输出路径，在来宾中运行 `python3 -B draw_measure.py wine wine-auto --bin win --prefix "$PWD/proton11/proton runinprefix" --draw over 1280 720 6 1 181 --require-vkd3d`。应用侧把目标换成 `linux-arm64`，用 linuxfs 的 Python，前缀换成 `"$L/ld-linux-aarch64.so.1 --library-path $PWD/win:$L"`。仅在测试程序结束且校验通过后读取输出。
 
-[参数](../translation/draw.h)依次为混合模式、宽、高、每次绘制的全屏三角形层数、每批绘制次数和测量批数。每批清空一个 RGBA8 目标，片元 alpha 恒为 1。`over` 用预乘混合，`off` 关闭混合作阴性对照。固定预热 3 批，每次只允许一批在途，不支持 `--inflight`。整轮计时后回读一次，逐像素核对 RGBA 为 `(x & 255, y & 255, layers, 255)`。核对同一负载的 `verified pixels=… hash=…`、同一环境的 `adapter` 和 DX12 日志中的 vkd3d-proton 构建。只在小图校验的 `.trace` 中查 `alpha_one rt=`，正式计时关闭诊断。
+[参数](../translation/draw.h)依次为混合模式、宽、高、每次绘制的全屏三角形层数、每批绘制次数和测量批数。每批清空一个 RGBA8 目标，片元 alpha 恒为 1。`over` 用预乘混合，`off` 关闭混合作阴性对照。默认一批在途，预热 3 批。整轮计时后回读各槽最终图像，逐像素核对 RGBA 为 `(x & 255, y & 255, layers, 255)`。核对同一负载的 `verified pixels=… hash=…`、同一环境的 `adapter` 和 DX12 日志中的 vkd3d-proton 构建。只在小图校验的 `.trace` 中查 `alpha_one rt=`，正式计时关闭诊断。
 
 标准输出的 `ns 序号 录制 提交 等待 GPU` 每批一行，序号从 0 开始。另有整轮进程 CPU 核时 `process_ns`、调用线程核时 `caller_ns` 和墙钟 `elapsed_ns`，时间均为纳秒。GPU 时间与 CPU 计时可能重叠，进程核时不含外部服务。离屏结果不含呈现，不能直接换算游戏帧率或把两条路径的全部差值归给转译层。
 
@@ -255,6 +255,10 @@ run_draw_case control off 1280 720 6 1 181
 在上述 `draw_measure.py` 启动命令末尾加 `--batch-split`，固定 `PANVK_G2_ALPHA_ONE=1`，正反序切换 `PANVK_G2_BATCH_SPLIT=0/1`。省略该参数时仍测透明度开关，提交合并关闭。新目录的 `draw_mode.json` 保存对照和诊断模式，`read` 自动读取；旧结果按当时的环境手动补参数。
 
 单独诊断 DX12 绘制时给脚本加 `--wait-diag`（直接运行客户端时设 `DX_BENCH_WAIT_DIAG=1`）。脚本逐批按序号核对标准错误的 `draw_wait` 与标准输出的 `ns`，`execute_ns + signal_ns` 对应提交，`wait_ns` 对应等待。正式计时关闭诊断。
+
+**离屏绘制多批在途（2.72 §191）。** 在上述 `draw_measure.py` 启动命令末尾加 `--inflight 3`，可与 `--no-timestamps`、`--wait-diag` 合用。直接调用绘制程序用 `--inflight=3`。每个深度 N（1–4）另建目录。测量批数须至少为 N，预热 `max(3, N)` 批。每槽独立渲染，多批输出头带 `inflight=N`，按槽号从 0 起逐行检查 `verified pixels=… hash=… slot=…`，各槽哈希须一致。N 为 1 时沿用旧格式。`read` 自动识别深度，也可加 `--inflight 3` 核对。
+
+预热和测量分别填充、排空。多批时前 N−1 批不等待，`fill_submit` 是这几批录制与提交的总耗时。随后每批提交后等待最早一槽，末批等待全部在途工作，`drain_wait` 仅计末批等待。`steady_mean` 是剔除填充和末批后录制、提交、等待之和的逐批均值，无剩余批次时为 `null`。比较整轮吞吐用包含填充和排空的 `elapsed_mean`。CPU 等待计入发起等待的批次，GPU 时间在槽完成后按原提交序号回填，不能将同一行的两者相加。
 
 **拆分 DX12 计算提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
 
