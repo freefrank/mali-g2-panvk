@@ -768,6 +768,9 @@ poly_capture_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
       gfx_state_set_dirty(cmdbuf, VS_PUSH_UNIFORMS);
    }
 
+#if PAN_ARCH == 15
+   prepare_vi(cmdbuf);
+#endif
    if (prepare_descs(cmdbuf, &draw) == VK_SUCCESS) {
       cmdbuf->state.gfx.poly.capture = true;
       panvk_poly_run(cmdbuf, &draw, panvk_shader_only_variant(get_fs(cmdbuf)));

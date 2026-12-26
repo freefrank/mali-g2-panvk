@@ -1260,20 +1260,13 @@ vs_attribs_read(const struct panvk_cmd_buffer *cmdbuf)
 
 #if PAN_ARCH == 15
 static uint32_t
-g2_used_vbs(const struct panvk_cmd_buffer *cmdbuf, uint32_t attribs_read)
+g2_used_vbs(const struct panvk_cmd_buffer *cmdbuf)
 {
-   const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
    if (unlikely(cmdbuf->state.gfx.poly.last || cmdbuf->state.gfx.gs.shader ||
                 panvk_shader_xfb_variant(cmdbuf->state.gfx.vs.shader)))
       return UINT32_MAX;
 
-   uint32_t mask = 0;
-   u_foreach_bit(i, vi->attributes_valid & attribs_read) {
-      const uint32_t binding = vi->attributes[i].binding;
-      if (binding < MAX_VBS)
-         mask |= BITFIELD_BIT(binding);
-   }
-   return mask;
+   return cmdbuf->state.gfx.vi.used_vbs;
 }
 #endif
 
@@ -1293,13 +1286,19 @@ prepare_vi(struct panvk_cmd_buffer *cmdbuf)
    const struct vk_vertex_input_state *vi = dyns->vi;
 
    uint32_t attribs = vi->attributes_valid;
-   if (PAN_ARCH == 15)
-      attribs &= vs_attribs_read(cmdbuf);
+#if PAN_ARCH == 15
+   cmdbuf->state.gfx.vi.attribs_read = vs_attribs_read(cmdbuf);
+   attribs &= cmdbuf->state.gfx.vi.attribs_read;
+   uint32_t used_vbs = 0;
+#endif
 
    cmdbuf->state.gfx.vi.attribs_changing_on_base_instance = 0;
    u_foreach_bit(i, attribs) {
-      if (PAN_ARCH == 15 && vi->attributes[i].binding >= MAX_VBS)
+#if PAN_ARCH == 15
+      if (vi->attributes[i].binding >= MAX_VBS)
          continue;
+      used_vbs |= BITFIELD_BIT(vi->attributes[i].binding);
+#endif
       const struct vk_vertex_binding_state *binding =
          &vi->bindings[vi->attributes[i].binding];
       const uint32_t stride =
@@ -1310,6 +1309,9 @@ prepare_vi(struct panvk_cmd_buffer *cmdbuf)
             BITFIELD_BIT(i);
       }
    }
+#if PAN_ARCH == 15
+   cmdbuf->state.gfx.vi.used_vbs = used_vbs;
+#endif
 }
 
 static void
@@ -1392,11 +1394,12 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 {
    /* The table has room for every attribute; those the shader does not read are left alone.
     * VERT_BIT_GENERIC_ALL stops at location 15 and is no use here. */
-   const uint32_t attribs_read = vs_attribs_read(cmdbuf);
-
 #if PAN_ARCH == 15
+   const uint32_t attribs_read = cmdbuf->state.gfx.vi.attribs_read;
    if (g2_reuse_vs_sampler(cmdbuf, repeat_count, attribs_read))
       return VK_SUCCESS;
+#else
+   const uint32_t attribs_read = vs_attribs_read(cmdbuf);
 #endif
 
    const struct panvk_shader_desc_info *vs_desc_info =
@@ -1408,7 +1411,7 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    uint32_t vb_mask = UINT32_MAX;
 #if PAN_ARCH == 15
-   vb_mask = g2_used_vbs(cmdbuf, attribs_read);
+   vb_mask = g2_used_vbs(cmdbuf);
 #endif
    if (vb_mask == UINT32_MAX) {
       uint32_t count = 0;
@@ -1521,7 +1524,9 @@ static VkResult
 prepare_vs_desc(struct panvk_cmd_buffer *cmdbuf,
                 const struct panvk_draw_info *draw)
 {
+#if PAN_ARCH != 15
    prepare_vi(cmdbuf);
+#endif
 
    if (!vs_desc_dirty(cmdbuf))
       return VK_SUCCESS;
@@ -6425,9 +6430,9 @@ g2_draw_mem_fill(struct g2_draw_mem *d, struct panvk_cmd_buffer *cmdbuf,
    const struct vk_vertex_input_state *vi = cmdbuf->vk.dynamic_graphics_state.vi;
    uint32_t bindings = vi->bindings_valid;
    if (bindings & (bindings - 1)) {
-      const uint32_t read = vs_attribs_read(cmdbuf);
+      const uint32_t read = cmdbuf->state.gfx.vi.attribs_read;
       if (vi->attributes_valid & ~read)
-         bindings &= g2_used_vbs(cmdbuf, read);
+         bindings &= g2_used_vbs(cmdbuf);
    }
    u_foreach_bit(i, bindings) {
       if (i >= cmdbuf->state.gfx.vb.count)
@@ -7184,6 +7189,7 @@ panvk_cmd_draw_one(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_info draw)
 
       const unsigned track = panvk_per_arch(g2_vt_track)();
       const unsigned async_flags = panvk_per_arch(g2_vt_async)();
+      prepare_vi(cmdbuf);
       const uint32_t track_need =
          track ? g2_track_draw(cmdbuf, &draw, vs, get_fs(cmdbuf), track, async_flags) : 0;
       const bool track_wait = track_need != 0;
@@ -9773,6 +9779,7 @@ panvk_per_arch(cmd_draw_fullscreen)(struct vk_command_buffer *cmd,
       const struct panvk_shader *track_fs = fs ? cmdbuf->state.gfx.fs.shader : NULL;
       struct g2_draw_mem d;
 
+      prepare_vi(cmdbuf);
       g2_draw_mem_fill(&d, cmdbuf, &draw, track_fs);
       /* The command stream reads the predicate and the uniforms promoted for the shader. */
       if (cmdbuf->state.g2_lazy.mask[PANVK_SUBQUEUE_VERTEX_TILER] &&

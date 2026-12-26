@@ -358,6 +358,10 @@ struct panvk_cmd_graphics_state {
    struct {
       uint32_t base_instance;
       uint32_t attribs_changing_on_base_instance;
+#if PAN_ARCH == 15
+      uint32_t attribs_read;
+      uint32_t used_vbs;
+#endif
    } vi;
 #endif
 
