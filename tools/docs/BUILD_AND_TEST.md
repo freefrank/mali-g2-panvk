@@ -380,10 +380,11 @@ QEMU=/root/gfxr438/qemu/root/usr/bin/qemu-aarch64 python3 -B tools/translation/r
 - **抬内存频率**：root 跑 [memclk.sh](../device/memclk.sh) `[DDR] [L3]`，会话在时不让 DDR 和 L3 降频，会话结束或 `memclk.sh stop` 后还原。`gpufreq_top` 显示的 238 MHz 只是标称值，不用管。
 - **帧率只看上屏时刻**。用 `dumpsys SurfaceFlinger --latency` 取 `droiddeck_wayland_game` 那一层的实际上屏时间。旧流程每 2.6 秒取一次、只用前 2 秒的历史，改变轮询频率可能影响停顿。下面的同进程对照连续取历史，去重并检查重叠。两档保持同一采样频率，记录 `scaling_max_freq` 和温度，避免把系统限频当成驱动差异。
 - **谁在等 GPU**：ftrace 开 `dma_fence_init` 和 `dma_fence_signaled`，时钟选 `mono`，和上屏时刻对起来看。游戏的作业按时完成、合成器的却要等几十毫秒，就是组优先级的问题（2.72 §14）。
+- **一帧卡在 CPU 还是 GPU**（2.72 §212）。三项读数一起看：(1) 每帧 GPU 活跃周期除以 GPU 频率，得到 GPU 忙的时间，与帧间隔比较；(2) 锁住 GPU 频率再比帧率，频率变了而帧率不变，说明 GPU 不是限制；(3) ftrace 用独立 tracefs 实例，记录 `dma_fence_init`、`dma_fence_signaled` 和目标线程的 `sched_switch`，统计提交到 GPU 完成、GPU 完成到下一次提交各占多久，以及每帧内游戏线程运行的时间。三项读数要用同一段游戏画面。
 - **逐 pass 时间**：`PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=1`、`PANVK_G2_TRACE_FILE=<文件>`，用 `pprofcs.py` 汇总。它要多花时间，量帧率时关掉。
 - **逐 pass 计数器**：`counter_timeline <微秒> <毫秒> > out.bin`（[源码](../counter_timeline.c)，不用 root）和逐 pass 日志同时采，`python tools/analysis/cnttl.py out.bin <日志>` 对齐两个时钟，列出每个 pass 的读写量和核心占用。日志里计算 pass 可能只有一半的帧，按次数归一。 [cntpasses.py](../analysis/cntpasses.py) 参数相同，按每 100 个核心周期列出各 pass 的发射、等待、占用、纹理和访存计数，用来判断 pass 卡在哪里（2.72 §210）。采样时长一次不超过约 300 ms，`setup: Out of memory` 时缩短重试。
 - **提前结束采样（2.72 §152）**。用应用 UID 在同一个 shell 中执行 `counter_timeline 1000 60000 >perf.bin 2>perf.log &`，随即用 `sampler=$!` 保存进程号。示例每 1 ms 采一次，最长约 60 秒，按工作量调整总时长以覆盖整轮。若要提前结束，在最后一个计时窗口后留出至少一个采样周期，再执行 `kill -TERM "$sampler"` 和 `wait "$sampler"`。新版采样器收到 SIGTERM 或 SIGINT 后会把已完成的样本写入标准输出，SIGKILL 无法导出。等进程退出后再解析。零样本或写出失败会返回非零。另查 `perf.log` 的 `lost` 是否为 0，并确认首尾样本覆盖所比较的窗口。
-- **单个计算着色器计时**：`sh tools/csbench-build.sh` 编出 `vulkan_csbench`，用 **Android 版**的库，锁 GPU 频率，和原厂或另一个开关比。要读上一次结果的着色器（前缀和、剔除、散布）用造的输入会跑死，不要放进去。
+- **单个计算着色器计时**：`sh tools/csbench-build.sh` 编出 `vulkan_csbench`，用 **Android 版**的库，锁 GPU 频率，和原厂或另一个开关比。`CSB_CACHE=<目录>` 把每个着色器的 pipeline cache 写成 `<目录>/<名字>.cache`，再用 `python tools/analysis/mbs.py <文件>` 反汇编，可以逐条和原厂比较。要读上一次结果的着色器（前缀和、剔除、散布）用造的输入会跑死，不要放进去。
 - **原子和子组的正确性**：`tools/shaders/atomic_slots.comp` 加 `tools/analysis/atomic_slots.py`，`tools/shaders/subgroup.comp`，都用 `vulkan_csrun` 跑，和原厂比。
 
 ### 同进程对照间接计算任务

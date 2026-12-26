@@ -12,6 +12,7 @@
  *   descriptor arrays share one resource per binding in this mode only.
  *   CSB_ROBUST=1 enables robustBufferAccess to match captures using that feature.
  *   CSB_STATS=1 prints the final pipeline's KHR executable statistics.
+ *   CSB_CACHE=<dir> writes each pipeline cache there, for tools/analysis/mbs.py.
  *   CSB_N=<dispatches per submit, 6>  CSB_R=<submits, 8>
  */
 #define VK_NO_PROTOTYPES
@@ -545,12 +546,34 @@ main(int argc, char **argv)
       CHECK(F(vkCreateShaderModule)(dev, &(VkShaderModuleCreateInfo){
          .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = code_words * 4, .pCode = code}, NULL, &sm));
       VkPipeline p;
+      VkPipelineCache cache = VK_NULL_HANDLE;
+      const char *cache_dir = getenv("CSB_CACHE");
+      if (cache_dir)
+         CHECK(F(vkCreatePipelineCache)(dev, &(VkPipelineCacheCreateInfo){.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO}, NULL, &cache));
       printf("%-52s ", name);
-      CHECK(F(vkCreateComputePipelines)(dev, VK_NULL_HANDLE, 1, &(VkComputePipelineCreateInfo){
+      CHECK(F(vkCreateComputePipelines)(dev, cache, 1, &(VkComputePipelineCreateInfo){
          .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = pl,
          .flags = stats ? VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR : 0,
          .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT,
                    .module = sm, .pName = entry}}, NULL, &p));
+      if (cache_dir) {
+         size_t size = 0;
+         CHECK(F(vkGetPipelineCacheData)(dev, cache, &size, NULL));
+         void *data = malloc(size);
+         if (!data)
+            return 1;
+         CHECK(F(vkGetPipelineCacheData)(dev, cache, &size, data));
+         char path[512];
+         snprintf(path, sizeof(path), "%s/%s.cache", cache_dir, name);
+         FILE *f = fopen(path, "wb");
+         if (!f || fwrite(data, 1, size, f) != size) {
+            fprintf(stderr, "Writing %s failed\n", path);
+            return 1;
+         }
+         fclose(f);
+         free(data);
+         F(vkDestroyPipelineCache)(dev, cache, NULL);
+      }
       if (stats) {
          printf("\n");
          if (print_stats(p))
