@@ -915,8 +915,12 @@ g2_cbuf_field(struct hash_table *ht, nir_scalar x, uint32_t s, uint32_t w, uint3
 {
    nir_scalar base;
    uint32_t k;
-   if (s >= 32 || !w || s + w > 32 || !g2_iadd_const(x, &base, &k))
+   if (x.def->bit_size != 32 || s >= 32 || !w || s + w > 32)
       return false;
+   if (!g2_iadd_const(x, &base, &k)) {
+      base = x;
+      k = 0;
+   }
    if (nir_def_num_lsb_zero(ht, base) < s + w)
       return false;
    *v = (k >> s) & (uint32_t)BITFIELD64_MASK(w);
@@ -983,23 +987,45 @@ g2_cbuf_addr_instr(nir_builder *b, nir_alu_instr *alu, void *data)
 }
 
 static bool
-g2_opt_cbuf_addr(nir_shader *nir)
+g2_cbuf_candidate(nir_function_impl *impl)
+{
+   bool candidate = false;
+   nir_foreach_block(block, impl) {
+      unsigned words = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic == nir_intrinsic_load_ubo &&
+             intr->def.bit_size == 32 && intr->def.num_components == 1 &&
+             !nir_src_is_const(intr->src[1]) && ++words > BI_MAX_REGS)
+            return false;
+      }
+      candidate |= words >= 2;
+   }
+   return candidate;
+}
+
+static bool
+g2_opt_cbuf_addr(nir_shader *nir, bool selective)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
+      if (selective && !g2_cbuf_candidate(impl))
+         continue;
+
+      struct hash_table ht;
+      _mesa_pointer_hash_table_init(&ht, NULL);
+      bool changed = false;
       nir_builder b = nir_builder_create(impl);
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
-            if (instr->type != nir_instr_type_alu)
-               continue;
-            /* Rewrites free instructions, so cached results may name freed defs. */
-            struct hash_table ht;
-            _mesa_pointer_hash_table_init(&ht, NULL);
-            progress |= g2_cbuf_addr_instr(&b, nir_instr_as_alu(instr), &ht);
-            _mesa_hash_table_fini(&ht, NULL);
+            if (instr->type == nir_instr_type_alu)
+               changed |= g2_cbuf_addr_instr(&b, nir_instr_as_alu(instr), &ht);
          }
       }
-      nir_progress(progress, impl, nir_metadata_control_flow);
+      _mesa_hash_table_fini(&ht, NULL);
+      progress |= nir_progress(changed, impl, nir_metadata_control_flow);
    }
    return progress;
 }
@@ -3790,9 +3816,12 @@ bifrost_compile_shader_nir(nir_shader *nir,
 
    /* PAN_G2_CBUF_ADDR: here rather than in bifrost_postprocess_nir() so that it runs after the
     * driver's UBO promotion and so that replay_nir, which starts from this point, sees it. */
-   if (arch >= 15 && pan_g2_cbuf_addr()) {
+   const unsigned cbuf_addr = arch >= 15 ? pan_g2_cbuf_addr() : 0;
+   const bool selective = cbuf_addr == 2;
+   if (cbuf_addr && (!selective || (arch == 15 && nir->info.stage == MESA_SHADER_VERTEX &&
+                                   !nir->info.internal))) {
       bool cb_progress = false;
-      NIR_PASS(cb_progress, nir, g2_opt_cbuf_addr);
+      NIR_PASS(cb_progress, nir, g2_opt_cbuf_addr, selective);
       if (cb_progress) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_algebraic);

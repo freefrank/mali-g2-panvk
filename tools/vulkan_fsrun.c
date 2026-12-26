@@ -67,9 +67,10 @@
  *   FSRUN_VS_ENTRY=name       custom vertex entry point (default main)
  *   FSRUN_VS_SHARED=1         also expose the fragment shader's reflected layout to FSRUN_VS
  *   FSRUN_VERTICES=n          vertex count per draw for a custom VS (default 3)
- *   FSRUN_VERTEX_FILE=file    tightly packed float32 attributes for exactly FSRUN_VERTICES
- *   FSRUN_VERTEX_COMPONENTS=3,2,4  components per location from 0, 1..4 each, up to 16
- *                             locations. Set both vertex options together with FSRUN_VS.
+ *   FSRUN_VERTEX_FILE=file    tightly packed 32-bit attributes for exactly FSRUN_VERTICES
+ *   FSRUN_VERTEX_COMPONENTS=3,2,u4  components per location from 0, 1..4 each, up to 16
+ *                             locations. Default float32, prefix u for uint32.
+ *                             Set both vertex options together with FSRUN_VS.
  *   FSRUN_PASSES=n            render passes or ordered compute dispatches per submission
  *   FSRUN_ORDERED=1           order successive colour writes between graphics passes
  *   FSRUN_SAMPLES=1|2|4|8     colour samples per pixel without sample shading or depth.
@@ -491,15 +492,21 @@ main(int argc, char **argv)
       }
       static const VkFormat formats[] = {VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
          VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+      static const VkFormat uint_formats[] = {VK_FORMAT_R32_UINT, VK_FORMAT_R32G32_UINT,
+         VK_FORMAT_R32G32B32_UINT, VK_FORMAT_R32G32B32A32_UINT};
       for (const char *s = components; ; s += 2) {
+         const int integer = *s == 'u';
+         if (integer)
+            s++;
          if (attr_count == MAX_VERTEX_ATTRS || *s < '1' || *s > '4' || (s[1] && s[1] != ',')) {
-            fprintf(stderr, "FSRUN_VERTEX_COMPONENTS requires 1..%u comma-separated values in 1..4\n",
+            fprintf(stderr, "FSRUN_VERTEX_COMPONENTS requires 1..%u comma-separated values in 1..4 or u1..u4\n",
                     MAX_VERTEX_ATTRS);
             return 2;
          }
          unsigned n = *s - '0';
          attrs[attr_count] = (VkVertexInputAttributeDescription){
-            .location = attr_count, .format = formats[n - 1], .offset = vertex_binding.stride};
+            .location = attr_count, .format = integer ? uint_formats[n - 1] : formats[n - 1],
+            .offset = vertex_binding.stride};
          attr_count++;
          vertex_binding.stride += n * sizeof(float);
          if (!s[1])
