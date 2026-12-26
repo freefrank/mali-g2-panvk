@@ -828,6 +828,25 @@ FSRUN_VS="$TOP_VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
 
 §131 的 top、canopy、trunk 计时均去掉 `FSRUN_DUMP`，使用 `FSRUN_PASSES=3`、每窗 8 帧。两版寄存器改动均已撤回。
 
+**带 varying 的顶点回放（2.72 §144）。** 在 top 的深度检查之外，uv 读取位置 0 的纹理坐标，lit 还读取位置 1、3、4 的输出。`VS_DIR` 指向本地顶点 SPIR-V 目录，哈希见输入脚本。按平台分别设置 `DIR`，基线 `mask` 取 Android 0、Linux 96。逐项比较开关前后的完整回读。仅复现历史提交 `000e248` 时可用 1048576 / 1048672 对照，该试验已撤回。
+
+```sh
+python3 tools/fixtures/fsrun_position.py "$DIR" --varying
+glslangValidator -V --target-env vulkan1.1 tools/fixtures/fsrun_position_vary.frag -o "$DIR/uv.frag.spv"
+glslangValidator -V --target-env vulkan1.1 -DLIT tools/fixtures/fsrun_position_vary.frag -o "$DIR/lit.frag.spv"
+for name in uv lit; do
+  case "$name" in
+    uv) VS="$VS_DIR/0-0cc6fc7e.spv" ;;
+    lit) VS="$VS_DIR/0-10882cc5.spv" ;;
+  esac
+  PAN_G2_LATENCY="$mask" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
+    FSRUN_ROBUST=1 FSRUN_CCLEAR=1 FSRUN_VERTEX_FILE="$DIR/vary.bin" \
+    FSRUN_VERTEX_COMPONENTS=4,4,1,1,1,1,1,1,2 FSRUN_VERTICES=196608 \
+    FSRUN_UBO_s0b4="$DIR/b4.bin" FSRUN_UBO_s0b7="$DIR/b7.bin" \
+    FSRUN_DUMP="$DIR/$name-$mask.bin" vulkan_fsrun "$DRIVER" "$DIR/$name.frag.spv" 128 128 2 37
+done
+```
+
 **宽 varying 写入（2.72 §142）。** 从仓库根目录运行，`N` 依次取 2、3、4、5、6、8、10，每项 16 字节。顶点和片元程序用同一档位。终版 `mask` 对照 Android 0 / 262144、Linux 96 / 262240，按平台、档位和模式分别指定 `DUMP`。
 
 ```sh
