@@ -4,10 +4,50 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fsrun_summary import RECORD
+from world_compare import compare
 from world_summary import counters, display, window_clocks, workload
 
 
 class GameSummaryTest(unittest.TestCase):
+    @staticmethod
+    def window(t, ddr, frames=100):
+        clocks = dict(samples=2, big_limit_mhz=3024, gpu_mhz=1593.6,
+                      ddr_mhz=ddr, cpu_pll_c=65)
+        return dict(ns=[t, t + 2], frames=frames, samples=400, sums=[frames * 20] * 512,
+                    display=dict(fps=55), clocks=clocks)
+
+    def test_matching_prioritizes_coverage_then_distance(self):
+        a = [self.window(0, 6000), self.window(2, 6400)]
+        b = [self.window(0, 5650), self.window(2, 6050, 110)]
+        b[1]["sums"][4] //= 2
+        b[1]["display"]["fps"] = 59
+        result = compare(a, b)
+        self.assertEqual(result["pairs"], ((0, 0), (1, 1)))
+        self.assertEqual(result["median_per_frame_pct"]["gpu"], -25)
+        self.assertEqual(result["median_per_frame_pct"]["triangles"], 0)
+        self.assertEqual(result["median_display_fps_delta"], 2)
+        self.assertEqual(compare(a, b[1:])["pairs"], ((0, 0),))
+
+    def test_matching_does_not_reverse_order(self):
+        a = [self.window(0, 4200), self.window(2, 7500)]
+        b = [self.window(0, 7500), self.window(2, 4200)]
+        self.assertEqual(len(compare(a, b)["pairs"]), 1)
+
+    def test_matching_rejects_different_work_or_clocks(self):
+        a, b = self.window(0, 6400), self.window(0, 6400)
+        b["clocks"]["big_limit_mhz"] = 2554
+        b["sums"][453] *= 2
+        result = compare([a], [b])
+        self.assertFalse(result["pairs"])
+        self.assertNotIn("median_display_fps_delta", result)
+        self.assertEqual(result["rejected_combinations"],
+                         {"big_limit_mhz": 1, "fragment_threads": 1})
+        with self.assertRaises(ValueError):
+            compare([a, a], [b])
+        del b["clocks"]
+        with self.assertRaises(ValueError):
+            compare([a], [b])
+
     def test_clock_anchor_and_half_open_windows(self):
         rows = [[0, 0, 0, 1_500_000_000, 99, d * 1_000_000, 3000000, 64000]
                 for d in (4200, 5400, 7500)]
