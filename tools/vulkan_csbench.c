@@ -278,9 +278,14 @@ main(int argc, char **argv)
    F(vkGetPhysicalDeviceProperties)(phys, &props);
    VkPhysicalDevicePipelineExecutablePropertiesFeaturesKHR executable = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_EXECUTABLE_PROPERTIES_FEATURES_KHR};
-   const char *ext = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+   const char *ext[2];
+   uint32_t num_ext = 0;
+   if (stats) ext[num_ext++] = VK_KHR_PIPELINE_EXECUTABLE_PROPERTIES_EXTENSION_NAME;
+   VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT mutable_type = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT,
+      .pNext = stats ? &executable : NULL};
    VkPhysicalDeviceVulkan13Features have13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-                                             .pNext = stats ? &executable : NULL};
+                                             .pNext = &mutable_type};
    VkPhysicalDeviceVulkan12Features have12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &have13};
    VkPhysicalDeviceVulkan11Features have11 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &have12};
    VkPhysicalDeviceFeatures2 have = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &have11};
@@ -293,13 +298,14 @@ main(int argc, char **argv)
       fprintf(stderr, "CSB_STATS requires pipelineExecutableInfo\n");
       return 1;
    }
+   if (mutable_type.mutableDescriptorType) ext[num_ext++] = VK_EXT_MUTABLE_DESCRIPTOR_TYPE_EXTENSION_NAME;
    have.features.robustBufferAccess = robust;
    have11.protectedMemory = false;
    have13.robustImageAccess = false;
    const float prio = 1;
    CHECK(F(vkCreateDevice)(phys, &(VkDeviceCreateInfo){
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &have, .queueCreateInfoCount = 1,
-      .enabledExtensionCount = stats ? 1 : 0, .ppEnabledExtensionNames = stats ? &ext : NULL,
+      .enabledExtensionCount = num_ext, .ppEnabledExtensionNames = ext,
       .pQueueCreateInfos = &(VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
                                                       .queueCount = 1, .pQueuePriorities = &prio}}, NULL, &dev));
    VkQueue queue;
@@ -371,7 +377,13 @@ main(int argc, char **argv)
             r->set = ids[w[2]].set; r->binding = ids[w[2]].binding; r->ptr_type = t;
             const struct id *ty = &ids[t];
             r->count = 1;
-            if ((!R || record) && ty->op == 28 && ids[ty->b].value) {
+            /* compile only: the bindless heaps of vkd3d-proton, unsized arrays of one mutable binding */
+            const bool heap = !R && ty->op == 29;
+            if (heap) {
+               r->count = 4096;
+               r->ptr_type = ty->a;
+               ty = &ids[ty->a];
+            } else if ((!R || record) && ty->op == 28 && ids[ty->b].value) {
                r->count = ids[ty->b].value;
                r->ptr_type = ty->a;
                ty = &ids[ty->a];
@@ -384,6 +396,11 @@ main(int argc, char **argv)
             else if (ty->op == 30)
                r->type = w[3] == 12 || ty->ssbo ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             else r->type = VK_DESCRIPTOR_TYPE_MAX_ENUM;
+            if (heap && r->type != VK_DESCRIPTOR_TYPE_MAX_ENUM) {
+               if (mutable_type.mutableDescriptorType) r->type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT;
+               for (uint32_t k = 0; k + 1 < nr; k++)
+                  if (res[k].set == r->set && res[k].binding == r->binding) { nr--; break; }
+            }
          }
       }
       bool skip = false;
@@ -403,14 +420,23 @@ main(int argc, char **argv)
 
       VkDescriptorSetLayout sl[MAX_SETS];
       for (uint32_t s = 0; s < MAX_SETS; s++) {
+         static const VkDescriptorType any[] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+            VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
+         VkMutableDescriptorTypeListEXT lists[MAX_RES];
          VkDescriptorSetLayoutBinding lb[MAX_RES];
          uint32_t c = 0;
+         for (uint32_t i = 0; i < MAX_RES; i++) lists[i] = (VkMutableDescriptorTypeListEXT){6, any};
          for (uint32_t i = 0; i < nr; i++)
             if (res[i].set == s)
                lb[c++] = (VkDescriptorSetLayoutBinding){.binding = res[i].binding, .descriptorType = res[i].type,
                   .descriptorCount = res[i].count, .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT};
          CHECK(F(vkCreateDescriptorSetLayout)(dev, &(VkDescriptorSetLayoutCreateInfo){
-            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = c, .pBindings = lb}, NULL, &sl[s]));
+            .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .pNext = mutable_type.mutableDescriptorType ? &(VkMutableDescriptorTypeCreateInfoEXT){
+               .sType = VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT,
+               .mutableDescriptorTypeListCount = c, .pMutableDescriptorTypeLists = lists} : NULL,
+            .bindingCount = c, .pBindings = lb}, NULL, &sl[s]));
       }
       uint32_t push[32] = {0};
       seed = 7;

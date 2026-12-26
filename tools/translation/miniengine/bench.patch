@@ -1,0 +1,337 @@
+diff --git a/MiniEngine/Core/Display.cpp b/MiniEngine/Core/Display.cpp
+index fdd499c..28460c8 100644
+--- a/MiniEngine/Core/Display.cpp
++++ b/MiniEngine/Core/Display.cpp
+@@ -49,6 +49,8 @@ namespace GameCore { extern HWND g_hWnd; }
+ #include "CompiledShaders/GenerateMipsGammaOddXCS.h"
+ #include "CompiledShaders/GenerateMipsGammaOddYCS.h"
+ 
++#include "Util/CommandLineArg.h"
++
+ #define SWAP_CHAIN_BUFFER_COUNT 3
+ 
+ DXGI_FORMAT SwapChainFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+@@ -63,7 +65,7 @@ namespace
+     uint64_t s_FrameIndex = 0;
+     int64_t s_FrameStartTick = 0;
+ 
+-    BoolVar s_EnableVSync("Timing/VSync", true);
++    BoolVar s_EnableVSync("Timing/VSync", false);
+     BoolVar s_LimitTo30Hz("Timing/Limit To 30Hz", false);
+     BoolVar s_DropRandomFrames("Timing/Drop Random Frames", false);
+ }
+@@ -173,6 +175,15 @@ namespace Graphics
+ 
+     IDXGISwapChain1* s_SwapChain1 = nullptr;
+ 
++    // -offscreen 1: ordinary render targets instead of a swap chain, two frames in flight.
++    bool s_Offscreen = false;
++    uint64_t s_FrameFence[2] = {};
++    void CreateOffscreenPlanes()
++    {
++        for (uint32_t i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
++            g_DisplayPlane[i].Create(L"Offscreen Display Plane", g_DisplayWidth, g_DisplayHeight, 1, SwapChainFormat);
++    }
++
+     RootSignature s_PresentRS;
+     GraphicsPSO s_BlendUIPSO(L"Core: BlendUI");
+     GraphicsPSO s_BlendUIHDRPSO(L"Core: BlendUIHDR");
+@@ -194,6 +205,9 @@ namespace Graphics
+ 
+ void Display::Resize(uint32_t width, uint32_t height)
+ {
++    if (s_Offscreen)
++        return;
++
+     g_CommandManager.IdleGPU();
+ 
+     g_DisplayWidth = width;
+@@ -206,10 +220,12 @@ void Display::Resize(uint32_t width, uint32_t height)
+     for (uint32_t i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
+         g_DisplayPlane[i].Destroy();
+ 
+-    ASSERT(s_SwapChain1 != nullptr);
+-    ASSERT_SUCCEEDED(s_SwapChain1->ResizeBuffers(SWAP_CHAIN_BUFFER_COUNT, width, height, SwapChainFormat, 0));
++    if (s_Offscreen)
++        CreateOffscreenPlanes();
++    else
++        ASSERT_SUCCEEDED(s_SwapChain1->ResizeBuffers(SWAP_CHAIN_BUFFER_COUNT, width, height, SwapChainFormat, 0));
+ 
+-    for (uint32_t i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
++    for (uint32_t i = s_Offscreen ? SWAP_CHAIN_BUFFER_COUNT : 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
+     {
+         ComPtr<ID3D12Resource> DisplayPlane;
+         ASSERT_SUCCEEDED(s_SwapChain1->GetBuffer(i, MY_IID_PPV_ARGS(&DisplayPlane)));
+@@ -247,6 +263,12 @@ void Display::Initialize(void)
+     DXGI_SWAP_CHAIN_FULLSCREEN_DESC fsSwapChainDesc = {};
+     fsSwapChainDesc.Windowed = TRUE;
+ 
++    uint32_t offscreen = 0;
++    CommandLineArgs::GetInteger(L"offscreen", offscreen);
++    s_Offscreen = offscreen != 0;
++    if (s_Offscreen)
++        CreateOffscreenPlanes();
++    else
+     ASSERT_SUCCEEDED(dxgiFactory->CreateSwapChainForHwnd(
+         g_CommandManager.GetCommandQueue(),
+         GameCore::g_hWnd,
+@@ -264,7 +286,7 @@ void Display::Initialize(void)
+         UINT colorSpaceSupport;
+ 
+         // Query support for ST.2084 on the display and set the color space accordingly
+-        if (SUCCEEDED(swapChain->GetContainingOutput(&output)) && SUCCEEDED(output.As(&output6)) &&
++        if (swapChain != nullptr && SUCCEEDED(swapChain->GetContainingOutput(&output)) && SUCCEEDED(output.As(&output6)) &&
+             SUCCEEDED(output6->GetDesc1(&outputDesc)) && outputDesc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 &&
+             SUCCEEDED(swapChain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, &colorSpaceSupport)) &&
+             (colorSpaceSupport & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT) &&
+@@ -275,7 +297,7 @@ void Display::Initialize(void)
+     }
+ #endif // End CONDITIONALLY_ENABLE_HDR_OUTPUT
+ 
+-    for (uint32_t i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
++    for (uint32_t i = s_Offscreen ? SWAP_CHAIN_BUFFER_COUNT : 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
+     {
+         ComPtr<ID3D12Resource> DisplayPlane;
+         ASSERT_SUCCEEDED(s_SwapChain1->GetBuffer(i, MY_IID_PPV_ARGS(&DisplayPlane)));
+@@ -337,8 +359,11 @@ void Display::Initialize(void)
+ 
+ void Display::Shutdown( void )
+ {
+-    s_SwapChain1->SetFullscreenState(FALSE, nullptr);
+-    s_SwapChain1->Release();
++    if (s_SwapChain1)
++    {
++        s_SwapChain1->SetFullscreenState(FALSE, nullptr);
++        s_SwapChain1->Release();
++    }
+ 
+     for (UINT i = 0; i < SWAP_CHAIN_BUFFER_COUNT; ++i)
+         g_DisplayPlane[i].Destroy();
+@@ -478,6 +503,11 @@ void Graphics::PreparePresentSDR(void)
+     Context.Finish();
+ }
+ 
++void Display::ExportLast(const wchar_t* path)
++{
++    g_DisplayPlane[(g_CurrentBuffer + SWAP_CHAIN_BUFFER_COUNT - 1) % SWAP_CHAIN_BUFFER_COUNT].ExportToFile(path);
++}
++
+ void Display::Present(void)
+ {
+     if (g_bEnableHDROutput)
+@@ -487,7 +517,15 @@ void Display::Present(void)
+ 
+     UINT PresentInterval = s_EnableVSync ? std::min(4, (int)Round(s_FrameTime * 60.0f)) : 0;
+ 
+-    s_SwapChain1->Present(PresentInterval, 0);
++    if (s_Offscreen)
++    {
++        uint64_t& fence = s_FrameFence[s_FrameIndex % 2];
++        if (fence)
++            g_CommandManager.WaitForFence(fence);
++        fence = g_CommandManager.GetGraphicsQueue().IncrementFence();
++    }
++    else
++        s_SwapChain1->Present(PresentInterval, 0);
+ 
+     g_CurrentBuffer = (g_CurrentBuffer + 1) % SWAP_CHAIN_BUFFER_COUNT;
+ 
+@@ -517,7 +555,7 @@ void Display::Present(void)
+         // When running free, keep the most recent total frame time as the time step for
+         // the next frame simulation.  This is not super-accurate, but assuming a frame
+         // time varies smoothly, it should be close enough.
+-        s_FrameTime = (float)SystemTime::TimeBetweenTicks(s_FrameStartTick, CurrentTick);
++        s_FrameTime = 1.0f / 60.0f; // fixed simulation step for the benchmark
+     }
+ 
+     s_FrameStartTick = CurrentTick;
+diff --git a/MiniEngine/Core/Display.h b/MiniEngine/Core/Display.h
+index c4fda8d..aae6715 100644
+--- a/MiniEngine/Core/Display.h
++++ b/MiniEngine/Core/Display.h
+@@ -21,6 +21,7 @@ namespace Display
+     void Shutdown(void);
+     void Resize(uint32_t width, uint32_t height);
+     void Present(void);
++    void ExportLast(const wchar_t* path);
+ }
+ 
+ namespace Graphics
+diff --git a/MiniEngine/Core/EngineProfiling.cpp b/MiniEngine/Core/EngineProfiling.cpp
+index 6dde9ff..9ed6677 100644
+--- a/MiniEngine/Core/EngineProfiling.cpp
++++ b/MiniEngine/Core/EngineProfiling.cpp
+@@ -356,6 +356,17 @@ public:
+         GraphRenderer::Update(XMFLOAT2(TotalCpuTime, TotalGpuTime), 0, GraphType::Global);
+     }
+ 
++    static float LastTotalCpu(void) { return s_TotalCpuTime.GetLast(); }
++    static float LastTotalGpu(void) { return s_TotalGpuTime.GetLast(); }
++    static void Write(FILE* f) { sm_RootScope.WriteNode(f, 0); }
++    void WriteNode(FILE* f, int depth)
++    {
++        for (auto node : m_Children)
++        {
++            fprintf(f, "pass,%d,%ls,%.4f,%.4f\n", depth, node->m_Name.c_str(), node->m_CpuTime.GetAvg(), node->m_GpuTime.GetAvg());
++            node->WriteNode(f, depth + 1);
++        }
++    }
+     static float GetTotalCpuTime(void) { return s_TotalCpuTime.GetAvg(); }
+     static float GetTotalGpuTime(void) { return s_TotalGpuTime.GetAvg(); }
+     static float GetFrameDelta(void) { return s_FrameDelta.GetAvg(); }
+@@ -436,6 +447,10 @@ namespace EngineProfiling
+         NestedTimingTree::UpdateTimes();
+     }
+ 
++    void WriteTree(FILE* f) { NestedTimingTree::Write(f); }
++    float LastGpuTime() { return NestedTimingTree::LastTotalGpu(); }
++    float LastCpuTime() { return NestedTimingTree::LastTotalCpu(); }
++
+     void BeginBlock(const wstring& name, CommandContext* Context)
+     {
+         NestedTimingTree::PushProfilingMarker(name, Context);
+diff --git a/MiniEngine/Core/EngineProfiling.h b/MiniEngine/Core/EngineProfiling.h
+index 4fcf92e..0b95bcb 100644
+--- a/MiniEngine/Core/EngineProfiling.h
++++ b/MiniEngine/Core/EngineProfiling.h
+@@ -29,6 +29,9 @@ namespace EngineProfiling
+     void DisplayPerfGraph(GraphicsContext& Text);
+     void Display(TextContext& Text, float x, float y, float w, float h);
+     bool IsPaused();
++    void WriteTree(FILE* f);
++    float LastGpuTime();
++    float LastCpuTime();
+ }
+ 
+ #ifdef RELEASE
+diff --git a/MiniEngine/Core/GameCore.cpp b/MiniEngine/Core/GameCore.cpp
+index 3e72e3e..e9726b8 100644
+--- a/MiniEngine/Core/GameCore.cpp
++++ b/MiniEngine/Core/GameCore.cpp
+@@ -54,8 +54,52 @@ namespace GameCore
+         GameInput::Shutdown();
+     }
+ 
++    // Benchmark: warm up, then record every frame and quit.
++    struct Bench
++    {
++        uint32_t seconds = 0, warm = 10, frames = 0;
++        int64_t start = 0, last = 0;
++        std::vector<float> rows;
++        bool Step()
++        {
++            if (start == 0)
++            {
++                CommandLineArgs::GetInteger(L"bench", seconds);
++                CommandLineArgs::GetInteger(L"warm", warm);
++                start = last = SystemTime::GetCurrentTick();
++                return true;
++            }
++            int64_t now = SystemTime::GetCurrentTick();
++            double t = SystemTime::TimeBetweenTicks(start, now);
++            if (seconds && t >= warm)
++            {
++                rows.push_back(1000.0f * (float)SystemTime::TimeBetweenTicks(last, now));
++                rows.push_back(EngineProfiling::LastCpuTime());
++                rows.push_back(EngineProfiling::LastGpuTime());
++            }
++            last = now;
++            if (seconds == 0 || t < warm + seconds)
++                return true;
++            FILE* f = nullptr;
++            if (fopen_s(&f, "bench.csv", "w") == 0 && f)
++            {
++                fprintf(f, "size,%u,%u\n", g_SceneColorBuffer.GetWidth(), g_SceneColorBuffer.GetHeight());
++                for (size_t i = 0; i < rows.size(); i += 3)
++                    fprintf(f, "frame,%.4f,%.4f,%.4f\n", rows[i], rows[i + 1], rows[i + 2]);
++                EngineProfiling::WriteTree(f);
++                fclose(f);
++            }
++            Display::ExportLast(L"bench.raw");
++            return false;
++        }
++    };
++
+     bool UpdateApplication( IGameApp& game )
+     {
++        static Bench bench;
++        if (!bench.Step())
++            return false;
++
+         EngineProfiling::Update();
+ 
+         float DeltaTime = Graphics::GetFrameTime();
+diff --git a/MiniEngine/Core/GraphicsCore.cpp b/MiniEngine/Core/GraphicsCore.cpp
+index cdf4a16..dedb9a7 100644
+--- a/MiniEngine/Core/GraphicsCore.cpp
++++ b/MiniEngine/Core/GraphicsCore.cpp
+@@ -297,7 +297,7 @@ void Graphics::Initialize(bool RequireDXRSupport)
+ #ifndef RELEASE
+     else
+     {
+-        bool DeveloperModeEnabled = false;
++        bool DeveloperModeEnabled = false; uint32_t stable = 0;
+ 
+         // Look in the Windows Registry to determine if Developer Mode is enabled
+         HKEY hKey;
+@@ -314,7 +314,7 @@ void Graphics::Initialize(bool RequireDXRSupport)
+         WARN_ONCE_IF_NOT(DeveloperModeEnabled, "Enable Developer Mode on Windows 10 to get consistent profiling results");
+ 
+         // Prevent the GPU from overclocking or underclocking to get consistent timings
+-        if (DeveloperModeEnabled)
++        if (DeveloperModeEnabled && CommandLineArgs::GetInteger(L"stable", stable) && stable)
+             g_Device->SetStablePowerState(TRUE);
+     }
+ #endif	
+diff --git a/MiniEngine/Model/Model.vcxproj b/MiniEngine/Model/Model.vcxproj
+index 8967756..cc39d57 100644
+--- a/MiniEngine/Model/Model.vcxproj
++++ b/MiniEngine/Model/Model.vcxproj
+@@ -1,4 +1,4 @@
+-﻿<?xml version="1.0" encoding="utf-8"?>
++<?xml version="1.0" encoding="utf-8"?>
+ <Project DefaultTargets="Build" ToolsVersion="16.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+   <ItemGroup Label="ProjectConfigurations">
+     <ProjectConfiguration Include="Debug|x64">
+@@ -44,7 +44,6 @@
+     <GenerateManifest>false</GenerateManifest>
+   </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+-  <Import Project="$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)', 'vcpkg.json'))\vcpkg\DirectX.vcpkg.props" />
+   <ImportGroup Label="ExtensionSettings" />
+   <ImportGroup Label="PropertySheets">
+     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+@@ -185,7 +184,6 @@
+     </FxCompile>
+   </ItemGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+-  <Import Project="$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)', 'vcpkg.json'))\vcpkg\DirectX.vcpkg.targets" />
+   <ImportGroup Label="ExtensionTargets">
+   </ImportGroup>
+   <Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
+diff --git a/MiniEngine/ModelViewer/ModelViewer.vcxproj b/MiniEngine/ModelViewer/ModelViewer.vcxproj
+index 3ec1c27..5af99be 100644
+--- a/MiniEngine/ModelViewer/ModelViewer.vcxproj
++++ b/MiniEngine/ModelViewer/ModelViewer.vcxproj
+@@ -1,4 +1,4 @@
+-﻿<?xml version="1.0" encoding="utf-8"?>
++<?xml version="1.0" encoding="utf-8"?>
+ <Project DefaultTargets="Build" ToolsVersion="16.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+   <ItemGroup Label="ProjectConfigurations">
+     <ProjectConfiguration Include="Debug|x64">
+@@ -44,7 +44,6 @@
+     <EmbedManifest>false</EmbedManifest>
+   </PropertyGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+-  <Import Project="$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)', 'vcpkg.json'))\vcpkg\DirectX.vcpkg.props" />
+   <ImportGroup Label="ExtensionSettings" />
+   <ImportGroup Label="PropertySheets">
+     <Import Project="$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props" Condition="exists('$(UserRootDir)\Microsoft.Cpp.$(Platform).user.props')" Label="LocalAppDataPlatform" />
+@@ -366,7 +365,6 @@
+     <None Include="packages.config" />
+   </ItemGroup>
+   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+-  <Import Project="$([MSBuild]::GetDirectoryNameOfFileAbove('$(MSBuildThisFileDirectory)', 'vcpkg.json'))\vcpkg\DirectX.vcpkg.targets" />
+   <ItemDefinitionGroup>
+     <Link>
+       <AdditionalLibraryDirectories>..\..\Packages\zlib-msvc-x64.1.2.11.8900\build\native\lib_release;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>

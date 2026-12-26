@@ -981,6 +981,37 @@ bi_handle_segment(bi_builder *b, bi_index *addr_lo, bi_index *addr_hi,
    *addr_hi = bi_fau(fau, true);
 }
 
+/* PAN_G2_BDA_PUSH bit 9: a workgroup memory address x + constant is accessed as wls_ptr + x
+ * with the constant as the message's own offset, so accesses around one x share one address.
+ * The sum of the low words wraps while the offset is added to all 64 bits: with x "negative"
+ * the result is still right because the driver keeps the low word of wls_ptr at or above
+ * PAN_G2_WLS_MIN_LO, which is more than the largest offset. */
+static void
+bi_split_shared_offset(bi_builder *b, nir_src *src, bi_index *addr_lo,
+                       int16_t *offset)
+{
+   if (b->shader->arch != 15 || b->shader->stage != MESA_SHADER_COMPUTE ||
+       !(pan_g2_bda_push() & BITFIELD_BIT(9)) || nir_src_bit_size(*src) != 32)
+      return;
+
+   nir_scalar addr = nir_scalar_chase_movs(nir_get_scalar(src->ssa, 0));
+   if (!nir_scalar_is_alu(addr) || nir_scalar_alu_op(addr) != nir_op_iadd)
+      return;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(addr, i);
+      nir_scalar x = nir_scalar_chase_alu_src(addr, 1 - i);
+
+      if (nir_scalar_is_const(c) && !nir_scalar_is_const(x) &&
+          nir_scalar_as_uint(c) < PAN_G2_WLS_MIN_LO &&
+          x.def->num_components == 1) {
+         *offset = nir_scalar_as_uint(c);
+         *addr_lo = bi_get_index(x.def->index);
+         return;
+      }
+   }
+}
+
 static void
 bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
              enum va_memory_access mem_access)
@@ -1024,6 +1055,9 @@ bi_emit_load(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
       }
    }
 
+   if (seg == BI_SEG_WLS)
+      bi_split_shared_offset(b, &instr->src[0], &addr_lo, &offset);
+
    bi_handle_segment(b, &addr_lo, &addr_hi, seg, &offset);
 
    bi_instr *I = bi_load_to(b, bits, dest, addr_lo, addr_hi, seg, offset);
@@ -1042,6 +1076,9 @@ bi_emit_store(bi_builder *b, nir_intrinsic_instr *instr, enum bi_seg seg,
    int16_t offset = 0;
    bi_index addr_lo, addr_hi;
    bi_addr_split(b, &instr->src[1], &addr_lo, &addr_hi);
+
+   if (seg == BI_SEG_WLS)
+      bi_split_shared_offset(b, &instr->src[1], &addr_lo, &offset);
 
    bi_handle_segment(b, &addr_lo, &addr_hi, seg, &offset);
 

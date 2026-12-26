@@ -31,6 +31,11 @@ uint32_t pan_g2_compiler_key(void);
  * draw. Bit 0 fragment, bit 1 vertex, bit 2 also loads under control flow. */
 unsigned pan_g2_bda_push(void);
 
+/* PAN_G2_BDA_PUSH bit 9: constant offsets of workgroup memory accesses go into the message. Offsets
+ * are below this value, and panvk keeps the low word of every workgroup memory pointer at or above
+ * it, so taking an offset out of a sum never moves the address below a 4 GiB boundary. */
+#define PAN_G2_WLS_MIN_LO 0x8000u
+
 /* PAN_G2_UBO_PUSH (default 23, 0 turns it off): panvk does the same for 32-bit loads at constant
  * offsets from uniform buffers bound through a constant descriptor. Bit 0 fragment, bit 1
  * vertex, bit 2 also shaders that write memory (TOTK fs 522a3d75: 16:37 spills:fills -> 0:0,

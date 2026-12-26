@@ -363,6 +363,17 @@ QEMU=/root/gfxr438/qemu/root/usr/bin/qemu-aarch64 python3 -B tools/translation/r
 
 每种模式录制预热 3 批和检查 1 批。比较两份 `record.json` 的 `cases`，核对派发、屏障、`lazywait` 和新增的 `wls_wait` 计数。`--allocations` 使用稀疏核心掩码 `0x4770777`，其余设备属性仍由 fakekbase 模拟。`mem_alloc_bytes` 按请求字节数统计每个进程的 MEM_ALLOC 次数，不能当作实机驻留内存。该工具不提交基准队列，不生成 `measure.py` 的计时结果，计数相同也不能说明等待时间相同。
 
+
+### DX12 整帧负载：MiniEngine
+
+用于 Android 上 DX12 转译的整帧 A/B（2.72 §210）。文件在 [tools/translation/miniengine](../translation/miniengine/)。
+
+1. 在 Git Bash 运行 `build.sh <空目录>`，得到 `pkg/`。需要 VS 2022 Build Tools 和 Windows SDK。
+2. 平板上把 `pkg/` 放成 DroidDeck 来宾 `/tmp/q577/win`，驱动库和 ICD 清单放 `/tmp/q577/lib`（清单名 `new.json`），再放 `wine.sh`、`launch.sh` 和 `Xvfb`。启动路径要用 `/data/user/0/com.droiddeck.launcher/files`，用 `/data/data` 时 proot 找不到 `/usr/bin/env`。
+3. 先占用平板，再以 DroidDeck 的 UID 从 `files` 目录运行，例如 `sh linuxfs/tmp/q577/launch.sh 10 8 a-1 b-1:PAN_G2_BDA_PUSH=197 b-2:PAN_G2_BDA_PUSH=197 a-2`。前两个数是计时秒数和预热秒数，其后每项是名字和逗号分隔的环境变量。
+4. 用 `python summary.py <结果目录> a-1 a-2 b-1 b-2` 汇总，名字末尾的 `-1`、`-2` 会合并成一档。`raw_png.py` 把最后一帧转成 PNG。
+
+逐 pass 计数器另设 `PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=1` 和预先建好的 `PANVK_G2_TRACE_FILE`，至少跑 9 秒，日志每 5 秒写一次。画面不是逐位确定的，核对正确性用上面的小用例，不比较整帧哈希。
 ### DroidDeck 里量游戏性能
 
 - **换驱动不用重新导入**：把 Linux 版的 `.so` 和一个 `icd.json` 放进会话的 `linuxfs/tmp/exp/`，在 `droiddeck-env` 里写 `DD_VK_DRIVER=<icd.json 的路径>`，重启会话生效。量完删掉这一行和目录。
@@ -370,7 +381,7 @@ QEMU=/root/gfxr438/qemu/root/usr/bin/qemu-aarch64 python3 -B tools/translation/r
 - **帧率只看上屏时刻**。用 `dumpsys SurfaceFlinger --latency` 取 `droiddeck_wayland_game` 那一层的实际上屏时间。旧流程每 2.6 秒取一次、只用前 2 秒的历史，改变轮询频率可能影响停顿。下面的同进程对照连续取历史，去重并检查重叠。两档保持同一采样频率，记录 `scaling_max_freq` 和温度，避免把系统限频当成驱动差异。
 - **谁在等 GPU**：ftrace 开 `dma_fence_init` 和 `dma_fence_signaled`，时钟选 `mono`，和上屏时刻对起来看。游戏的作业按时完成、合成器的却要等几十毫秒，就是组优先级的问题（2.72 §14）。
 - **逐 pass 时间**：`PANVK_G2_DIAGNOSTICS=1`、`PANVK_G2_PASS_PROF=1`、`PANVK_G2_TRACE_FILE=<文件>`，用 `pprofcs.py` 汇总。它要多花时间，量帧率时关掉。
-- **逐 pass 计数器**：`counter_timeline <微秒> <毫秒> > out.bin`（[源码](../counter_timeline.c)，不用 root）和逐 pass 日志同时采，`python tools/analysis/cnttl.py out.bin <日志>` 对齐两个时钟，列出每个 pass 的读写量和核心占用。日志里计算 pass 可能只有一半的帧，按次数归一。
+- **逐 pass 计数器**：`counter_timeline <微秒> <毫秒> > out.bin`（[源码](../counter_timeline.c)，不用 root）和逐 pass 日志同时采，`python tools/analysis/cnttl.py out.bin <日志>` 对齐两个时钟，列出每个 pass 的读写量和核心占用。日志里计算 pass 可能只有一半的帧，按次数归一。 [cntpasses.py](../analysis/cntpasses.py) 参数相同，按每 100 个核心周期列出各 pass 的发射、等待、占用、纹理和访存计数，用来判断 pass 卡在哪里（2.72 §210）。采样时长一次不超过约 300 ms，`setup: Out of memory` 时缩短重试。
 - **提前结束采样（2.72 §152）**。用应用 UID 在同一个 shell 中执行 `counter_timeline 1000 60000 >perf.bin 2>perf.log &`，随即用 `sampler=$!` 保存进程号。示例每 1 ms 采一次，最长约 60 秒，按工作量调整总时长以覆盖整轮。若要提前结束，在最后一个计时窗口后留出至少一个采样周期，再执行 `kill -TERM "$sampler"` 和 `wait "$sampler"`。新版采样器收到 SIGTERM 或 SIGINT 后会把已完成的样本写入标准输出，SIGKILL 无法导出。等进程退出后再解析。零样本或写出失败会返回非零。另查 `perf.log` 的 `lost` 是否为 0，并确认首尾样本覆盖所比较的窗口。
 - **单个计算着色器计时**：`sh tools/csbench-build.sh` 编出 `vulkan_csbench`，用 **Android 版**的库，锁 GPU 频率，和原厂或另一个开关比。要读上一次结果的着色器（前缀和、剔除、散布）用造的输入会跑死，不要放进去。
 - **原子和子组的正确性**：`tools/shaders/atomic_slots.comp` 加 `tools/analysis/atomic_slots.py`，`tools/shaders/subgroup.comp`，都用 `vulkan_csrun` 跑，和原厂比。
@@ -637,7 +648,7 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    如果计数器提前结束，导致某个 `case@N` 完全没有可用配对，默认报错。用原始日志复算时，可在 `--paired-baseline 0` 后加 `--allow-empty-sessions`（2.72 §159）。同一用例的其他编号会话须至少保留一对，且各会话的实验档、输出哈希、帧数和 pass 数必须一致。先看 `dropped_sessions` 中的会话名、剔除对数和原因。缺失会话仍列在 `pairs` 中，两个中位数均为 `null`，不参与汇总。
 
-3. **把计算派发与离线编译结果对上。** 从抓帧的 `vkCreateDevice` 调用查 `VkDeviceCreateInfo.pEnabledFeatures.robustBufferAccess`，或沿 `pNext` 查 `VkPhysicalDeviceFeatures2.features.robustBufferAccess`。按实际启用值设置 [vulkan_csbench](../vulkan_csbench.c) 的 `CSB_ROBUST`。Tiny Glade 为 1。用 `CSB_STATS=1` 通过 `VK_KHR_pipeline_executable_properties` 读取最终管线统计。这两个选项默认都关。
+3. **把计算派发与离线编译结果对上。** 从抓帧的 `vkCreateDevice` 调用查 `VkDeviceCreateInfo.pEnabledFeatures.robustBufferAccess`，或沿 `pNext` 查 `VkPhysicalDeviceFeatures2.features.robustBufferAccess`。按实际启用值设置 [vulkan_csbench](../vulkan_csbench.c) 的 `CSB_ROBUST`。Tiny Glade 为 1。用 `CSB_STATS=1` 通过 `VK_KHR_pipeline_executable_properties` 读取最终管线统计。这两个选项默认都关。 `CSB_R=0` 时也支持 vkd3d-proton 的无限长描述符数组，可直接编译它导出的 SPIR-V。
 
    在 WSL 中将 `LIB`、`CSBENCH` 和 `SPV_DIR` 分别设为 Linux arm64 驱动库、同架构的 `vulkan_csbench` 和计算着色器目录的绝对路径。下面对照 2.72 §26 的首末两组。每个进程把标准输出和错误合并到独立的 `*.txt`，两组各用一个新目录。基线的开关要能复现采集时的机器码。exp477b 起 Linux 版默认按使用次数选择 v15 计算着色器的 FAU 常量。复测旧版时固定 `PAN_G2_BDA_PUSH=5`。单独测位 7 时对照 5 和 133，保持 `PAN_G2_ISEL` 位 11 关闭，否则两档都会按次数选择（2.72 §72）。
 
@@ -1719,6 +1730,8 @@ sh tools/compute-checks-build.sh tools/work/tg/compute464b.zip
 优先用 `compute464b.zip` 中的 [wls_base_check.sh](../device/wls_base_check.sh)。单独重建时，在仓库根目录运行 `glslangValidator -V --target-env vulkan1.1 tools/shaders/wls_base.comp -o wls_base.spv`。将生成的 SPIR-V、Android 版 `vulkan_csrun` 和脚本放在同一目录。用 `python tools/analysis/wls_base.py` 复核完整输出的参考摘要。
 
 普通用户解压到可写、可执行的目录，进入该目录，确认 `vulkan_csrun` 有执行权限，运行 `sh wls_base_check.sh /绝对路径/Android驱动.so`。脚本拒绝 root，按历史配置 `PAN_G2_BDA_PUSH` / `PAN_G2_GCM_VN` 的 5/4、37/4、5/36 各跑 3 次，成功时显示 `All three outputs match the reference`。当前 Android 仅切换位 5 用 24580 / 24612。旧版 quick452 只测前两组（2.72 §35）。
+
+**常量偏移（2.72 §210）。** 编译 [wls_offset.comp](../shaders/wls_offset.comp)，Linux 库依次设 `PAN_G2_BDA_PUSH` 197 和 709，用 `CSRUN_ROBUST=1 CSRUN_DUMP=<目录> vulkan_csrun "$DRIVER" 32 0 3 wls_offset.spv` 各跑一次。两份输出的 SHA-256 须等于 `python tools/analysis/wls_offset.py` 打印的摘要。Android 对照 5 和 517。
 
 ### 计算着色器的寄存器压力
 

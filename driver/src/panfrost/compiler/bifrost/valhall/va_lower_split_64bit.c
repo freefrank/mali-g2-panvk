@@ -13,6 +13,12 @@ struct tex_pair {
    bi_index dest[2];
 };
 
+/* Address pairs of workgroup memory made earlier in the block */
+struct wls_pairs {
+   struct tex_pair pair[4];
+   unsigned next;
+};
+
 /*
  * Bifrost uses split 64-bit addresses, specified as two consecutive sources.
  * Valhall uses contiguous 64-bit addresses, specified as a single source with
@@ -22,7 +28,7 @@ struct tex_pair {
  */
 static void
 lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr **lut,
-                struct tex_pair *previous)
+                struct tex_pair *previous, struct wls_pairs *wls)
 {
    /* Skip sources that are already split properly */
    bi_index offset_fau = I->src[s];
@@ -61,6 +67,21 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr **lut,
       return;
    }
 
+   /* PAN_G2_BDA_PUSH bit 9: accesses that differ only in their constant offset
+    * have the same low word, one pair serves them all. */
+   bool shared = wls && bi_is_ssa(*src_a) &&
+                 bi_is_value_equiv(*src_b, bi_fau(BIR_FAU_WLS_PTR, true));
+   if (shared) {
+      for (unsigned i = 0; i < ARRAY_SIZE(wls->pair); i++) {
+         if (!bi_is_null(wls->pair[i].src[0]) &&
+             bi_is_value_equiv(*src_a, wls->pair[i].src[0])) {
+            I->src[s] = wls->pair[i].dest[0];
+            I->src[s + 1] = wls->pair[i].dest[1];
+            return;
+         }
+      }
+   }
+
    /* Allocate temporary before the instruction */
    bi_builder b = bi_init_builder(ctx, bi_before_instr(I));
    bi_index vec = bi_temp(ctx);
@@ -79,6 +100,14 @@ lower_split_src(bi_context *ctx, bi_instr *I, unsigned s, bi_instr **lut,
       for (unsigned w = 0; w < 2; ++w) {
          previous->src[w] = collect->src[w];
          previous->dest[w] = split->dest[w];
+      }
+   }
+
+   if (shared) {
+      struct tex_pair *pair = &wls->pair[wls->next++ % ARRAY_SIZE(wls->pair)];
+      for (unsigned w = 0; w < 2; ++w) {
+         pair->src[w] = collect->src[w];
+         pair->dest[w] = split->dest[w];
       }
    }
 }
@@ -110,8 +139,11 @@ va_lower_split_64bit(bi_context *ctx)
       bi_compute_liveness_ssa(ctx);
       reuse_tex = bi_calc_register_demand(ctx) + 2 <= limit;
    }
+   const bool reuse_wls = ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
+                          (pan_g2_bda_push() & BITFIELD_BIT(9));
    bi_foreach_block(ctx, block) {
       struct tex_pair previous = {0};
+      struct wls_pairs wls = {0};
       bi_foreach_instr_in_block(block, I) {
          bi_foreach_src(I, s) {
             if (bi_is_null(I->src[s]) || s >= 4)
@@ -122,7 +154,8 @@ va_lower_split_64bit(bi_context *ctx)
             /* Only split if the instruction expects 64-bit inputs as two separate
              * sources. */
             if (info.size == VA_SIZE_64 && bi_count_read_registers(I, s) == 1)
-               lower_split_src(ctx, I, s, lut, reuse_tex ? &previous : NULL);
+               lower_split_src(ctx, I, s, lut, reuse_tex ? &previous : NULL,
+                               reuse_wls ? &wls : NULL);
          }
       }
    }

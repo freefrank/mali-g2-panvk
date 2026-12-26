@@ -534,7 +534,7 @@ get_shared_wls(struct panvk_device *dev, uint32_t n, uint32_t size)
  * its own that fits, or allocates one. Both become free again when a barrier
  * waits on all compute iterators (emit_barrier_csf()). */
 static uint64_t
-alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
+alloc_wls_block(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_wls_cache *cache = &cmdbuf->wls;
@@ -571,6 +571,18 @@ alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
       };
    }
 
+   return gpu;
+}
+
+static uint64_t
+alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
+{
+   if (PAN_ARCH != 15 || !(pan_g2_bda_push() & BITFIELD_BIT(9)))
+      return alloc_wls_block(cmdbuf, size);
+
+   uint64_t gpu = alloc_wls_block(cmdbuf, size + PAN_G2_WLS_MIN_LO);
+   if (gpu && (uint32_t)gpu < PAN_G2_WLS_MIN_LO)
+      gpu += PAN_G2_WLS_MIN_LO;
    return gpu;
 }
 

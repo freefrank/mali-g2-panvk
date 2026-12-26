@@ -1,0 +1,46 @@
+#version 450
+// Workgroup memory at "variable + constant", the variable below zero and the constant up to the end of
+// the 32 KiB: PAN_G2_BDA_PUSH bit 9 puts the constant into the message. Reference: analysis/wls_offset.py.
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0, std430) writeonly buffer Output { uvec4 result[]; };
+layout(push_constant) uniform Push { int word[32]; } pc; // vulkan_csrun: 1, 2, 3, ...
+shared uint big[7936];
+shared uvec4 wide[64];
+
+void main()
+{
+   uint lane = gl_LocalInvocationID.x;
+   uint id = gl_GlobalInvocationID.x;
+   uint seed = (id + 7u) * 2654435769u;
+   int v = int(lane) - pc.word[29]; // lane - 30
+
+   big[v + 30] = seed;
+   big[v + 62] = seed ^ 0x5bd1e995u;
+   big[v + 94] = seed + 3u;
+   big[v + 3230] = seed * 5u;
+   big[v + 7934] = ~seed;
+   int w = int(lane) - pc.word[31]; // lane - 32
+   wide[w + 32] = uvec4(seed, seed + 1u, seed * 3u, seed ^ 9u);
+   wide[w + 64] = uvec4(~seed, seed >> 3u, seed - 5u, seed * 7u);
+   barrier();
+
+   uint peer = (lane + 13u) & 31u;
+   int p = int(peer) - pc.word[29];
+   uint a = big[p + 30] + big[p + 62] * 3u;
+   uint b = big[p + 3230] ^ big[p + 7934];
+   int q = int(peer) - pc.word[31];
+   uvec4 c = wide[q + 32] ^ wide[q + 64];
+   uint d = 0u;
+   for (int i = 0; i < 1 + int(lane & 3u); i++) {
+      d = d * 31u + big[p + 94];
+      if (((lane + uint(i)) & 1u) != 0u)
+         d ^= big[p + 30] + big[p + 3230];
+      p = int((peer + uint(i) + 1u) & 31u) - pc.word[29];
+   }
+   barrier();
+   atomicAdd(big[(v + 30) & 3], lane + 1u);
+   big[v + 62] = d;
+   barrier();
+   uint e = big[(v + 31) & 3] + big[v + 62];
+   result[id] = uvec4(a ^ c.x, b + c.y, d ^ c.z, e ^ c.w);
+}
