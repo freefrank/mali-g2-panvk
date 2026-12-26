@@ -1154,6 +1154,7 @@ void panvk_per_arch(g2_poly_throttle)(struct panvk_cmd_buffer *cmdbuf);
 bool panvk_per_arch(g2_sbw_wait)(struct panvk_cmd_buffer *cmdbuf, uint32_t dst,
                                  uint32_t src, int32_t point);
 unsigned panvk_per_arch(g2_ird_mode)(void);
+bool panvk_per_arch(g2_inv_begin)(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue);
 void panvk_per_arch(g2_inv_now)(struct panvk_cmd_buffer *cmdbuf, uint32_t subqueue);
 /* PANVK_G2_MARK, see panvk_vX_cmd_dispatch.c. */
 void panvk_per_arch(g2_mark_report)(struct panvk_device *dev);

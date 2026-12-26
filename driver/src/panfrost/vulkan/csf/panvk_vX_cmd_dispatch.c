@@ -844,8 +844,15 @@ panvk_per_arch(cmd_dispatch_shader)(
 
    struct cs_builder *b = panvk_get_cs_builder(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
 #if PAN_ARCH == 15
-   if (cs->info.reads_images)
-      panvk_per_arch(g2_inv_now)(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   STATIC_ASSERT(PANVK_SB_LS == PANVK_SB_IMM_FLUSH);
+   bool wait_inv = cs->info.reads_images &&
+                   panvk_per_arch(g2_inv_begin)(cmdbuf, PANVK_SUBQUEUE_COMPUTE);
+   if (wait_inv && (!(debug_get_option_g2_dispatch_pack() & 32) ||
+                    cs->gs.poly || cmdbuf->state.g2_meta_compute || cs_cur_block(b) ||
+                    cmdbuf->state.cond_render.enabled || b->cur_ls_tracker->pending_stores)) {
+      cs_wait_slot(b, SB_ID(IMM_FLUSH));
+      wait_inv = false;
+   }
 #endif
 
    cs_update_compute_ctx(b) {
@@ -882,6 +889,13 @@ panvk_per_arch(cmd_dispatch_shader)(
                       info->indirect.buffer_dev_addr);
          cs_load_to(b, cs_sr_reg_tuple(b, COMPUTE, JOB_SIZE_X, 3),
                     cs_scratch_reg64(b, 0), BITFIELD_MASK(3), 0);
+      }
+#if PAN_ARCH == 15
+      if (wait_inv)
+         cs_wait_slot(b, SB_ID(IMM_FLUSH));
+#endif
+
+      if (indirect) {
 #if PAN_ARCH == 15
          if (patch_num_wg || !(debug_get_option_g2_dispatch_pack() & 16))
 #endif

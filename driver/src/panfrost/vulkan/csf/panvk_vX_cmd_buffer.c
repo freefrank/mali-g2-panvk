@@ -479,11 +479,11 @@ g2_inv_defer(struct panvk_cmd_buffer *cmdbuf, uint32_t i, struct panvk_cache_flu
 }
 
 /* Subqueue i is about to run a shader that reads images, and has done its waits. */
-void
-panvk_per_arch(g2_inv_now)(struct panvk_cmd_buffer *cmdbuf, uint32_t i)
+bool
+panvk_per_arch(g2_inv_begin)(struct panvk_cmd_buffer *cmdbuf, uint32_t i)
 {
    if (!(cmdbuf->state.g2_inv_owed & BITFIELD_BIT(i)))
-      return;
+      return false;
 
    struct cs_builder *b = &cmdbuf->state.cs[i].builder;
    struct cs_index flush_id = cs_scratch_reg32(b, 0);
@@ -492,9 +492,16 @@ panvk_per_arch(g2_inv_now)(struct panvk_cmd_buffer *cmdbuf, uint32_t i)
    cs_flush_caches(b, MALI_CS_FLUSH_MODE_NONE, MALI_CS_FLUSH_MODE_NONE,
                    MALI_CS_OTHER_FLUSH_MODE_INVALIDATE, flush_id,
                    cs_defer(SB_IMM_MASK, SB_ID(IMM_FLUSH)));
-   cs_wait_slot(b, SB_ID(IMM_FLUSH));
    cmdbuf->state.g2_inv_owed &= ~BITFIELD_BIT(i);
    panvk_g2_rec_stat(PANVK_G2_REC_INV_NOW);
+   return true;
+}
+
+void
+panvk_per_arch(g2_inv_now)(struct panvk_cmd_buffer *cmdbuf, uint32_t i)
+{
+   if (panvk_per_arch(g2_inv_begin)(cmdbuf, i))
+      cs_wait_slot(&cmdbuf->state.cs[i].builder, SB_ID(IMM_FLUSH));
 }
 #endif
 /* Measurement only, unsafe: drop parts of pipeline barriers that don't involve
