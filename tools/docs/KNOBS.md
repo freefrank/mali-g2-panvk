@@ -183,6 +183,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_G2_SKIP_OPS` | 0 | **不安全，只测量**。位 0 丢掉 `vkCmdClearAttachments`，位 1 丢掉写 AFBC 的 `vkCmdCopyImage2`（2.12） |
 | `PANVK_G2_FRAG_SKIP` | 0 | 只测量：W×10000+H，渲染区域为 W×H 的 pass 片元范围缩成一个 tile，输出错误（2.14） |
 | `PANVK_G2_FS_REGS_MIN` | 0 | **只测量**：片元 SPD 声明的寄存器数至少为该值（只往上取整），同一个二进制按更低占用率跑（2.16） |
+| `PANVK_G2_ALPHA_ONE` | **0**（2.72 §188） | 1 在 v15 单采样目标上按附件检查四分量浮点输出，要求单次写入且 alpha 可静态确定为 1。全通道写入，两路均为 ADD、目标因子均为 ONE_MINUS_SRC_ALPHA，RGB 源为 ONE 或 SRC_ALPHA，alpha 源为 ONE。RGBA8、BGRA8 UNORM 直接写，RGBA8 sRGB 保留硬件混合并把目标因子改为零。排除双源输出、读取颜色输出、逻辑操作、alpha-to-one 和旧式抖动。开启诊断时查 `alpha_one` 记录。 |
 | `PANVK_G2_EMPTY_CLEAR` | **2**（2.67 起） | 位 0：只用于测量，零 draw、只清整张线性颜色图的 pass 不跑（之后的 LOAD 会读到旧内容）。位 1：只对 Android 交换链图（无 STORAGE / INPUT_ATTACHMENT 用途），清屏 pass 不跑，下一个覆盖整图的 LOAD + STORE pass 改成 CLEAR；遇到别的布局的图像屏障、别的用法、`ExecuteCommands`、`EndCommandBuffer` 时补发 `CmdClearColorImage`。位 2：只用于测试，不限交换链 |
 | `PANVK_G2_ANB_CRC` | **1**（2.68 起） | 1：Android 交换链图像用单独的 BO 放 CRC 表，开 transaction elimination（带 STORAGE usage 的不开）；2：带 STORAGE 也开，只用于测量。LOR 上无收益（2.21） |
 | `PANVK_G2_WSI_AFBC` | **1**（2.69 起；Linux 版 **0**，2.72） | 交换链（以及 Android 16 loader 用来定交换链 usage 的 `android_ahb_image_usage`）不再带 `MALI_GRALLOC_USAGE_NO_AFBC`，按 gralloc 报的布局导入（含 XRing gralloc 的 `0x0800000000000071`），不能用就拒绝。0 恢复 linear |

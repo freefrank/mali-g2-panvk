@@ -769,6 +769,43 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
   格式 100 的掩码 1 和格式 83 的掩码 3 覆盖全部实际通道。格式 83 改用 1 时，G 须保留清屏值。多附件的第三张仅写 R、B。将三套完整回读放在同一目录，执行 `(set -e; for i in r rg3 rg1 mrt; do cmp "old-$i" "new-$i"; cmp "lvp-$i" "new-$i"; done)`，逐字节核对整图。
 
+  **常量 alpha 混合回归（2.72 §188）。** `FSRUN_BLEND` 默认不设，关闭混合。图形回放可选 `over`（预乘）、`straight`（非预乘）或 `add`（相加），所有颜色附件都须支持混合。在空目录编译[分层顶点程序](../fixtures/fsrun_colormask.vert)和[片元程序](../fixtures/fsrun_alpha_one.frag)，同步后为每个平台准备独立目录。设 `FSRUN` 和 `DRIVER` 为对应的回放程序和驱动库。
+
+  ```sh
+  glslangValidator -V "$REPO/tools/fixtures/fsrun_colormask.vert" -o layers.spv
+  for variant in ONE HALF DYNAMIC MRT; do
+    glslangValidator -V -D"$variant"=1 "$REPO/tools/fixtures/fsrun_alpha_one.frag" -o "$variant.spv"
+  done
+  (
+    set -e
+    export FSRUN_VS=layers.spv FSRUN_VERTICES=18 FSRUN_DRAWS=1 FSRUN_CCLEAR=1
+    export PANVK_G2_DIAGNOSTICS=1 MESA_SHADER_CACHE_DISABLE=true
+    for spec in ONE-over-37-15 ONE-over-44-15 ONE-straight-37-15 ONE-straight-44-15 \
+                ONE-over-43-15 ONE-straight-43-15 ONE-over-37-7 ONE-over-43-7 ONE-add-37-15 \
+                HALF-over-37-15 DYNAMIC-over-43-15 DYNAMIC-straight-37-15 MRT-over-37,43-15,15; do
+      IFS=-; set -- $spec; unset IFS
+      shader=$1; export FSRUN_BLEND=$2 FSRUN_WRITE_MASK=$4 FSRUN_RT=0
+      if [ "$shader" = MRT ]; then export FSRUN_RT=all; fi
+      IFS=,; set -- $3; unset IFS
+      for samples in 1 4; do
+        if [ "$shader" = MRT ] && [ "$samples" = 4 ]; then continue; fi
+        tag=$spec-$samples
+        for mode in 0 1; do
+          export PANVK_G2_TRACE_FILE="$PWD/$tag-$mode.log"
+          : > "$PANVK_G2_TRACE_FILE"
+          PANVK_G2_ALPHA_ONE=$mode FSRUN_SAMPLES=$samples FSRUN_DUMP="$tag-$mode.raw" \
+            "$FSRUN" "$DRIVER" "$shader.spv" 256 256 1 "$@"
+        done
+        cmp "$tag-0.raw" "$tag-1.raw"
+      done
+    done
+  )
+  ```
+
+  每次绘制六层。查 `alpha_one` 日志，只有单采样、常量 1、全掩码、`over` 或 `straight` 且格式为 37、44 或 43 的附件可命中。格式 43 为 sRGB，须保留固定功能混合的舍入。这个 MRT 用例中只有第一个附件命中，第二个使用动态 alpha。两端共 50 对整图逐字节一致，命中 14 次。另用 96322 原片元程序配合自制顶点程序的 14 对回读也一致。
+
+  另用[舍入边界程序](../fixtures/fsrun_alpha_edge.frag)检查线性与 sRGB 的半个量化步长附近以及超出 [0,1] 的颜色。编译为 `edge.spv`，使用默认全屏三角形，256×256、单采样、一次绘制。分别在格式 37 和 43 上用 `over` 和 `straight` 各比一次开关前后的原始回读。
+
   **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
 
   2.72 §142 起另报外存写入量及停顿、LSC 读写、DVS 和 varying 计数。图形回放加 `--graphics --paired-metrics` 及 `--paired-baseline old`，可看 `position_wait_per_warp`（位置等待 / 位置 warp）和 `tiler_cycles_per_triangle`（分块活跃周期 / 三角形）。任一侧分母为零时跳过该对的相应比值。
