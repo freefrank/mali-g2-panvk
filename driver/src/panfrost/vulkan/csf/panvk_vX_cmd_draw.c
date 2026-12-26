@@ -3521,20 +3521,14 @@ g2_copy_promoted_consts_ds(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b
    if (!nruns || !fau.gpu)
       return;
 
-   uint64_t ptrs[PANVK_G2_MAX_PROMO_RUNS];
-   unsigned words[PANVK_G2_MAX_PROMO_RUNS];
-   uint32_t sizes[PANVK_G2_MAX_PROMO_RUNS];
-   for (uint32_t i = 0; i < nruns; i++) {
-      if (known_ptrs) {
-         ptrs[i] = known_ptrs[i];
-         words[i] = known_words[i];
-      } else {
-         ptrs[i] = g2_promo_run_src_ds(cmdbuf, desc_state, &shader->fau.promo[i], &words[i]);
-      }
-      if (g2_promo_run_is_size(&shader->fau.promo[i])) {
-         sizes[i] = (uint32_t)ptrs[i];
-         ptrs[i] = 0; /* nothing to store from the command stream */
-      }
+   uint64_t resolved_ptrs[PANVK_G2_MAX_PROMO_RUNS];
+   uint32_t resolved_words[PANVK_G2_MAX_PROMO_RUNS];
+   if (!known_ptrs) {
+      for (uint32_t i = 0; i < nruns; i++)
+         resolved_ptrs[i] = g2_promo_run_src_ds(cmdbuf, desc_state, &shader->fau.promo[i],
+                                                &resolved_words[i]);
+      known_ptrs = resolved_ptrs;
+      known_words = resolved_words;
    }
 
    const unsigned data_regs = 40;
@@ -3561,11 +3555,11 @@ g2_copy_promoted_consts_ds(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b
             unsigned breg = 0;
             for (uint32_t j = first; j < i;) {
                const struct panvk_g2_promo_run *q = &shader->fau.promo[j];
-               if (!ptrs[j++])
+               if (!known_words[j++])
                   continue;
 
                unsigned end_word = q->fau_word + q->nwords;
-               while (j < i && shader->fau.promo[j].fau_word == end_word && ptrs[j])
+               while (j < i && shader->fau.promo[j].fau_word == end_word && known_words[j])
                   end_word += shader->fau.promo[j++].nwords;
 
                for (unsigned word = q->fau_word; word < end_word;) {
@@ -3585,9 +3579,9 @@ g2_copy_promoted_consts_ds(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b
             cs_flush_stores(b);
          }
 
-         const uint64_t ptr = ptrs[i];
+         const uint64_t ptr = known_ptrs[i];
          if (g2_promo_run_is_size(run)) {
-            fau_cpu[run->fau_word] = (uint32_t)sizes[i];
+            fau_cpu[run->fau_word] = (uint32_t)ptr;
             continue;
          }
          if (!ptr) {
@@ -3600,10 +3594,10 @@ g2_copy_promoted_consts_ds(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b
             cs_move64_to(b, src, ptr);
             cur_ptr = ptr;
          }
-         cs_load_to(b, cs_scratch_reg_tuple(b, reg, words[i]), src,
-                    BITFIELD_MASK(words[i]), run->src_off);
+         cs_load_to(b, cs_scratch_reg_tuple(b, reg, known_words[i]), src,
+                    BITFIELD_MASK(known_words[i]), run->src_off);
          /* Words beyond the bound range read zero. */
-         for (unsigned w = words[i]; w < run->nwords; w++)
+         for (unsigned w = known_words[i]; w < run->nwords; w++)
             cs_move32_to(b, cs_scratch_reg32(b, reg + w), 0);
          reg += run->nwords;
          any = true;
@@ -3858,40 +3852,45 @@ g2_promo_reuse(struct panvk_cmd_buffer *cmdbuf, unsigned stage,
 {
    __typeof__(cmdbuf->state.g2_promo_last[0]) *l = &cmdbuf->state.g2_promo_last[stage];
    uint32_t n = shader->fau.promo_count;
-   uint64_t ptrs[PANVK_G2_MAX_PROMO_RUNS];
-   uint32_t words[PANVK_G2_MAX_PROMO_RUNS];
 
    STATIC_ASSERT(ARRAY_SIZE(l->ptrs) == PANVK_G2_MAX_PROMO_RUNS);
    *known = false;
    if (!debug_get_option_g2_promo_reuse() || !n)
       return false;
 
+   if (shader->fau.indexed.stride && n == PANVK_G2_MAX_PROMO_RUNS) {
+      l->shader = NULL;
+      return false;
+   }
+
+   bool hit = !dirty && l->fau && l->fau == cur_fau && l->shader == shader &&
+              l->gen == cmdbuf->state.g2_write_gen;
    for (uint32_t i = 0; i < n; i++) {
-      unsigned w;
-      ptrs[i] = g2_promo_run_src(cmdbuf, &shader->fau.promo[i], &w);
-      words[i] = w;
+      unsigned words;
+      const uint64_t ptr = g2_promo_run_src(cmdbuf, &shader->fau.promo[i], &words);
+      if (hit && l->ptrs[i] == ptr && l->words[i] == words)
+         continue;
+      hit = false;
+      l->ptrs[i] = ptr;
+      l->words[i] = words;
    }
 
    if (shader->fau.indexed.stride) {
-      if (n == PANVK_G2_MAX_PROMO_RUNS) {
-         l->shader = NULL;
-         return false;
-      }
       uint64_t size;
-      ptrs[n] = g2_ubo_source(&cmdbuf->state.gfx.desc_state, &shader->fau.indexed.buffer, &size);
-      words[n++] = MIN2(size, UINT32_MAX) / 4;
+      const uint64_t ptr =
+         g2_ubo_source(&cmdbuf->state.gfx.desc_state, &shader->fau.indexed.buffer, &size);
+      const uint32_t words = MIN2(size, UINT32_MAX) / 4;
+      if (!hit || l->ptrs[n] != ptr || l->words[n] != words) {
+         hit = false;
+         l->ptrs[n] = ptr;
+         l->words[n] = words;
+      }
    }
 
-   const bool hit = !dirty && l->fau && l->fau == cur_fau && l->shader == shader &&
-                    l->gen == cmdbuf->state.g2_write_gen &&
-                    !memcmp(l->ptrs, ptrs, n * sizeof(ptrs[0])) &&
-                    !memcmp(l->words, words, n * sizeof(words[0]));
    if (!hit) {
       l->shader = shader;
       l->gen = cmdbuf->state.g2_write_gen;
       l->fau = 0;
-      memcpy(l->ptrs, ptrs, n * sizeof(ptrs[0]));
-      memcpy(l->words, words, n * sizeof(words[0]));
    }
    *known = true;
    return hit;

@@ -59,6 +59,9 @@ def main():
         exe = Path(tmp) / "check_attachment_reads"
         build_test(args.build.resolve(), exe, "draw")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_promo_copy"
+        build_test(args.build.resolve(), exe, "draw")
+        subprocess.run([exe], check=True, env=dict(os.environ, PANVK_G2_PROMO_REUSE="1"))
         exe = Path(tmp) / "check_wls_transpose"
         build_test(args.build.resolve(), exe, "shader")
         subprocess.run([exe], check=True)
