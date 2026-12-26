@@ -1,5 +1,7 @@
 /* Conservative fragment depth, including directions in which an early test is invalid.
  * usage: vulkan_zs driver.so [layout|-1] [compare|-1] [flags|-1] [iterations]
+ * Build with ZS_DERIV=1 to write depth before demote and check fine derivatives
+ * afterwards. A mismatch flips bit 31 (X) or 30 (Y) of the expected color.
  * layout: 0 arbitrary, 1 unchanged, 2 greater, 3 less. compare uses VkCompareOp (0..7).
  * flags: 0 normal, 1 no depth write, 2 discard, 4 increment stencil on depth failure,
  * 8 increment stencil on stencil failure, 16 enable zero depth bias, 32 occlusion query,
@@ -27,6 +29,10 @@
 #include <string.h>
 #include <time.h>
 #include "zs_spv.h"
+
+#ifndef ZS_DERIV
+#define ZS_DERIV 0
+#endif
 
 static unsigned W = 64, H = 48;
 #define PIXELS (W * H)
@@ -117,7 +123,7 @@ pipeline(unsigned shader, VkCompareOp op, unsigned flags)
       .depthBiasEnable = (flags & 16) != 0, .lineWidth = 1};
    VkPipelineMultisampleStateCreateInfo ms = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
-      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT};
+      .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT, .alphaToCoverageEnable = VK_FALSE};
    VkStencilOpState stencil = {.failOp = flags & 8 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
       .passOp = flags & 64 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
       .depthFailOp = flags & 4 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
@@ -193,7 +199,7 @@ main(int argc, char **argv)
    }
    if (!create) create = (PFN_vkCreateInstance)get(NULL, "vkCreateInstance");
    VkApplicationInfo app = {.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
-      .pApplicationName = "g2_zs", .apiVersion = VK_API_VERSION_1_1};
+      .pApplicationName = "g2_zs", .apiVersion = ZS_DERIV ? VK_API_VERSION_1_3 : VK_API_VERSION_1_1};
    VkInstanceCreateInfo ici = {.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app};
    VkInstance instance;
    CHECK(create(&ici, NULL, &instance));
@@ -202,6 +208,9 @@ main(int argc, char **argv)
    LOAD(vkGetPhysicalDeviceProperties);
    LOAD(vkGetPhysicalDeviceMemoryProperties);
    LOAD(vkGetPhysicalDeviceFeatures);
+#if ZS_DERIV
+   LOAD(vkGetPhysicalDeviceFeatures2);
+#endif
    LOAD(vkGetPhysicalDeviceQueueFamilyProperties);
    LOAD(vkGetPhysicalDeviceFormatProperties);
    LOAD(vkCreateDevice);
@@ -245,7 +254,22 @@ main(int argc, char **argv)
       .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
    VkDeviceCreateInfo di = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &qi, .pEnabledFeatures = &enabled};
+#if ZS_DERIV
+   VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures demote = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_DEMOTE_TO_HELPER_INVOCATION_FEATURES};
+   VkPhysicalDeviceFeatures2 features = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &demote};
+   vkGetPhysicalDeviceFeatures2(physical, &features);
+   if (props.apiVersion < VK_API_VERSION_1_3 || !demote.shaderDemoteToHelperInvocation) {
+      fprintf(stderr, "ZS_ERROR requires Vulkan 1.3 and shaderDemoteToHelperInvocation\n");
+      return 1;
+   }
+   di.pNext = &demote;
+#endif
    CHECK(vkCreateDevice(physical, &di, NULL, &device));
+   printf("ZS_FEATURES precise=%u demote=%d deriv=%d samples=1 a2c=0\n",
+          enabled.occlusionQueryPrecise, ZS_DERIV, ZS_DERIV);
+   fflush(stdout);
 #define F(n) n = (PFN_##n)vkGetDeviceProcAddr(device, #n); if (!n) return 1;
    DEVICE_FUNCS(F)
    DESCRIPTOR_FUNCS(F)
