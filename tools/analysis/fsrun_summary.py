@@ -69,7 +69,7 @@ def windows(lines, skip, graphics=False, *, targets=None):
     return runs
 
 
-def paired_runs(runs, baseline, end):
+def paired_runs(runs, baseline, end, *, allow_empty_sessions=False):
     cases = defaultdict(list)
     for run in runs:
         cases[run["case"]].append(run)
@@ -97,15 +97,36 @@ def paired_runs(runs, baseline, end):
                 a, b = b, a
             deltas.append(b["submit_us"] - a["submit_us"])
             by_first[first].append(deltas[-1])
-        if not deltas:
+        if not deltas and not allow_empty_sessions:
             raise ValueError(f"No complete counter pairs for {case}")
         comparisons.append(dict(case=case, baseline=baseline, variant=variant,
                                 dropped_pairs=len(group) // 2 - len(deltas),
-                                median_gap_us=statistics.median(gaps) / 1000,
+                                median_gap_us=statistics.median(gaps) / 1000 if gaps else None,
                                 by_first={mode: dict(pairs=len(values),
                                                     median_delta_us=statistics.median(values))
                                           for mode, values in by_first.items()},
-                                delta_us=deltas, median_delta_us=statistics.median(deltas)))
+                                delta_us=deltas,
+                                median_delta_us=statistics.median(deltas) if deltas else None))
+    if allow_empty_sessions:
+        signatures = {}
+        retained = set()
+        for row in comparisons:
+            case = row["case"]
+            base = re.sub(r"@[1-9][0-9]*$", "", case)
+            group = cases[case]
+            signature = (row["variant"], group[0]["frames"], group[0]["passes"], group[0]["hash"])
+            if signatures.setdefault(base, signature) != signature:
+                raise ValueError(f"Different variants, outputs or workloads across sessions for {base}")
+            if base != case and row["delta_us"]:
+                retained.add(base)
+        for row in comparisons:
+            if row["delta_us"]:
+                continue
+            case = row["case"]
+            base = re.sub(r"@[1-9][0-9]*$", "", case)
+            if base == case or base not in retained:
+                raise ValueError(f"No complete counter pairs for {case} or another session of the same case")
+            row["drop_reason"] = "Counter stream ended before first complete pair"
     return kept, comparisons
 
 
@@ -221,11 +242,13 @@ def metric_changes(pairs, graphics=False):
 
 
 def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False, targets=None,
-              window_totals=False, metrics=False, clocks=None):
+              window_totals=False, metrics=False, clocks=None, allow_empty_sessions=False):
     if clocks is not None and not metrics:
         raise ValueError("--clocks requires --paired-metrics")
     if metrics and paired_baseline is None:
         raise ValueError("--paired-metrics requires --paired-baseline")
+    if allow_empty_sessions and paired_baseline is None:
+        raise ValueError("--allow-empty-sessions requires --paired-baseline")
     runs = windows(lines, skip, graphics, targets=targets)
     graphics = graphics or targets is not None
     if window_totals:
@@ -261,7 +284,12 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False, ta
 
     summary = dict(samples=samples)
     if paired_baseline is not None:
-        runs, summary["pairs"] = paired_runs(runs, paired_baseline, previous)
+        runs, summary["pairs"] = paired_runs(runs, paired_baseline, previous,
+                                           allow_empty_sessions=allow_empty_sessions)
+        if allow_empty_sessions:
+            summary["dropped_sessions"] = [
+                dict(case=row["case"], dropped_pairs=row["dropped_pairs"], reason=row["drop_reason"])
+                for row in summary["pairs"] if "drop_reason" in row]
     groups = defaultdict(list)
     for run in runs:
         if not run["samples"]:
@@ -298,6 +326,9 @@ def main():
     parser.add_argument("--skip", type=int, default=0, help="discard leading warmup runs")
     parser.add_argument("--paired-baseline", metavar="MODE",
                         help="pair successive runs per case, dropping pairs past counter end")
+    parser.add_argument("--allow-empty-sessions", action="store_true",
+                        help="report and discard case@N sessions with no complete counter pairs, "
+                             "requiring a matching retained session of the same case and --paired-baseline")
     parser.add_argument("--paired-metrics", action="store_true",
                         help="pool case@N sessions and report median paired percent changes "
                              "and counts of lower values, excluding zero baselines per metric")
@@ -317,7 +348,8 @@ def main():
                 raise ValueError("Expected clock timeline, got null")
             summary = summarize(log, stream, args.skip, args.paired_baseline,
                                 graphics=args.graphics, targets=args.targets, window_totals=args.window_totals,
-                                metrics=args.paired_metrics, clocks=clocks)
+                                metrics=args.paired_metrics, clocks=clocks,
+                                allow_empty_sessions=args.allow_empty_sessions)
             print(json.dumps(summary, indent=None if args.window_totals else 2))
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))

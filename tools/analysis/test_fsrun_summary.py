@@ -234,6 +234,88 @@ class FsrunSummaryTest(unittest.TestCase):
             self.assertNotIn("GPU_ACTIVE", row["metrics"])
             self.assertEqual(result["pairs"][1]["dropped_pairs"], 1)
 
+    def test_empty_session_requires_opt_in_and_reports_all_dropped_pairs(self):
+        text = (log("x@1 ref", 0, 10, us=100) + log("x@1 alt", 10, 20, us=80) +
+                log("x@2 alt", 20, 30) + log("x@2 ref", 30, 40) +
+                log("x@2 ref", 40, 50) + log("x@2 alt", 50, 60))
+        data = sample(0, 6) + sample(10, 3) + sample(20, 12)
+        with self.assertRaisesRegex(ValueError, "No complete counter pairs for x@2"):
+            summarize(text.splitlines(), io.BytesIO(data), paired_baseline="ref")
+        for detail in (False, True):
+            result = summarize(text.splitlines(), io.BytesIO(data), paired_baseline="ref",
+                               metrics=True, window_totals=detail, allow_empty_sessions=True)
+            complete, dropped = result["pairs"]
+            self.assertEqual(complete["delta_us"], [-20])
+            self.assertEqual(dropped["case"], "x@2")
+            self.assertEqual(dropped["dropped_pairs"], 2)
+            self.assertEqual(dropped["delta_us"], [])
+            self.assertIsNone(dropped["median_delta_us"])
+            self.assertIsNone(dropped["median_gap_us"])
+            self.assertEqual(result["dropped_sessions"], [
+                dict(case="x@2", dropped_pairs=2, reason=dropped["drop_reason"])])
+            row, = result["paired_metrics"]
+            self.assertEqual((row["case"], row["pairs"]), ("x", 1))
+            self.assertEqual(row["metrics"]["submit_us"]["median_pct"], -20)
+            self.assertEqual(row["metrics"]["ITER_COMP_ACTIVE"]["median_pct"], -50)
+            self.assertEqual({r["case"] for r in result["medians"]}, {"x@1"})
+            if detail:
+                self.assertEqual([r["start"] for r in result["windows"]], [0, 10])
+
+    def test_empty_session_option_requires_paired_baseline(self):
+        with self.assertRaisesRegex(ValueError, "--allow-empty-sessions requires --paired-baseline"):
+            summarize(log("x@1 ref", 0, 10).splitlines(), io.BytesIO(sample(0, 1)),
+                      allow_empty_sessions=True)
+
+    def test_empty_session_option_preserves_valid_and_partially_covered_sessions(self):
+        text = (log("x@1 ref", 0, 10) + log("x@1 alt", 10, 20) +
+                log("x@2 alt", 20, 30) + log("x@2 ref", 30, 40) +
+                log("x@2 ref", 40, 50) + log("x@2 alt", 50, 60))
+        data = b"".join(sample(t, 6) for t in range(0, 50, 10))
+        args = dict(paired_baseline="ref", metrics=True, window_totals=True)
+        strict = summarize(text.splitlines(), io.BytesIO(data), **args)
+        recovery = summarize(text.splitlines(), io.BytesIO(data), allow_empty_sessions=True, **args)
+        self.assertEqual(recovery.pop("dropped_sessions"), [])
+        self.assertEqual(recovery, strict)
+
+    def test_empty_sessions_need_another_complete_session_of_the_same_case(self):
+        first = log("x@1 ref", 0, 10) + log("x@1 alt", 10, 20)
+        last = log("x@2 ref", 20, 30) + log("x@2 alt", 30, 40)
+        data = sample(0, 6) + sample(10, 6)
+        for text, raw in [
+                (first + last.replace("x@2", "y@2"), data),
+                (first.replace("x@1", "y@1") + last, data),
+                (first + last.replace("x@2", "x"), data),
+                (first.replace("x@1", "x") + last, data),
+                (first + last, sample(0, 6)),
+        ]:
+            with self.subTest(text=text, bytes=len(raw)), self.assertRaisesRegex(
+                    ValueError, "No complete counter pairs"):
+                summarize(text.splitlines(), io.BytesIO(raw), paired_baseline="ref",
+                          allow_empty_sessions=True)
+
+    def test_empty_session_still_checks_variant_output_and_workload_without_metrics(self):
+        first = log("x@1 ref", 0, 10) + log("x@1 alt", 10, 20)
+        last = log("x@2 ref", 20, 30) + log("x@2 alt", 30, 40)
+        data = sample(0, 6) + sample(10, 6)
+        for old, new in [("x@2 alt", "x@2 other"), ("abc", "def"),
+                         ("frames=2", "frames=1"), ("passes=3", "passes=6")]:
+            with self.subTest(change=(old, new)), self.assertRaisesRegex(ValueError, "across sessions"):
+                summarize((first + last.replace(old, new)).splitlines(), io.BytesIO(data),
+                          paired_baseline="ref", allow_empty_sessions=True)
+
+    def test_empty_session_rejects_malformed_pairs_and_missing_samples(self):
+        first = log("x@1 ref", 0, 10) + log("x@1 alt", 10, 20)
+        data = sample(0, 6) + sample(10, 6)
+        for last in [log("x@2 ref", 20, 30),
+                     log("x@2 alt", 20, 30) + log("x@2 alt", 30, 40),
+                     log("x@2 ref", 20, 30) + log("x@2 alt", 30, 40, "bad")]:
+            with self.subTest(last=last), self.assertRaises(ValueError):
+                summarize((first + last).splitlines(), io.BytesIO(data), paired_baseline="ref",
+                          allow_empty_sessions=True)
+        text = log("x@1 ref", 1, 2) + log("x@1 alt", 10, 20)
+        with self.assertRaisesRegex(ValueError, "No samples in window"):
+            summarize(text.splitlines(), io.BytesIO(data), paired_baseline="ref", allow_empty_sessions=True)
+
     def test_metrics_report_fragment_overlap_without_discarding_pairs(self):
         text = (log("ref", 0, 10) + log("alt", 10, 20, us=15) +
                 log("alt", 20, 30, us=8) + log("ref", 30, 40))
