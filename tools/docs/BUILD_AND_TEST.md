@@ -460,7 +460,7 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    - 景深 `197058` 用 `_dof_fullres.cs.hlsl_cs_main_6f1dd5dd8a66e104.spv`。核对 `s0b9` 偏移 137264、长度 64 字节。加载 `env.sh` 后再执行 `export FSRUN_NEAREST_s0b2=1`。网格 1220×1，回读 `s0b15`。要测间接命令，保留 `FSRUN_GROUPS=1220x1` 并加 `FSRUN_INDIRECT=1`。主机将 X、Y、1 写入参数缓冲区，实际发出 `vkCmdDispatchIndirect`。未指定网格时会拒绝运行。此方式不恢复上游 GPU 生成参数的依赖。
    - TAA `197075` 用 `_taa.cs.hlsl_cs_main_0.spv`。核对 `s0b9` 偏移 137328、长度 60 字节。用独立环境加载 `env.sh`，网格 160×92。默认回读 `s0b13`，另设 `FSRUN_OUTPUT=s0b14` 核对 `reference-s0b14.bin`。
    - 同一命令缓冲的 GI `196823` 和景深 LOD1 `197048`（2.72 §66）也分开导出。加载各自的 `env.sh`，设 `FSRUN_NEAREST_s0b2=1 FSRUN_ROBUST=1`。GI 网格 80×46，分别回读 `s0b30` 和 `s0b31`。LOD1 网格 12845×1，回读 `s0b15`，测间接任务时加 `FSRUN_INDIRECT=1`。
-   - **分支内图像写入（2.72 §123）。** 上述 GI 输入固定 `FSRUN_ROBUST=1`，同一 Linux 库用 `PAN_G2_GCM_VN=25476` 和 29572 只切换位 12（§123 原对照为 900 / 4996）。最近邻设 `FSRUN_NEAREST_s0b2=1`，线性取消该变量。每档先单次派发并分别核对两份回读，再按 §101 以 `--sessions 6 --pairs 24` 计时，每窗 51 次派发。用 `--window-totals` 复算，任一窗出现片元或分块活动时另行排除整对。主机 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [13 项地址与坐标回归](../analysis/check_store_lea.c)。
+   - **分支内图像写入（2.72 §123）。** 上述 GI 输入固定 `FSRUN_ROBUST=1`，同一 Linux 库用 `PAN_G2_GCM_VN=58244` 和 62340 只切换位 12（§123 原对照为 900 / 4996）。最近邻设 `FSRUN_NEAREST_s0b2=1`，线性取消该变量。每档先单次派发并分别核对两份回读，再按 §101 以 `--sessions 6 --pairs 24` 计时，每窗 51 次派发。用 `--window-totals` 复算，任一窗出现片元或分块活动时另行排除整对。主机 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [13 项地址与坐标回归](../analysis/check_store_lea.c)。
 
    上述比较只验证同一主机软件驱动的单次派发和整帧回放。另行计时时关闭诊断和输出导出，设 `FSRUN_WINDOW=1` 记录提交循环的 `CLOCK_MONOTONIC_RAW` 起止纳秒，排除初始化和读回。按同一时钟下的采样中点筛选计数器，再除以窗口内的派发次数。
 
@@ -897,7 +897,28 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
-**成组分支条件（2.72 §125）。** 主机 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [17 项 NIR 回归](../analysis/check_case_masks.c)。终版仅关片元位 13 用 Linux 21380、Android 16388，仅关计算位 14 用 Linux 13188、Android 8196。与默认 29572 / 24580 分别对照。两位同时关闭用 4996 / 4。§125 计时的试验库曾用位 13 同时切换两项，不能沿用到终版。
+**分支汇合后读取共享内存（2.72 §158）。** 上述 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [9 项 NIR 回归](../analysis/check_shared_select.c)，成功时输出 `shared select: 9 cases passed`。普通索引、同一值兼作固定输入、索引重复使用这三例应合并读取。分支内有写入或屏障、结果另有用途、基址不同、易失读取或存在第二对不同输入时，保留原有两次读取。变换前后均检查 NIR 和 SSA 支配关系。
+
+在仓库根目录运行 `python3 tools/fixtures/fsrun_shared_select.py "$DIR"`。[生成脚本](../fixtures/fsrun_shared_select.py) 用 `glslangValidator` 编译[计算着色器](../fixtures/fsrun_shared_select.comp)，用 `spirv-val` 检查三个变体，并生成对应的 64×32 R32F 参考图。`select` 按线程选择索引，`write` 还会写入共享内存并在屏障后读取邻居的值，`alias` 在两臂中共用一个固定输入。同步后进入生成目录，用同一 Linux 驱动对照关闭位 15 与默认值。Android 改用 24580 和 57348。
+
+```sh
+(
+  set -e
+  export FSRUN_TEX_FORMAT_b0=100 FSRUN_ROBUST=1 FSRUN_PASSES=1
+  for c in select write alias
+  do
+    for vn in 29572 62340
+    do
+      PAN_G2_GCM_VN="$vn" FSRUN_DUMP="$c-$vn.raw" vulkan_fsrun "$DRIVER" "$c.spv" 64 32 1
+      cmp "$c-$vn.raw" "$c.bin"
+    done
+  done
+)
+```
+
+三例只核对输出。复测 §158 的 Linux 长窗口时，另用景深首帧、拼接压力和半分辨率输入，各在独立环境加载对应的 `env.sh`。首帧加 `FSRUN_NEAREST_s0b2=1`。拼接压力用例须先用 `FSRUN_SSBO_s0b19=grid.bin` 绑定拼接后的图块列表，再把 `FSRUN_GROUPS` 从 `3648x1` 改为 `6984x1`。首帧、拼接压力、半分辨率分别为 1220、6984、912 组，`FSRUN_PASSES` 分别为 216、54、330。开启 `FSRUN_INDIRECT=1 FSRUN_ROBUST=1`，去掉 `FSRUN_DUMP`，每窗 1 帧。按 §101 用 `--pairs 16 --sessions 4` 交替测量，汇总加 `--paired-baseline base --window-totals --paired-metrics --clocks freq/timeline.json`。拼接压力用例的结果不能推算整帧收益。
+
+**成组分支条件（2.72 §125）。** 主机 [check_dispatch.py](../analysis/check_dispatch.py) 包含 [17 项 NIR 回归](../analysis/check_case_masks.c)。当前仅关片元位 13 用 Linux 54148、Android 16388，仅关计算位 14 用 Linux 45956、Android 8196。与默认 62340 / 24580 分别对照。两位同时关闭用 37764 / 4。§125 计时的试验库曾用位 13 同时切换两项，不能沿用到终版。
 
 在仓库根目录执行 `python3 tools/fixtures/fsrun_case_masks.py "$DIR"`。同步后进入生成目录，Linux 用下例核对 80 项条件的计算结果，Android 将两档换成 8196 和 24580。计时去掉 `FSRUN_DUMP`，改为 11 帧，每帧 48 次派发。
 
@@ -907,7 +928,7 @@ python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-h
   unset FSRUN_RT
   export FSRUN_GROUPS=64x1 FSRUN_ROBUST=1 FSRUN_PASSES=1
   export FSRUN_OUTPUT=s0b0 FSRUN_SSBO_s0b0=init.bin
-  for vn in 13188 29572
+  for vn in 45956 62340
   do
     PAN_G2_GCM_VN="$vn" FSRUN_DUMP=actual vulkan_fsrun "$DRIVER" masks.spv 4096 1 1
     cmp actual expected.bin
@@ -939,7 +960,7 @@ vulkan_fsrun "$DRIVER" "$SPV" 64 64 1 97 97 97 97 97 97 97 97
   for n in $sizes
   do
     . "./bounds-$n.env"
-    for vn in 29572 31620
+    for vn in 62340 64388
     do
       PAN_G2_GCM_VN="$vn" FSRUN_DUMP=actual vulkan_fsrun "$DRIVER" bounds.spv 1 1 2
       python3 fsrun_store_bounds.py check "$n" actual
@@ -1030,7 +1051,7 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
   export MESA_SHADER_CACHE_DISABLE=true FSRUN_PASSES=1
   for c in channels coord condition handle write
   do
-    for vn in 29572 30596
+    for vn in 62340 63364
     do
       PAN_G2_GCM_VN="$vn" FSRUN_DUMP="$c-$vn.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 32 1
       cmp "$c-$vn.raw" "$c.bin"
@@ -1039,7 +1060,7 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
 )
 ```
 
-**共享读取与循环外提（2.72 §111）。** 在仓库根目录执行 `python3 tools/fixtures/fsrun_shared_loop.py "$DIR"`，生成 6 份 SPIR-V、输入与 CPU 参考。同步后将 `DIR` 指向平板上的目录，`DRIVER` 用 glibc 库绝对路径。对照关闭位 8、9 与当前 Linux 默认值，保留位 12–14。
+**共享读取与循环外提（2.72 §111）。** 在仓库根目录执行 `python3 tools/fixtures/fsrun_shared_loop.py "$DIR"`，生成 6 份 SPIR-V、输入与 CPU 参考。同步后将 `DIR` 指向平板上的目录，`DRIVER` 用 glibc 库绝对路径。对照关闭位 8、9 与当前 Linux 默认值，保留位 12–15。
 
 ```sh
 (
@@ -1050,15 +1071,15 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
   unset PAN_G2_GCM_VN
   for c in odd live even dynamic barrier write
   do
-    PAN_G2_GCM_VN=28804 FSRUN_DUMP="$c-28804.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 64 1
+    PAN_G2_GCM_VN=61572 FSRUN_DUMP="$c-61572.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 64 1
     FSRUN_DUMP="$c-default.raw" vulkan_fsrun "$DRIVER" "$c.spv" 32 64 1
-    cmp "$c-28804.raw" "$c.bin"
+    cmp "$c-61572.raw" "$c.bin"
     cmp "$c-default.raw" "$c.bin"
   done
 )
 ```
 
-保留外提、只关闭配对用 29316。§111 原对照为 132 / 644 / 900。计时去掉 `FSRUN_DUMP`，对 `live` 和 `odd` 分别设 `FSRUN_PASSES=280`，按 §101 用 `--pairs 12 --sessions 4`。逐组检查先测顺序和耗时分布。
+保留外提、只关闭配对用 62084。§111 原对照为 132 / 644 / 900。计时去掉 `FSRUN_DUMP`，对 `live` 和 `odd` 分别设 `FSRUN_PASSES=280`，按 §101 用 `--pairs 12 --sessions 4`。逐组检查先测顺序和耗时分布。
 
 **计算循环不变量（2.72 §109）。** 在仓库根目录指定新目录 `DIR`，执行 `python3 tools/fixtures/fsrun_loop_alu.py "$DIR" --steps 8` 生成并验证 30 个固定 8 次迭代的用例。将输出放入平板目录并将 `DIR` 指向该目录，`DRIVER` 指向 glibc 库。下例只切换位 7，先比对两档的单次输出。§109 原对照为 4 / 132。
 
@@ -1069,7 +1090,7 @@ PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
   export FSRUN_OUTPUT=s0b0 FSRUN_SSBO_s0b0="$DIR/zero.bin" FSRUN_UBO_s0b1="$DIR/params8.bin"
   unset PAN_G2_GCM_VN
   for i in iter0-20 iter5-20; do
-    PAN_G2_GCM_VN=29444 FSRUN_DUMP="$i-old.bin" vulkan_fsrun "$DRIVER" "$DIR/$i.comp.spv" 256 256 1
+    PAN_G2_GCM_VN=62212 FSRUN_DUMP="$i-old.bin" vulkan_fsrun "$DRIVER" "$DIR/$i.comp.spv" 256 256 1
     FSRUN_DUMP="$i-new.bin" vulkan_fsrun "$DRIVER" "$DIR/$i.comp.spv" 256 256 1
     cmp "$i-old.bin" "$i-new.bin"
   done
@@ -1115,7 +1136,7 @@ FSRUN_GROUPS=128x32 FSRUN_ROBUST=1 FSRUN_INDIRECT=1 FSRUN_TEX_FORMAT_b0=109 \
 
 **计算纹理读取调度（2.72 §54）。** 普通用户将 `drv/quick465.zip` 解压到可写、可执行的目录，进入该目录，确认 `vulkan_fsrun` 有执行权限，运行 `sh wait_tex_check.sh /绝对路径/Android驱动.so`。[脚本](../device/wait_tex_check.sh) 对 [wait_tex.comp](../fixtures/wait_tex.comp) 的 128×128 和 512×512 输出按默认、位 26、位 26 加 29 正反序逐字节比对。应显示 `128 matched` 和 `512 matched`。此检查只比较三档输出。
 
-**有条件执行纹理聚集（2.72 §63）。** 在仓库根目录用 `glslangValidator -V tools/fixtures/guard_gather.comp -o guard.spv` 编译[正例](../fixtures/guard_gather.comp)，再加 `-DSHARED_GATHER` 编为 `shared.spv`。设 `FSRUN_ROBUST=1`，以普通用户运行 `vulkan_fsrun "$DRIVER" "$SPV" 256 256 1`。固定 Linux 库，`$SPV` 依次取上述两个文件，每个文件分别设 `PAN_G2_GCM_VN=29572` 和 `29636`（§63 原对照为 4 / 68），用不同 `FSRUN_DUMP` 文件逐字节比较同一模块两档输出。检查 NIR，正例开启后 `tg4` 应移入分支，反例还要在分支外读取采样值，两档应一致。
+**有条件执行纹理聚集（2.72 §63）。** 在仓库根目录用 `glslangValidator -V tools/fixtures/guard_gather.comp -o guard.spv` 编译[正例](../fixtures/guard_gather.comp)，再加 `-DSHARED_GATHER` 编为 `shared.spv`。设 `FSRUN_ROBUST=1`，以普通用户运行 `vulkan_fsrun "$DRIVER" "$SPV" 256 256 1`。固定 Linux 库，`$SPV` 依次取上述两个文件，每个文件分别设 `PAN_G2_GCM_VN=62340` 和 `62404`（§63 原对照为 4 / 68），用不同 `FSRUN_DUMP` 文件逐字节比较同一模块两档输出。检查 NIR，正例开启后 `tg4` 应移入分支，反例还要在分支外读取采样值，两档应一致。
 
 **移位与位运算合并（2.72 §74）。** 在仓库根目录编译 [shift_logic.comp](../fixtures/shift_logic.comp)，用 [shift_logic.py](../analysis/shift_logic.py) 生成 CPU 参考。覆盖 0–31 位动态移位、左右操作数、移位结果复用、算术右移和取反。用 Resilio 将 `shift.spv`、`ref.bin`、`zero.bin` 送到平板，在同一目录以普通用户运行下半段。`DRIVER` 指向 Linux 驱动库，保持 `PAN_G2_ISEL` 位 16 默认开启。每个线程写 12 个 32 位字，4096 个线程的输出应与参考逐字节一致。
 
@@ -1182,7 +1203,7 @@ SAMPLES=61 PANVK_G2_WLS_BUDGET_MB=108 PANVK_G2_DISPATCH_PACK=3 sh tablet.sh "$DR
 
 [grid_reuse](../device/grid_reuse_check.sh) 在同一管线和同一输出位置连续执行直接、间接、间接、直接派发，检查工作组数量是否刷新。每档跑 3 遍，确认 `0=5cf0af6e differ=0` 并核对整块 4 MiB 输出。用 `python tools/analysis/grid_reuse.py` 生成 CPU 参考摘要，附加 `grid_reuse.spv.out` 路径可定位首个不符字节。
 
-[spill_loop](../shaders/spill_loop.comp) 测 `PAN_G2_SPILL` 1、5、17，手动导出后用 `python tools/analysis/spill_pressure.py --groups 8 dump/spill_loop.spv.out` 核对。[branch_load](../shaders/branch_load.comp) 在 Android 测 `PAN_G2_GCM_VN` 24580 和 24596（Linux 仅切换位 4 用 29572 / 29588，原 Android 对照为 4 / 20），用 `python tools/analysis/branch_load.py` 生成 CPU 参考摘要。重建时在 WSL 仓库根目录执行以下命令。
+[spill_loop](../shaders/spill_loop.comp) 测 `PAN_G2_SPILL` 1、5、17，手动导出后用 `python tools/analysis/spill_pressure.py --groups 8 dump/spill_loop.spv.out` 核对。[branch_load](../shaders/branch_load.comp) 在 Android 测 `PAN_G2_GCM_VN` 24580 和 24596（Linux 仅切换位 4 用 62340 / 62356，原 Android 对照为 4 / 20），用 `python tools/analysis/branch_load.py` 生成 CPU 参考摘要。重建时在 WSL 仓库根目录执行以下命令。
 
 ```sh
 sh tools/csrun-build.sh
