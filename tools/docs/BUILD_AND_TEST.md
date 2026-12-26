@@ -423,6 +423,21 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
    cmp second reference-s0b15.bin
    ```
 
+   **GI 重投影（2.72 §168）。** 在新目录沿用 `post439b` 首帧的提交 197402 和命令缓冲 192919，将 `run.json` 的派发改为 196853，重新导出到空的 `dr`。设 `SPV` 为该派发的原始模块，`DRIVER` 为 llvmpipe 或待测驱动的绝对路径。每个对照档使用不同的 `tag`。
+
+   ```sh
+   python3 "$REPO/tools/analysis/gfxr_fsrun.py" dr/*_dr.json 196853 case
+   cp "$SPV" case/reproject.spv
+   python3 "$REPO/tools/fixtures/fsrun_reproject.py" case isolated
+   cd isolated
+   spirv-val variant.spv
+   . ./env.sh
+   FSRUN_OUTPUT=s0b15 FSRUN_DUMP="$tag-15.bin" "$FSRUN" "$DRIVER" variant.spv 1920 368 1
+   FSRUN_OUTPUT=s0b16 FSRUN_DUMP="$tag-16.bin" "$FSRUN" "$DRIVER" variant.spv 640 368 1
+   ```
+
+   [生成脚本](../fixtures/fsrun_reproject.py) 保留 `allow_non_determinism=1`，仅将两处邻居读取改到派发前原图的独立副本，避免与原地写入竞争。`env.sh` 已设 `FSRUN_NEAREST_s0b2=1 FSRUN_ROBUST=1 FSRUN_ROBUST_IMAGE=1`。用 `cmp` 分别核对同一驱动开关前后的两份输出。原始派发存在读写竞争，不能以其回读作为逐字节参考，也不能用变体耗时推算原帧性能。
+
    **独立回放全屏绘制（2.72 §110）。** 先确认原绘制是单实例、无索引、完整覆盖目标的三角形，不依赖顶点资源、插值输入、混合或深度测试，只写一个颜色目标。核对采样器、视图、常量和 SPIR-V，导出文件无法证明这些条件。以下沿用 §55 的捕获，`VSPV`、`FSPV` 分别指向原顶点和片元模块所在目录，路径均为绝对路径。在新的 WSL 目录准备 `run.json`。
 
    ```json
