@@ -654,6 +654,8 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
   **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
 
+  2.72 §142 起另报外存写入量及停顿、LSC 读写、DVS 和 varying 计数。图形回放加 `--graphics --paired-metrics` 及 `--paired-baseline old`，可看 `position_wait_per_warp`（位置等待 / 位置 warp）和 `tiler_cycles_per_triangle`（分块活跃周期 / 三角形）。任一侧分母为零时跳过该对的相应比值。
+
   计算回放另报双方 `ITER_FRAG_ACTIVE=0` 的 `no_fragment_pairs`。仅当部分配对符合时，才另列 `no_fragment_metrics`。全部符合直接看 `metrics`，零对则缺少无片元对照。`--graphics` 不做该筛选。计算测试前可在静态页面先测空闲活动，频率是否匹配须另查。
 
   **优先回传窗口摘要（2.72 §93）**。在平板执行 `python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old --window-totals >brief.json`，计算负载去掉 `--graphics`。将各批 JSON 打成压缩包经 Resilio 回传。按开始时间排列的 `windows` 只保留有效窗口，`counters` 去掉每条采样记录开头的两个时间戳，按 `Mali G2.xml` 的四个硬件块依次存放 512 项计数总和。各项除以同窗口的 `dispatches`（帧数 × 每帧 pass 数）即可换算为每次派发或每个 pass 的值。保留平板上的 `perf.bin`，需要分析窗口内变化时再取原始流。
@@ -821,6 +823,20 @@ FSRUN_VS="$TOP_VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
 ```
 
 §131 的 top、canopy、trunk 计时均去掉 `FSRUN_DUMP`，使用 `FSRUN_PASSES=3`、每窗 8 帧。两版寄存器改动均已撤回。
+
+**宽 varying 写入（2.72 §142）。** 从仓库根目录运行，`N` 依次取 2、3、4、5、6、8、10，每项 16 字节。顶点和片元程序用同一档位。终版 `mask` 对照 Android 0 / 262144、Linux 96 / 262240，按平台、档位和模式分别指定 `DUMP`。
+
+```sh
+python3 tools/fixtures/fsrun_position.py "$DIR"
+for stage in vert frag; do
+  glslangValidator -V --target-env vulkan1.1 -DSLOTS="$N" "tools/fixtures/fsrun_wide.$stage" -o "$DIR/wide.$stage.spv"
+done
+PAN_G2_LATENCY="$mask" FSRUN_VS="$DIR/wide.vert.spv" FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
+  FSRUN_VERTEX_COMPONENTS=4 FSRUN_VERTICES=196608 FSRUN_VERTEX_FILE="$DIR/top.bin" \
+  FSRUN_DUMP="$DUMP" vulkan_fsrun "$DRIVER" "$DIR/wide.frag.spv" 128 128 1 37
+```
+
+核对两档完整回读后，取消 `FSRUN_DUMP`，设 `FSRUN_PASSES=4`，每窗 7 帧，`--sessions 3 --pairs 12`。终版从 `N=6` 起才可能改变提示，§142 计时用的原型未设宽度门槛。
 
 **混合顶点属性（2.72 §133）。** 从仓库根目录生成合成顶点和 UBO，`VS` 分别指向本地 `c375/panvk-spv/0-39245cd5.spv`（四骨）和 `0-c6d2c1aa.spv`（单骨），SHA256 见[脚本](../fixtures/fsrun_skin.py)。每顶点 12 个浮点分量和 4 个无符号骨骼索引，共 64 字节。每个驱动、程序和模式分别指定 `DUMP`。
 
