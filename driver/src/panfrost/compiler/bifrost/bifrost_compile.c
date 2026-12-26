@@ -5693,6 +5693,7 @@ bi_compile_variant_nir(nir_shader *nir,
             ? MIN2(const_amount, pan_fau_available(ctx->info.fau))
             : 0;
       const bool by_frequency =
+         ctx->inputs->fau.prefer_frequent_immediates ||
          (ctx->arch >= 15 && (pan_g2_isel() & BITFIELD_BIT(11))) ||
          (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
           (pan_g2_bda_push() & BITFIELD_BIT(7)));

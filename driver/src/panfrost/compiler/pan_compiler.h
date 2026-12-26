@@ -31,14 +31,15 @@ uint32_t pan_g2_compiler_key(void);
  * draw. Bit 0 fragment, bit 1 vertex, bit 2 also loads under control flow. */
 unsigned pan_g2_bda_push(void);
 
-/* PAN_G2_UBO_PUSH (default 7 since 2.69, 0 turns it off): panvk does the same for 32-bit loads at constant
+/* PAN_G2_UBO_PUSH (default 23, 0 turns it off): panvk does the same for 32-bit loads at constant
  * offsets from uniform buffers bound through a constant descriptor. Bit 0 fragment, bit 1
  * vertex, bit 2 also shaders that write memory (TOTK fs 522a3d75: 16:37 spills:fills -> 0:0,
  * GPU_ACTIVE about -3%, L2 snoop / clean-unique near the vendor driver; LOR unchanged). Bit 1
  * (vertex): TOTK COMPUTE_ACTIVE -7%, tiler -4%; GPU_ACTIVE unchanged within noise in TOTK and LOR. Bit 3: when the words do not fit the
  * FAU budget, keep the most used ones instead of the lowest addresses. Bit 4 (16): compute
  * shaders too. Bit 5 (32): the buffer sizes the software bounds checks of storage buffer
- * writes read from the descriptor become FAU words the CPU fills (no command stream copy). */
+ * writes read from the descriptor become FAU words the CPU fills (no command stream copy).
+ * Bits 6 and 7: indexed vec4 vertex and vec3 fragment loads, respectively. */
 unsigned pan_g2_ubo_push(void);
 /* PANVK_G2_PROMO_IMM (default 8): 64-bit FAU slots panvk's promotions leave to the
  * compiler's promoted immediates. In here so that it enters the cache key. */
@@ -241,6 +242,8 @@ struct pan_compile_inputs {
       uint32_t pushable_ubos;
       /* Whether the backend may promote immediates into the FAU */
       bool promote_immediates;
+      /* Rank immediate candidates by use count after reserving FAU slots. */
+      bool prefer_frequent_immediates;
    } fau;
 };
 

@@ -755,6 +755,36 @@ done
 
 每档单独保存并比较完整 R32G32_UINT 回读（524288 字节），检查不同像素值的数量，排除仅清屏。计时去掉 `FSRUN_DUMP`、`FSRUN_CCLEAR`，设 `FSRUN_PASSES=4`，末四个参数改为 `1024 512 10 101`。顶点属性、纹理和常量均为合成输入，耗时只用于同一片元模块的对照。
 
+### 片元阶段按索引读取 UBO
+
+exp540b（2.72 §148）用同一份 v15 驱动对照 `PAN_G2_UBO_PUSH=23`（默认）和 `151`（加位 7）。在空目录中将 `REPO`、`FSRUN`、`DRIVER` 设为仓库、[vulkan_fsrun](../vulkan_fsrun.c) 和驱动库的绝对路径。[fsrun_indexed.py](../fixtures/fsrun_indexed.py) 生成数据、索引和 `ref/` 下的 8×8 RGBA32F 参考图。[片元着色器](../fixtures/fsrun_indexed.frag) 按索引取四列 `vec3`，每列间隔 16 字节。
+
+```sh
+python3 "$REPO/tools/fixtures/fsrun_indexed.py"
+glslangValidator -V "$REPO/tools/fixtures/fsrun_indexed.frag" -o index.spv
+fs_indexed() (
+  set -e
+  index=$1 bound=$2 dyn=$3
+  unset FSRUN_DYN_UBO
+  if [ "$dyn" != 0 ]; then export FSRUN_DYN_UBO="$dyn"; fi
+  prefix="$index-$bound-$dyn"
+  for mode in 23 151; do
+    PAN_G2_UBO_PUSH="$mode" FSRUN_ROBUST=1 FSRUN_UBO_RANGE_s0b0="$bound" \
+      FSRUN_UBO_s0b0=data.bin FSRUN_UBO_s0b1="idx$index.bin" \
+      FSRUN_DUMP="$prefix-$mode.raw" "$FSRUN" "$DRIVER" index.spv 8 8 1 109
+  done
+  cmp "$prefix-23.raw" "$prefix-151.raw"
+  cmp "$prefix-23.raw" "ref/$index-$bound.raw"
+)
+fs_indexed 1 156 0 && fs_indexed 1 156 256
+```
+
+三个参数依次是索引、数据 UBO 的范围（字节）和动态偏移。传 0 时使用普通 UBO，传 256 时使用动态 UBO，位 7 跳过动态目标。完整范围用 240，依次传索引 0、1、2。索引 1 时，范围 96、144 分别排除整个矩阵和最后一列，148、152、156 分别覆盖末列的 1、2、3 个分量。
+
+先比较两档回读，再核对 CPU 参考。若 148、152 字节的结果与各自参考不符，另与 `ref/1-156.raw` 比较。范围向上取整到 16 字节边界后会读到完整末列，应分别记录两档是否一致、是否发生取整。仅两档相同不能算作精确匹配 CPU 参考。
+
+索引 53687091、107374182 配合范围 240，仅用于诊断第 0、1 列的 32 位字节偏移回绕，参考图按回绕计算。
+
 ### 顶点阶段按索引读取 UBO
 
 exp482a 起分别设置 `PAN_G2_UBO_PUSH=23`（默认）和 `PAN_G2_UBO_PUSH=87`（开启位 6）运行下列对照。两档都用同一个驱动文件。

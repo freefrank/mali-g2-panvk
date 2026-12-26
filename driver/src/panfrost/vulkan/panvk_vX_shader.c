@@ -1747,8 +1747,12 @@ g2_promote_indexed_ubo(nir_shader *nir, struct panvk_shader_variant *shader,
 {
    struct panvk_shader_fau_info *fau = &shader->fau;
    fau->indexed = (struct panvk_g2_indexed_ubo){0};
-   if (nir->info.stage != MESA_SHADER_VERTEX || !(pan_g2_ubo_push() & 64) ||
-       !fau->promo_count || nir->info.writes_memory)
+   const unsigned mode = pan_g2_ubo_push();
+   const bool fs = nir->info.stage == MESA_SHADER_FRAGMENT;
+   const unsigned components = fs ? 3 : 4;
+   const bool enabled = fs ? (mode & 128) :
+                        nir->info.stage == MESA_SHADER_VERTEX && (mode & 64);
+   if (!enabled || !fau->promo_count || nir->info.writes_memory)
       return;
 
    const unsigned start = fau->total_count * 2;
@@ -1767,7 +1771,7 @@ g2_promote_indexed_ubo(nir_shader *nir, struct panvk_shader_variant *shader,
             continue;
          nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
          if (intr->intrinsic != nir_intrinsic_load_ubo ||
-             intr->def.bit_size != 32 || intr->def.num_components != 4 ||
+             intr->def.bit_size != 32 || intr->def.num_components != components ||
              !nir_src_is_const(intr->src[0]) || intr->src[1].ssa->bit_size != 32 ||
              (nir_intrinsic_access(intr) & (ACCESS_VOLATILE | ACCESS_COHERENT)))
             continue;
@@ -1794,7 +1798,11 @@ g2_promote_indexed_ubo(nir_shader *nir, struct panvk_shader_variant *shader,
                   break;
                }
             }
-            if (!promoted || (h >> 24) == 62 ||
+            /* Dynamic UBO descriptors round their range to 16 bytes on
+             * upload. The CPU copy sees the unrounded range. Leave those
+             * fragment accesses on the original path.
+             */
+            if (!promoted || (h >> 24) == 62 || (fs && (h >> 24) == 0) ||
                 !g2_ubo_handle_src(desc_info, h, 0, &group.buffer) ||
                 !(desc_info->g2_indexable_sets & BITFIELD_BIT(group.buffer.ptr_word)))
                continue;
@@ -1841,7 +1849,7 @@ g2_promote_indexed_ubo(nir_shader *nir, struct panvk_shader_variant *shader,
                break;
             nir_intrinsic_instr *load = loads[i].intr;
             b.cursor = nir_before_instr(&load->instr);
-            nir_def *value = nir_load_push_constant(&b, 4, 32,
+            nir_def *value = nir_load_push_constant(&b, components, 32,
                nir_imm_int(&b, start * 4 + delta), .base = 0, .range = 0);
             nir_def_replace(&load->def, value);
          }
@@ -2445,7 +2453,7 @@ panvk_lower_nir(struct panvk_device *dev, nir_shader *nir,
       if (!g2_set_is_host_readable(l))
          continue;
       desc_info->g2_host_sets |= BITFIELD_BIT(s);
-      if (pan_g2_ubo_push() & 64) {
+      if (pan_g2_ubo_push() & (64 | 128)) {
          desc_info->g2_indexable_sets |= BITFIELD_BIT(s);
          for (uint32_t i = 0; i < l->binding_count; ++i) {
             if (l->bindings[i].flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) {
@@ -3080,6 +3088,8 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       g2_promote_bda_consts(nir, shader);
       g2_promote_ubo_consts(nir, shader, desc_info);
       g2_promote_indexed_ubo(nir, shader, desc_info);
+      input.fau.prefer_frequent_immediates =
+         nir->info.stage == MESA_SHADER_FRAGMENT && shader->fau.indexed.stride;
       g2_pilot_hoist(nir, shader);
       g2_tex_size_hoist(nir, shader, desc_info);
       g2_zs_guard_find(nir, shader);

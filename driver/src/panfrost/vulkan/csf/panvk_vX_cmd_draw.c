@@ -3622,14 +3622,19 @@ g2_copy_promoted_consts_ds(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b
 static void
 g2_copy_indexed_ubo(struct cs_builder *b, const struct panvk_descriptor_state *ds,
                     const struct panvk_shader_fau_info *fau, uint64_t gpu,
-                    uint32_t repeat_count)
+                    uint32_t repeat_count, bool vec3)
 {
    const struct panvk_g2_indexed_ubo *idx = &fau->indexed;
    const struct panvk_g2_promo_run *run = &idx->buffer;
    uint64_t size;
    const uint64_t addr = g2_ubo_source(ds, run, &size);
    const unsigned words = addr ? MIN2(size, UINT32_MAX) / 4 : 0;
-   struct cs_index data = cs_scratch_reg_tuple(b, 0, run->nwords);
+   /* Keep the 16-byte column stride, but never fetch the padding of
+    * a vec3. CS load/store masks select registers, not memory offsets.
+    */
+   const unsigned step = vec3 ? 4 : run->nwords;
+   const unsigned width = vec3 ? 3 : run->nwords;
+   const unsigned columns = (words + (vec3 ? 1 : 0)) / 4;
    struct cs_index base = cs_scratch_reg64(b, 16);
    struct cs_index index = cs_scratch_reg64(b, 18);
    struct cs_index offset = cs_scratch_reg64(b, 20);
@@ -3647,10 +3652,12 @@ g2_copy_indexed_ubo(struct cs_builder *b, const struct panvk_descriptor_state *d
       cs_move32_to(b, cs_extract32(b, offset, 1), 0);
       cs_add_imm32(b, low, low, (int32_t)run->src_off);
       cs_rshift_imm_u32(b, check, low, 4);
-      cs_add_imm32(b, check, check, (int32_t)(run->nwords / 4) - (int32_t)(words / 4));
+      cs_add_imm32(b, check, check, (int32_t)(run->nwords / 4) - (int32_t)columns);
       cs_if(b, MALI_CS_CONDITION_LEQUAL, check) {
          cs_add64(b, ptr, base, offset);
-         cs_load_to(b, data, ptr, BITFIELD_MASK(run->nwords), 0);
+         for (unsigned i = 0; i < run->nwords; i += step)
+            cs_load_to(b, cs_scratch_reg_tuple(b, i, width), ptr,
+                       BITFIELD_MASK(width), i * 4);
       }
       cs_else(b) {
          for (unsigned i = 0; i < run->nwords; i += 4) {
@@ -3662,7 +3669,9 @@ g2_copy_indexed_ubo(struct cs_builder *b, const struct panvk_descriptor_state *d
             cs_add_imm32(b, check, check, -(int32_t)(words / 4));
             cs_if(b, MALI_CS_CONDITION_LESS, check) {
                cs_add64(b, ptr, base, offset);
-               cs_load_to(b, cs_scratch_reg_tuple(b, i, 4), ptr, 0xf, 0);
+               const unsigned count = vec3 ? 3 : 4;
+               cs_load_to(b, cs_scratch_reg_tuple(b, i, count), ptr,
+                          BITFIELD_MASK(count), 0);
             }
             if (words % 4) {
                cs_if(b, MALI_CS_CONDITION_EQUAL, check) {
@@ -3680,7 +3689,9 @@ g2_copy_indexed_ubo(struct cs_builder *b, const struct panvk_descriptor_state *d
    for (unsigned i = 0; i < repeat_count; i++) {
       if (i)
          cs_add_imm64(b, dst, dst, fau->total_count * sizeof(uint64_t));
-      cs_store(b, data, dst, BITFIELD_MASK(run->nwords), run->fau_word * 4);
+      for (unsigned w = 0; w < run->nwords; w += step)
+         cs_store(b, cs_scratch_reg_tuple(b, w, width), dst,
+                  BITFIELD_MASK(width), (run->fau_word + w) * 4);
    }
    cs_flush_stores(b);
 }
@@ -3698,7 +3709,7 @@ g2_copy_promoted_consts(struct panvk_cmd_buffer *cmdbuf, struct cs_builder *b,
                               repeat_count, l ? l->ptrs : NULL, l ? l->words : NULL);
    if (shader->fau.indexed.stride && fau.gpu && repeat_count)
       g2_copy_indexed_ubo(b, &cmdbuf->state.gfx.desc_state, &shader->fau,
-                          fau.gpu, repeat_count);
+                          fau.gpu, repeat_count, shader->info.stage == MESA_SHADER_FRAGMENT);
 }
 
 /* PAN_G2_UBO_PUSH bit 4: a compute shader's promoted words, copied by the compute subqueue
@@ -6323,6 +6334,14 @@ g2_draw_mem_fill(struct g2_draw_mem *d, struct panvk_cmd_buffer *cmdbuf,
 
       if (words)
          ok &= g2_draw_mem_add(d, addr + run->src_off, addr + run->src_off + words * 4, false);
+   }
+   /* The VT subqueue fetches these fragment uniforms before shading. The
+    * GPU selects the column range, so track the entire bound buffer here.
+    */
+   if (fs_var && fs_var->fau.indexed.stride) {
+      uint64_t size;
+      const uint64_t addr = g2_ubo_source(ds, &fs_var->fau.indexed.buffer, &size);
+      ok &= addr && size <= UINT64_MAX - addr && g2_draw_mem_add(d, addr, addr + size, false);
    }
    d->promo = d->count;
 
