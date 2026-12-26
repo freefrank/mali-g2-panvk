@@ -252,13 +252,25 @@ run_draw_case control off 1280 720 6 1 181
 
 **离屏绘制的时间戳与等待诊断（2.72 §190）。** 在上述 `draw_measure.py` 运行命令或两端绘制程序的参数末尾加 `--no-timestamps`，另建目录对照关闭 GPU 时间戳查询的影响。输出头带 `timestamps=0`，每批 GPU 栏用 0 占位，汇总为 `null`。`read` 自动识别并拒绝混用两种模式，加 `--no-timestamps` 可强制检查已关闭。
 
-在上述 `draw_measure.py` 启动命令末尾加 `--batch-split`，固定 `PANVK_G2_ALPHA_ONE=1`，正反序切换 `PANVK_G2_BATCH_SPLIT=0/1`。省略该参数时仍测透明度开关，提交合并关闭。新目录的 `draw_mode.json` 保存对照和诊断模式，`read` 自动读取；旧结果按当时的环境手动补参数。
+在上述 `draw_measure.py` 启动命令末尾加 `--batch-split`，固定 `PANVK_G2_ALPHA_ONE=1`，正反序切换 `PANVK_G2_BATCH_SPLIT=0/1`。既不传该参数也不传 `--wide-tile` 时仍测透明度开关，提交合并和多附件分块实验均关闭。新目录的 `draw_mode.json` 保存对照和诊断模式，`read` 自动读取，旧结果按当时的环境手动补参数。
 
 单独诊断 DX12 绘制时给脚本加 `--wait-diag`（直接运行客户端时设 `DX_BENCH_WAIT_DIAG=1`）。脚本逐批按序号核对标准错误的 `draw_wait` 与标准输出的 `ns`，`execute_ns + signal_ns` 对应提交，`wait_ns` 对应等待。正式计时关闭诊断。
 
 **离屏绘制多批在途（2.72 §191）。** 在上述 `draw_measure.py` 启动命令末尾加 `--inflight 3`，可与 `--no-timestamps`、`--wait-diag` 合用。直接调用绘制程序用 `--inflight=3`。每个深度 N（1–4）另建目录。测量批数须至少为 N，预热 `max(3, N)` 批。每槽独立渲染，多批输出头带 `inflight=N`，按槽号从 0 起逐行检查 `verified pixels=… hash=… slot=…`，各槽哈希须一致。N 为 1 时沿用旧格式。`read` 自动识别深度，也可加 `--inflight 3` 核对。
 
 预热和测量分别填充、排空。多批时前 N−1 批不等待，`fill_submit` 是这几批录制与提交的总耗时。随后每批提交后等待最早一槽，末批等待全部在途工作，`drain_wait` 仅计末批等待。`steady_mean` 是剔除填充和末批后录制、提交、等待之和的逐批均值，无剩余批次时为 `null`。比较整轮吞吐用包含填充和排空的 `elapsed_mean`。CPU 等待计入发起等待的批次，GPU 时间在槽完成后按原提交序号回填，不能将同一行的两者相加。
+
+**六附件网格绘制（2.72 §195）。** 按本节开头的三条命令依次重新生成 `headers`、Windows x64 和 ARM64 程序，按 §189 同步四个绘制程序及新版 `draw_measure.py`。沿用各自的运行环境和独立结果目录。来宾侧示例为
+
+```sh
+python3 -B draw_measure.py wine wine-grid --bin win \
+  --prefix "$PWD/proton11/proton runinprefix" --require-vkd3d \
+  --targets 6 --grid --wide-tile --inflight 2 --draw over 960 540 3 1 211
+```
+
+应用侧改用 `linux-arm64 arm-grid` 和 §189 的 ARM64 加载器前缀。`--targets` 只接受 1（默认）或 6，每槽分别清空并回读各 RGBA8 附件。`--grid` 把每层改为固定 64×36 格，每格两个三角形。`--wide-tile` 仅供脚本做六附件对照，与 `--batch-split` 互斥，固定 `PANVK_G2_ALPHA_ONE=1`、`PANVK_G2_BATCH_SPLIT=0`，正反序切换 `PANVK_G2_WIDE_TILE=0/1`。直接运行绘制程序用 `over 960 540 3 1 211 --targets=6 --grid --inflight=2`，单独设置驱动环境变量。
+
+各槽附件合计须满足 `宽 × 高 × 4 × 附件数 × 在途批数 ≤ 256 MiB`，每批顶点数不超过 16777216。双槽六附件应有 12 行 `verified`，按槽号和附件号排列。同一附件在各槽的哈希须一致，附件之间的参考颜色随编号变化。用 `read` 加 `--targets 6 --grid --wide-tile --inflight 2` 复核模式。Windows x64 经 Wine 和原生 ARM64 的 DX12、Vulkan 均已通过 317×201 双槽六附件逐像素整图检查。
 
 **拆分 DX12 计算提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
 

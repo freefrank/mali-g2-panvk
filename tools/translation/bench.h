@@ -15,7 +15,7 @@
 
 struct config {
 #ifdef BENCH_DRAW
-   unsigned layers, draws, samples, warmup, width, height, blend, timestamps, inflight;
+   unsigned layers, draws, samples, warmup, width, height, blend, timestamps, inflight, targets, grid;
 #else
    unsigned groups, dispatches, samples, warmup, independent, wide, record_only, shared, inflight;
 #endif

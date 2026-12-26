@@ -13,6 +13,8 @@
 #endif
 #include "draw_vs_dxbc.h"
 #include "draw_ps_dxbc.h"
+#include "draw_grid_vs_dxbc.h"
+#include "draw_mrt_ps_dxbc.h"
 
 /* A failed API call ends the standalone probe without publishing timings. */
 #define CHECK(expr) do { \
@@ -26,8 +28,8 @@
 struct draw_slot {
    ID3D12CommandAllocator *allocator;
    ID3D12GraphicsCommandList *list;
-   ID3D12Resource *target, *times, *back;
-   D3D12_CPU_DESCRIPTOR_HANDLE rtv;
+   ID3D12Resource *target[MAX_DRAW_TARGETS], *times;
+   D3D12_CPU_DESCRIPTOR_HANDLE rtv[MAX_DRAW_TARGETS];
    ID3D12QueryHeap *queries;
    unsigned frame;
 };
@@ -67,6 +69,11 @@ execute(ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list,
 int
 run_draw(const struct config *c)
 {
+   if ((c->targets != 1 && c->targets != MAX_DRAW_TARGETS) ||
+       !c->inflight || c->inflight > MAX_INFLIGHT || c->grid > 1) {
+      fprintf(stderr, "Invalid D3D12 draw benchmark configuration\n");
+      return 1;
+   }
    ID3D12Device *dev;
    CHECK(D3D12CreateDevice(NULL, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void **)&dev));
 #ifdef _WIN32
@@ -104,10 +111,10 @@ run_draw(const struct config *c)
    const DXGI_FORMAT format = DXGI_FORMAT_R8G8B8A8_UNORM;
    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
    pd.pRootSignature = root;
-   pd.VS.pShaderBytecode = draw_vs_dxbc;
-   pd.VS.BytecodeLength = sizeof(draw_vs_dxbc);
-   pd.PS.pShaderBytecode = draw_ps_dxbc;
-   pd.PS.BytecodeLength = sizeof(draw_ps_dxbc);
+   pd.VS.pShaderBytecode = c->grid ? draw_grid_vs_dxbc : draw_vs_dxbc;
+   pd.VS.BytecodeLength = c->grid ? sizeof(draw_grid_vs_dxbc) : sizeof(draw_vs_dxbc);
+   pd.PS.pShaderBytecode = c->targets == MAX_DRAW_TARGETS ? draw_mrt_ps_dxbc : draw_ps_dxbc;
+   pd.PS.BytecodeLength = c->targets == MAX_DRAW_TARGETS ? sizeof(draw_mrt_ps_dxbc) : sizeof(draw_ps_dxbc);
    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
@@ -115,8 +122,10 @@ run_draw(const struct config *c)
    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
    pd.SampleMask = UINT32_MAX;
    pd.SampleDesc.Count = 1;
-   pd.NumRenderTargets = 1;
-   pd.RTVFormats[0] = format;
+   pd.NumRenderTargets = c->targets;
+   for (unsigned t = 0; t < c->targets; t++)
+      pd.RTVFormats[t] = format;
+   /* IndependentBlendEnable is false, so all attachments use RT0's state. */
    D3D12_RENDER_TARGET_BLEND_DESC *rt = &pd.BlendState.RenderTarget[0];
    rt->BlendEnable = c->blend != 0;
    rt->SrcBlend = rt->SrcBlendAlpha = D3D12_BLEND_ONE;
@@ -141,7 +150,7 @@ run_draw(const struct config *c)
    clear.Format = format;
    D3D12_DESCRIPTOR_HEAP_DESC hd = {0};
    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-   hd.NumDescriptors = c->inflight;
+   hd.NumDescriptors = c->inflight * c->targets;
    ID3D12DescriptorHeap *heap;
    CHECK(ID3D12Device_CreateDescriptorHeap(dev, &hd, &IID_ID3D12DescriptorHeap, (void **)&heap));
    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
@@ -164,10 +173,12 @@ run_draw(const struct config *c)
       CHECK(ID3D12Device_CreateCommandList(dev, 0, q.Type, s->allocator, NULL,
                                           &IID_ID3D12GraphicsCommandList, (void **)&s->list));
       CHECK(ID3D12GraphicsCommandList_Close(s->list));
-      CHECK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &desc,
-         D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, &IID_ID3D12Resource, (void **)&s->target));
-      s->rtv.ptr = rtv.ptr + i * stride;
-      ID3D12Device_CreateRenderTargetView(dev, s->target, NULL, s->rtv);
+      for (unsigned t = 0; t < c->targets; t++) {
+         CHECK(ID3D12Device_CreateCommittedResource(dev, &hp, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, &IID_ID3D12Resource, (void **)&s->target[t]));
+         s->rtv[t].ptr = rtv.ptr + (i * c->targets + t) * stride;
+         ID3D12Device_CreateRenderTargetView(dev, s->target[t], NULL, s->rtv[t]);
+      }
       if (c->timestamps) {
          D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
          CHECK(ID3D12Device_CreateQueryHeap(dev, &qd, &IID_ID3D12QueryHeap, (void **)&s->queries));
@@ -198,12 +209,13 @@ run_draw(const struct config *c)
       ID3D12GraphicsCommandList_IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
       ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
       ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &rect);
-      ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &s->rtv, FALSE, NULL);
+      ID3D12GraphicsCommandList_OMSetRenderTargets(list, c->targets, s->rtv, FALSE, NULL);
       if (queries)
          ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
-      ID3D12GraphicsCommandList_ClearRenderTargetView(list, s->rtv, clear.Color, 0, NULL);
+      for (unsigned t = 0; t < c->targets; t++)
+         ID3D12GraphicsCommandList_ClearRenderTargetView(list, s->rtv[t], clear.Color, 0, NULL);
       for (unsigned d = 0; d < c->draws; d++)
-         ID3D12GraphicsCommandList_DrawInstanced(list, 3 * c->layers, 1, 0, 0);
+         ID3D12GraphicsCommandList_DrawInstanced(list, draw_vertices(c), 1, 0, 0);
       if (queries) {
          ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
          ID3D12GraphicsCommandList_ResolveQueryData(list, queries, D3D12_QUERY_TYPE_TIMESTAMP,
@@ -229,7 +241,7 @@ run_draw(const struct config *c)
       }
    }
 
-   /* Copy once, outside the measured batches. RowPitch may exceed width * 4. */
+   /* Reuse one staging buffer after the timed batches have drained. */
    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
    UINT64 bytes;
    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -241,23 +253,25 @@ run_draw(const struct config *c)
    trans.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
    trans.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
    ID3D12GraphicsCommandList *list = slots[0].list;
-   CHECK(ID3D12CommandAllocator_Reset(slots[0].allocator));
-   CHECK(ID3D12GraphicsCommandList_Reset(list, slots[0].allocator, NULL));
-   for (unsigned i = 0; i < c->inflight; i++) {
-      dst.pResource = slots[i].back = readback(dev, bytes);
-      trans.Transition.pResource = src.pResource = slots[i].target;
-      ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &trans);
-      ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
-   }
-   CHECK(ID3D12GraphicsCommandList_Close(list));
-   execute(queue, list, fence, serial, serial, NULL);
-   CHECK(ID3D12Device_GetDeviceRemovedReason(dev));
+   dst.pResource = readback(dev, bytes);
    int rc = 0;
    for (unsigned i = 0; i < c->inflight; i++) {
-      CHECK(ID3D12Resource_Map(slots[i].back, 0, NULL, &ptr));
-      rc |= verify_draw(c, ptr, dst.PlacedFootprint.Footprint.RowPitch, i);
-      ID3D12Resource_Unmap(slots[i].back, 0, &empty);
+      for (unsigned t = 0; t < c->targets; t++) {
+         CHECK(ID3D12CommandAllocator_Reset(slots[0].allocator));
+         CHECK(ID3D12GraphicsCommandList_Reset(list, slots[0].allocator, NULL));
+         trans.Transition.pResource = src.pResource = slots[i].target[t];
+         ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &trans);
+         ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
+         CHECK(ID3D12GraphicsCommandList_Close(list));
+         execute(queue, list, fence, serial, serial, NULL);
+         ++serial;
+         CHECK(ID3D12Device_GetDeviceRemovedReason(dev));
+         CHECK(ID3D12Resource_Map(dst.pResource, 0, NULL, &ptr));
+         rc |= verify_draw(c, ptr, dst.PlacedFootprint.Footprint.RowPitch, i, t);
+         ID3D12Resource_Unmap(dst.pResource, 0, &empty);
+      }
    }
+   ID3D12Resource_Release(dst.pResource);
    if (!rc && split_submit) {
       for (unsigned i = 0; i < c->samples; ++i)
          fprintf(stderr, "draw_wait sample=%u execute_ns=%" PRIu64 " signal_ns=%" PRIu64
@@ -268,10 +282,10 @@ run_draw(const struct config *c)
       struct draw_slot *s = &slots[i];
       ID3D12GraphicsCommandList_Release(s->list);
       ID3D12CommandAllocator_Release(s->allocator);
-      ID3D12Resource_Release(s->back);
       if (s->times) ID3D12Resource_Release(s->times);
       if (s->queries) ID3D12QueryHeap_Release(s->queries);
-      ID3D12Resource_Release(s->target);
+      for (unsigned t = 0; t < c->targets; t++)
+         ID3D12Resource_Release(s->target[t]);
    }
    ID3D12DescriptorHeap_Release(heap);
    ID3D12PipelineState_Release(pso);

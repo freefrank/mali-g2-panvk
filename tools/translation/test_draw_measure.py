@@ -129,6 +129,53 @@ class DrawSweep(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid sweep mode"):
             report(out, 0, False)
 
+    def test_wide_tile_grid_and_all_targets(self):
+        hashes = [f"{i:08x}" for i in range(6)]
+
+        def client(command, *, stdout, env, **kwargs):
+            key = Path(stdout.name).stem.split("-")[-1]
+            self.assertEqual(env["PANVK_G2_WIDE_TILE"], key[-1])
+            self.assertEqual(env["PANVK_G2_BATCH_SPLIT"], "0")
+            self.assertEqual(env["PANVK_G2_ALPHA_ONE"], "1")
+            self.assertEqual(command[-3:], ["--inflight=2", "--targets=6", "--grid"])
+            text = (self.folder / Path(stdout.name).name).read_text()
+            text = text.replace("warmup=3", "warmup=3 inflight=2 targets=6 grid=64x36")
+            text = text.replace("100 200 300 200", "100 200 0 200")
+            verified = "\n".join(
+                f"verified pixels=2415 hash={digest} slot={slot} target={i}"
+                for slot in range(2) for i, digest in enumerate(hashes))
+            stdout.write(text.replace("verified pixels=2415 hash=408e46ce", verified).encode())
+
+        out = self.folder / "wide"
+        args = ["draw_measure", "wine", str(out), "--draw", "over", "69", "35", "3", "2", "2",
+                "--targets", "6", "--grid", "--wide-tile", "--inflight", "2"]
+        with patch("sys.argv", args), patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch("draw_measure.time"), patch("draw_measure.subprocess.run", side_effect=client):
+            main()
+            result = json.loads(output.getvalue())
+        self.assertEqual(result["sweep"], "PANVK_G2_WIDE_TILE")
+        self.assertEqual(result["grid"], "64x36")
+        self.assertEqual(result["target_hashes"], hashes)
+        self.assertEqual(report(out, 0, False), result)
+        path = out / "0-1-vk1.txt"
+        original = path.read_text()
+        for before, after in (("target=5", "target=4"), (" slot=1", " slot=0"),
+                              ("00000004 slot=1", "00000005 slot=1"),
+                              ("hash=00000002", "hash=00000003"), (" grid=64x36", "")):
+            path.write_text(original.replace(before, after))
+            with self.subTest(before=before), self.assertRaises(ValueError):
+                report(out, 0, False)
+
+    def test_incompatible_sweep_modes(self):
+        for opts in (["--wide-tile"], ["--wide-tile", "--targets", "6", "--batch-split"]):
+            args = ["draw_measure", "wine", str(self.folder / "bad"), "--draw",
+                    "off", "69", "35", "1", "1", "2", *opts]
+            with patch("sys.argv", args), patch("sys.stderr", new_callable=io.StringIO), \
+                 self.assertRaises(SystemExit) as exc:
+                main()
+            self.assertEqual(exc.exception.code, 2)
+            self.assertFalse((self.folder / "bad").exists())
+
     def test_legacy_wait_logs(self):
         for path in self.folder.glob("*.log"):
             path.write_text(path.read_text() + DIAG)

@@ -8,7 +8,9 @@ mkdir -p "$out"
 glslangValidator -V --target-env vulkan1.1 --vn work_spv -o "$out/work_spv.h" "$src/work.comp"
 glslangValidator -V --target-env vulkan1.1 -DBENCH_SHARED=1 --vn tile_spv -o "$out/tile_spv.h" "$src/work.comp"
 glslangValidator -V --target-env vulkan1.1 --vn draw_vs_spv -o "$out/draw_vs_spv.h" "$src/draw.vert"
+glslangValidator -V --target-env vulkan1.1 -DBENCH_GRID=1 --vn draw_grid_vs_spv -o "$out/draw_grid_vs_spv.h" "$src/draw.vert"
 glslangValidator -V --target-env vulkan1.1 --vn draw_ps_spv -o "$out/draw_ps_spv.h" "$src/draw.frag"
+glslangValidator -V --target-env vulkan1.1 -DBENCH_MRT=1 --vn draw_mrt_ps_spv -o "$out/draw_mrt_ps_spv.h" "$src/draw.frag"
 [ "${2:-}" != headers ] || exit 0
 target=${2:?host or arm64}
 v3=${VKD3D_SOURCE:-/root/v3/src}

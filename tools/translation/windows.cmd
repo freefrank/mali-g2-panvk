@@ -9,7 +9,9 @@ fxc /nologo /T cs_5_1 /E main /O3 /Fh work_dxbc.h /Vn work_dxbc "%src%work.hlsl"
 fxc /nologo /T cs_5_1 /E main /O3 /D BENCH_SHARED=1 /Fh tile_dxbc.h /Vn tile_dxbc "%src%work.hlsl" || goto error
 cl /nologo /O2 /std:c11 /MT /I. "%src%dx.c" /Fe:dx.exe d3d12.lib || goto error
 fxc /nologo /T vs_5_1 /E vs_main /O3 /Fh draw_vs_dxbc.h /Vn draw_vs_dxbc "%src%draw.hlsl" || goto error
+fxc /nologo /T vs_5_1 /E vs_main /O3 /D BENCH_GRID=1 /Fh draw_grid_vs_dxbc.h /Vn draw_grid_vs_dxbc "%src%draw.hlsl" || goto error
 fxc /nologo /T ps_5_1 /E ps_main /O3 /Fh draw_ps_dxbc.h /Vn draw_ps_dxbc "%src%draw.hlsl" || goto error
+fxc /nologo /T ps_5_1 /E ps_main /O3 /D BENCH_MRT=1 /Fh draw_mrt_ps_dxbc.h /Vn draw_mrt_ps_dxbc "%src%draw.hlsl" || goto error
 cl /nologo /O2 /std:c11 /MT /I. "%src%draw_dx.c" /Fe:draw_dx.exe d3d12.lib || goto error
 rem Use the installed SDK import library, or generate one from Vulkan entry points.
 if defined VULKAN_SDK (

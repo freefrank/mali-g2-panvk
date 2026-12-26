@@ -1,4 +1,4 @@
-"""Run or read forward/reverse PanVK alpha-one or batch-split sweeps on a single ABI."""
+"""Run or read forward/reverse PanVK alpha-one, batch-split or wide-tile sweeps on a single ABI."""
 import argparse
 import json
 import os
@@ -26,7 +26,8 @@ def parse(path, key, wait_diag=False):
     api = "d3d12" if key.startswith("dx") else "vulkan"
     header = re.fullmatch(
         rf"draw api={api} abi=([\w-]+) blend=(over|off) size=(\d+)x(\d+) "
-        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)( timestamps=0)?(?: inflight=([2-4]))?",
+        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)( timestamps=0)?(?: inflight=([2-4]))?"
+        r"(?: targets=(6))?( grid=64x36)?",
         lines[0] if lines else "")
     if not header or len(lines) < 5:
         raise ValueError(f"invalid draw header in {path}")
@@ -34,18 +35,22 @@ def parse(path, key, wait_diag=False):
     width, height, layers, draws, count, warmup = map(int, header.groups()[2:8])
     no_timestamps = header[9] is not None
     depth = int(header[10] or 1)
-    if count < depth or warmup < depth or len(lines) != 3 + depth + count:
+    targets = int(header[11] or 1)
+    verified_end = 2 + depth * targets
+    if count < depth or warmup < depth or len(lines) != verified_end + 1 + count:
         raise ValueError(f"invalid slot or sample count in {path}")
     adapter = re.fullmatch(r"adapter=([0-9a-f]{16}|[0-9a-f]{32})", lines[1])
-    digest = None
+    hashes = {}
     for slot in range(depth):
         suffix = f" slot={slot}" if depth > 1 else ""
-        verified = re.fullmatch(rf"verified pixels={width * height} hash=([0-9a-f]{{8}}){suffix}",
-                                lines[2 + slot])
-        if not verified or (digest is not None and verified[1] != digest):
-            raise ValueError(f"missing or inconsistent pixels for slot {slot} in {path}")
-        digest = verified[1]
-    cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[2 + depth])
+        for target in range(targets):
+            label = f" target={target}" if targets > 1 else ""
+            verified = re.fullmatch(
+                rf"verified pixels={width * height} hash=([0-9a-f]{{8}}){suffix}{label}",
+                lines[2 + slot * targets + target])
+            if not verified or hashes.setdefault(target, verified[1]) != verified[1]:
+                raise ValueError(f"missing or inconsistent pixels for slot {slot} target {target} in {path}")
+    cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[verified_end])
     if (not adapter or not int(adapter[1], 16) or not cpu or
             not min(width, height, layers, draws, count, warmup)):
         raise ValueError(f"missing identity, pixels or measurements in {path}")
@@ -57,7 +62,7 @@ def parse(path, key, wait_diag=False):
         if len(diagnostics) != count:
             raise ValueError(f"missing or extra draw_wait rows for {path}")
     execute, signal = [], []
-    for i, line in enumerate(lines[3 + depth:]):
+    for i, line in enumerate(lines[verified_end + 1:]):
         match = re.fullmatch(rf"ns {i} (\d+) (\d+) (\d+) (\d+)", line)
         if not match:
             raise ValueError(f"invalid timing row {i} in {path}")
@@ -77,9 +82,13 @@ def parse(path, key, wait_diag=False):
     elapsed = int(cpu[3])
     if min(row[3] for row in rows) == 0 or sum(row[3] for row in rows) > elapsed:
         raise ValueError(f"invalid elapsed interval in {path}")
-    identity = dict(abi=abi, adapter=adapter[1], hash=digest, blend=blend,
+    identity = dict(abi=abi, adapter=adapter[1], hash=hashes[0], blend=blend,
                     width=width, height=height, layers=layers, draws=draws,
                     samples=count, warmup=warmup)
+    if targets > 1:
+        identity.update(targets=targets, target_hashes=list(hashes.values()))
+    if header[12]:
+        identity["grid"] = "64x36"
     if no_timestamps:
         identity["timestamps"] = 0
     stats = dict(elapsed_mean=elapsed / count / 1000)
@@ -96,17 +105,22 @@ def parse(path, key, wait_diag=False):
     return identity, stats
 
 
-def report(folder, index, require_vkd3d, batch_split=False, wait_diag=False):
+def report(folder, index, require_vkd3d, batch_split=False, wait_diag=False, wide_tile=False):
     # Before draw_mode.json, both sweeps used the same file names.
     mode = folder / "draw_mode.json"
     if mode.exists():
         saved = json.loads(mode.read_text())
-        if (not isinstance(saved, dict) or saved.keys() != {"batch_split", "wait_diag"} or
+        if (not isinstance(saved, dict) or saved.keys() not in (
+                {"batch_split", "wait_diag"}, {"batch_split", "wait_diag", "wide_tile"}) or
                 not all(isinstance(v, bool) for v in saved.values())):
             raise ValueError(f"invalid sweep mode in {mode}")
-        if (batch_split and not saved["batch_split"]) or (wait_diag and not saved["wait_diag"]):
+        if ((batch_split and not saved["batch_split"]) or (wait_diag and not saved["wait_diag"]) or
+                (wide_tile and not saved.get("wide_tile"))):
             raise ValueError(f"requested sweep mode differs from {mode}")
         batch_split, wait_diag = saved["batch_split"], saved["wait_diag"]
+        wide_tile = saved.get("wide_tile", False)
+    if batch_split and wide_tile:
+        raise ValueError("cannot vary two driver switches at once")
     identity = build = None
     runs = {key: [] for key in ORDER}
     for stem, key in sweep(index):
@@ -126,6 +140,10 @@ def report(folder, index, require_vkd3d, batch_split=False, wait_diag=False):
                                for row in pair] for name in pair[0]}
     if batch_split:
         identity.update(sweep="PANVK_G2_BATCH_SPLIT", alpha_one=1)
+    if wide_tile:
+        if identity.get("targets") != 6:
+            raise ValueError("wide-tile sweeps require six targets")
+        identity.update(sweep="PANVK_G2_WIDE_TILE", alpha_one=1)
     if wait_diag:
         identity["wait_diag"] = True
     return dict(**identity, vkd3d_proton=build, units="us per batch", runs=results)
@@ -141,7 +159,12 @@ def main():
     p.add_argument("--require-vkd3d", action="store_true")
     p.add_argument("--inflight", type=int, choices=range(1, 5),
                    help="batches in flight, or expected depth when reading")
-    p.add_argument("--batch-split", action="store_true",
+    p.add_argument("--targets", type=int, choices=(1, 6))
+    p.add_argument("--grid", action="store_true", help="use a 64 by 36 grid per layer")
+    switches = p.add_mutually_exclusive_group()
+    switches.add_argument("--wide-tile", action="store_true",
+                          help="vary PANVK_G2_WIDE_TILE on six targets with alpha-one enabled")
+    switches.add_argument("--batch-split", action="store_true",
                    help="vary PANVK_G2_BATCH_SPLIT with alpha-one enabled, or label old logs this way")
     p.add_argument("--wait-diag", action="store_true",
                    help="enable and validate D3D12 execute, signal and wait timings")
@@ -153,6 +176,8 @@ def main():
         if args.draw or args.index < 0:
             p.error("read expects a nonnegative case index and no --draw")
     else:
+        if args.wide_tile and args.targets != 6:
+            p.error("--wide-tile needs --targets 6")
         if not args.draw or args.index:
             p.error("new sweeps need --draw and use case index 0")
         if int(args.draw[5]) < (args.inflight or 1):
@@ -160,10 +185,11 @@ def main():
         suffix = {"wine": ".exe", "linux-arm64": "-arm64", "linux-host": "-host"}[args.target]
         args.out.mkdir()
         (args.out / "draw_mode.json").write_text(json.dumps(
-            dict(batch_split=args.batch_split, wait_diag=args.wait_diag)) + "\n")
+            dict(batch_split=args.batch_split, wait_diag=args.wait_diag, wide_tile=args.wide_tile)) + "\n")
         with (args.out / "times").open("x") as times:
             for stem, key in sweep(0):
-                env = dict(os.environ, PANVK_G2_ALPHA_ONE="1" if args.batch_split else key[-1],
+                env = dict(os.environ, PANVK_G2_ALPHA_ONE="1" if args.batch_split or args.wide_tile else key[-1],
+                           PANVK_G2_WIDE_TILE=key[-1] if args.wide_tile else "0",
                            PANVK_G2_BATCH_SPLIT=key[-1] if args.batch_split else "0",
                            DX_BENCH_WAIT_DIAG="1" if args.wait_diag else "0", VKD3D_DEBUG="info",
                            MESA_SHADER_CACHE_DISABLE="1", VKD3D_SHADER_CACHE_PATH="0")
@@ -173,6 +199,10 @@ def main():
                     command.append("--no-timestamps")
                 if args.inflight:
                     command.append(f"--inflight={args.inflight}")
+                if args.targets:
+                    command.append(f"--targets={args.targets}")
+                if args.grid:
+                    command.append("--grid")
                 with (args.out / (stem + ".txt")).open("xb") as stdout, \
                      (args.out / (stem + ".log")).open("xb") as stderr:
                     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -180,7 +210,11 @@ def main():
                                    timeout=120, check=True)
                     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                 print(stem, start, end, file=times, flush=True)
-    result = report(args.out, args.index, args.require_vkd3d, args.batch_split, args.wait_diag)
+    result = report(args.out, args.index, args.require_vkd3d, args.batch_split, args.wait_diag, args.wide_tile)
+    if (args.target != "read" or args.targets) and result.get("targets", 1) != (args.targets or 1):
+        raise ValueError("unexpected number of colour targets")
+    if (args.target != "read" or args.grid) and args.grid != ("grid" in result):
+        raise ValueError("unexpected grid mode")
     if (args.target != "read" or args.inflight) and result.get("inflight", 1) != (args.inflight or 1):
         raise ValueError("unexpected client in-flight depth")
     if args.target != "read":
