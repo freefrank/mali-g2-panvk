@@ -791,7 +791,7 @@ vulkan_fsrun "$DRIVER" "$SPV" 64 64 1 97 97 97 97 97 97 97 97
 
 夹具要求范围为 4 字节的整数倍，自动启用 `FSRUN_ROBUST=1`。单独计时 4 MiB 用例时加载 `bounds-4194304.env`，去掉 `FSRUN_DUMP`，设 `FSRUN_RESET_s0b0=0`。此用例每次写入均不依赖旧值。
 
-**交错顶点属性（2.72 §116）。** 图形回放指定 `FSRUN_VS`，成对设置 `FSRUN_VERTEX_FILE` 和 `FSRUN_VERTEX_COMPONENTS`。文件按顶点紧密交错存放 float32，从 location 0 起依次列出各属性的分量数，最多 16 项，每项 1–4，无空格。长度须恰好等于顶点数 × 分量数之和 × 4 字节，`FSRUN_VERTICES` 默认 3。例中 VS 接收 vec3、vec2、vec4，每个顶点 36 字节。
+**交错顶点属性（2.72 §116、§133）。** 图形回放指定 `FSRUN_VS`，成对设置 `FSRUN_VERTEX_FILE` 和 `FSRUN_VERTEX_COMPONENTS`。文件按顶点紧密交错存放 32 位属性，从 location 0 起依次列出分量数，最多 16 项，逗号分隔且不加空格。`1`–`4` 表示 float32，`u1`–`u4` 表示 uint32，可混排。长度须恰好等于顶点数 × 分量数之和 × 4 字节，`FSRUN_VERTICES` 默认 3。例中 VS 接收 vec3、vec2、vec4，每个顶点 36 字节。
 
 ```sh
 FSRUN_VS=mesh.vert.spv FSRUN_VERTICES=196608 FSRUN_VERTEX_FILE=mesh.bin \
@@ -812,6 +812,20 @@ FSRUN_VS="$TOP_VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 FSRUN_ROBUST=1 \
 ```
 
 §131 的 top、canopy、trunk 计时均去掉 `FSRUN_DUMP`，使用 `FSRUN_PASSES=3`、每窗 8 帧。两版寄存器改动均已撤回。
+
+**混合顶点属性（2.72 §133）。** 从仓库根目录生成合成顶点和 UBO，`VS` 分别指向本地 `c375/panvk-spv/0-39245cd5.spv`（四骨）和 `0-c6d2c1aa.spv`（单骨），SHA256 见[脚本](../fixtures/fsrun_skin.py)。每顶点 12 个浮点分量和 4 个无符号骨骼索引，共 64 字节。每个驱动、程序和模式分别指定 `DUMP`。
+
+```sh
+python3 tools/fixtures/fsrun_skin.py "$DIR"
+glslangValidator -V tools/fixtures/fsrun_skin.frag -o "$DIR/skin.frag.spv"
+PAN_G2_CBUF_ADDR="$mode" FSRUN_VS="$VS" FSRUN_VS_ENTRY=main FSRUN_VS_SHARED=1 \
+  FSRUN_ROBUST=1 FSRUN_CCLEAR=1 FSRUN_VERTICES=196608 FSRUN_VERTEX_FILE="$DIR/mesh.bin" \
+  FSRUN_VERTEX_COMPONENTS=4,1,1,1,4,1,u4 FSRUN_UBO_s0b4="$DIR/b4.bin" \
+  FSRUN_UBO_s0b5="$DIR/b5.bin" FSRUN_UBO_s0b7="$DIR/b7.bin" FSRUN_DUMP="$DUMP" \
+  vulkan_fsrun "$DRIVER" "$DIR/skin.frag.spv" 128 128 1 37
+```
+
+用 `mode=0` 和 `2` 对照新库，§129 旧库仅用 0 和 1。与 llvmpipe 逐字节核对 65536 字节输出，再去掉 `FSRUN_DUMP` 计时。
 
 **派发录制与追踪回归（2.72 §116）。** CPU 计时用本地 `tools/work/tg/repeat510/repeat.py` 和专用 `repeatcpu`，仅录制命令，三进程轮换先后顺序，分别测 `FSRUN_INDIRECT=0` 和 1。验证追踪时另用正常提交的回放，按 `repeat510/itest.sh` 对直接派发、间接派发、动态渲染各跑两次。关闭时取消 `MESA_GPU_TRACES` 和 `MESA_GPU_TRACEFILE`，开启时设 `MESA_GPU_TRACES=print_csv`，用 `MESA_GPU_TRACEFILE` 指定各自的 CSV 绝对路径。核对开关两档的输出哈希，跨版本比较去掉时间戳后的 dispatch / render 事件载荷及各自出现次数。
 
