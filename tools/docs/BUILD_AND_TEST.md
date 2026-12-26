@@ -656,7 +656,11 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
   2.72 §142 起另报外存写入量及停顿、LSC 读写、DVS 和 varying 计数。图形回放加 `--graphics --paired-metrics` 及 `--paired-baseline old`，可看 `position_wait_per_warp`（位置等待 / 位置 warp）和 `tiler_cycles_per_triangle`（分块活跃周期 / 三角形）。任一侧分母为零时跳过该对的相应比值。
 
-  计算回放另报双方 `ITER_FRAG_ACTIVE=0` 的 `no_fragment_pairs`。仅当部分配对符合时，才另列 `no_fragment_metrics`。全部符合直接看 `metrics`，零对则缺少无片元对照。`--graphics` 不做该筛选。计算测试前可在静态页面先测空闲活动，频率是否匹配须另查。
+  计算回放另报双方 `ITER_FRAG_ACTIVE=0` 的 `no_fragment_pairs`。仅当部分配对符合时，才另列 `no_fragment_metrics`。全部符合直接看 `metrics`，零对则缺少无片元对照。`--graphics` 不做该筛选。计算测试前可在静态页面先测空闲活动，无片元活动和下述频率匹配两项分别统计，不自动取交集。
+
+  **按窗口平均频率筛选（2.72 §143）。** `python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old --paired-metrics --clocks clocks.json >brief.json`。计算回放去掉 `--graphics`。频率文件是非空 JSON 数组，每条为 `[start_ns, core, top, ddr, end_ns]`，五项均为非负整数。读数起止取与回放相同的 `CLOCK_MONOTONIC_RAW` 纳秒时间戳，按开始时间严格递增，各次读取不得重叠。
+
+  从本次采样开始到下次采样开始沿用本次读数，按与窗口重叠的时长加权，首尾裁到窗口边界。须覆盖整窗且至少有 4 段，采样起点间隔 ≤5 ms、单次读取 ≤0.8 ms，三项频率均非零。配对双方 GPU core、top 和 DDR 的均值差各不超过该项较高均值的 5% 才入选，不能据此认定全程同频。`paired_metrics[].clock_matched` 另列入选对数 `pairs`、采样不完整对数 `incomplete`、超差对数 `outside_band` 和入选对的 `metrics`。原有全量配对统计保留。
 
   **优先回传窗口摘要（2.72 §93）**。在平板执行 `python3 fsrun_summary.py out.log perf.bin --graphics --paired-baseline old --window-totals >brief.json`，计算负载去掉 `--graphics`。将各批 JSON 打成压缩包经 Resilio 回传。按开始时间排列的 `windows` 只保留有效窗口，`counters` 去掉每条采样记录开头的两个时间戳，按 `Mali G2.xml` 的四个硬件块依次存放 512 项计数总和。各项除以同窗口的 `dispatches`（帧数 × 每帧 pass 数）即可换算为每次派发或每个 pass 的值。保留平板上的 `perf.bin`，需要分析窗口内变化时再取原始流。
 - **同条件显式纹理采样复用（2.72 §86）**。在仓库根目录依次令 `i` 为 0 至 5，执行 `glslangValidator -V -DCASE="$i" tools/fixtures/fsrun_guarded_lod.frag -o "$i.spv"`。将六个模块、Linux 版 `vulkan_fsrun` 和两版驱动 `old.so`、`new.so` 放进平板同一空目录。以应用 UID 进入该目录，设好 glibc 加载器 `$ld` 和库目录 `$L`。CASE 0 可复用，1–5 分别改变回退值、条件、坐标、通道和纹理。
