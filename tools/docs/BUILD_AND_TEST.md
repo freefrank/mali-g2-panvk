@@ -485,6 +485,16 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    看日志中是否出现 `FATAL`，核对完成的帧数与截图，工具报错也可能退出码为 0。兼容模式会移除不支持的扩展、重绑内存，可能重映射地址。可用于逐帧检查调用和画面，不能代替 Mali 上的正确性和性能验收。
 
+   **平板无窗口回放。** 在 WSL 仓库根目录用 `sh tools/gfxr/build.sh replay` 交叉构建 ARM64 glibc 版。经 Resilio 同步 `~/gfxr438/build-replay/stage/bin/gfxrecon-replay`，核对 SHA256 后放入应用可执行目录。停用抓帧层，以普通 DroidDeck 应用 UID 在该目录运行。`FS` 指向 linuxfs，`ICD` 和 `CAPTURE` 分别指向应用可读的驱动清单和捕获文件，均用绝对路径。
+
+   ```sh
+   VK_DRIVER_FILES="$ICD" "$FS/usr/lib/ld-linux-aarch64.so.1" \
+     --library-path "$FS/usr/lib/aarch64-linux-gnu" "$PWD/gfxrecon-replay" \
+     --swapchain offscreen --memory-translation rebind --omit-pipeline-cache-data "$CAPTURE"
+   ```
+
+   实测已回放 3 帧。这份捕获必须用 `rebind` 重绑内存。核对日志中的完成帧数和错误，工具报告的 FPS 只反映离屏回放速度，不能当作游戏帧率。
+
    **从捕获单独重放计算派发（2.72 §55）。** 先查调用索引，再向 GFXReconstruct 指定提交、命令缓冲和派发。下面仅适用于 `tg-439b-1600-1602.gfxr` 首帧的 `_gi_eval_screen_radiance`。将 `CAPTURE` 指向原捕获，在 WSL 空目录运行。
 
    ```sh
@@ -653,7 +663,9 @@ MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Users/freefrank/ownCloud/Git/mali-g2-proje
 - APP 0.2（exp289 起的驱动）：每个游戏和“所有游戏”各有一个“设置…”对话框，里面是补帧、LSFG 运动搜索、补帧时的刷新率、限帧、浮层档位 / 位置 / 大小、各向异性。“默认”就是不写这一项，“全部恢复默认”删掉文件。每个游戏一行显示驱动写回的 `<包名>.status`（上次运行的帧率、驱动版本、读到的设置）。
 - APP 0.3：可选的 GPU 锁频和 GPU 负载显示，要 root（在 KernelSU 管理器里允许「G2 补帧」，用户自己决定）。APP 把 `assets/gpulock.sh` 复制到自己的目录，用 `su -c` 运行。锁只在从 APP 点“启动游戏”时开，游戏退出后放开，状态在 `/data/local/tmp/g2fg-gpulock.state`。手动测脚本：`su -c sh gpulock.sh status`（`start <包名> <频率>`、`stop`、`check`，用法见脚本开头）。过热分支和按 Home 用 [gpulocktest.sh](../device/gpulocktest.sh) 测：它把脚本复制一份，板温改读一个文件。APP 被冻结、强停的最坏情况用 [gpulockcg.sh](../device/gpulockcg.sh)。锁开着时 chain405 不跑。
 - APP 0.4：可选的放大核，同样要 root，也只在从 APP 点“启动游戏”时开。脚本 `assets/bigcore.sh`，状态在 `/data/local/tmp/g2fg-bigcore.state`，每次移动和归还写进 `g2fg-bigcore.log`。只看不动：`su -c sh bigcore.sh watch <包名>`，打印各忙线程的占用、排队和它会选谁。改了脚本要跑 [bigcoretest.sh](../device/bigcoretest.sh)（停止、被杀后 `check`、回桌面再回来、强停游戏，都要还原）；比较不同线程用 [kuclamp.sh](../device/eden/kuclamp.sh)，长一点的开关对照用 `klong.sh` 的 `BIG="3 4 7 8"`（这几分钟开）。
-- 改完要重启游戏。exp287 起驱动才读这个文件夹，exp289 起这里认 8 个开关（KNOBS 的 `panvk.conf` 一行）；LSFG 还要带 LSFG 的构建。
+- APP 0.5 增加「提前深度测试」，需要 exp570 或更新的驱动，无需 root。「设置所有游戏…」可选「使用驱动默认值（开）」「关」「开」，单个游戏可跟随「所有游戏」或单独关、开。部分遮挡场景可减少渲染开销，无遮挡时可能稍慢。保存后完全退出游戏再启动，在“上次运行”核对 `<包名>.status` 的 `early_zs=0/1`。若与预期不符，先检查是否显式设置了 `PAN_G2_NO_ATEST`，包括 0。该掩码优先于 `PANVK_G2_EARLY_ZS`。
+- DroidDeck 0.9.0 的 Proton 游戏需在 DroidDeck 手动设置。APP 的「DroidDeck 设置」仅提供说明和「复制变量名」，共享 `.conf` 不会写入 Proton 环境。在 Steam 设置 → Games → Game environment 选择全部 Proton 游戏或单个游戏，添加变量并选 Custom。名称填 `PANVK_G2_EARLY_ZS`，值填 `0`（关）或 `1`（开），保存后完全退出并重启游戏。要恢复继承，对该变量选 Restore inherited settings。Remove 会显式取消该变量。
+- exp287 起驱动读取共享文件夹，exp289 起允许 8 项，exp570 起增加第 9 项 `PANVK_G2_EARLY_ZS`，只接受 `0` 或 `1`。完整名单见 [KNOBS.md](KNOBS.md) 的 `panvk.conf` 行。LSFG 还需带 LSFG 的构建。
 - 在平板上用 `uiautomator dump` 找按钮坐标再 `input tap`。下拉框（Spinner）先点它，再 dump 一次，点 `CheckedTextView` 里对应的文字；系统文件选择器会把 Eden 的文件入口进程拉起来，跑链之前用 `am kill com.miHoYo.Yuanshen.nightly` 结束它（链脚本看到它会当作有人在玩）。
 
 ## 送到平板
