@@ -373,7 +373,7 @@ pan_g2_compiler_key(void)
    const uint32_t vals[] = {
       pan_g2_uniform_if_min() | (pan_g2_empty_if() << 16) | (pan_g2_cbuf_addr() << 24), pan_g2_bda_push(), pan_g2_hoist(),
       pan_g2_ra_tight(),       pan_g2_resched() | ((pan_g2_isel() >> 29) << 1) |
-                                 (pan_g2_latency() & (BITFIELD_BIT(16) | BITFIELD_BIT(17))),
+                                 (pan_g2_latency() & BITFIELD_RANGE(16, 3)),
       pan_g2_ssa_slack(),
       flags,                   pan_g2_preload_direct(), pan_g2_link_vary(),
       (pan_g2_gcm_vn() & 0xff) | ((pan_g2_spill() & 15) << 8) | (pan_g2_quad_clper() << 12) |

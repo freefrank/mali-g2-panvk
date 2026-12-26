@@ -1688,6 +1688,15 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
    case nir_intrinsic_store_global_psiz_pan: {
       bi_instr *I = bi_emit_store(b, instr, BI_SEG_NONE,
                                   va_memory_access_from_nir(instr));
+      if (I->mem_access == VA_MEMORY_ACCESS_ESTREAM &&
+          (b->shader->g2_latency & BITFIELD_BIT(18)) &&
+          b->shader->arch == 15 && stage == MESA_SHADER_VERTEX &&
+          b->shader->idvs == BI_IDVS_ALL && !b->shader->nir->info.internal) {
+         const struct pan_varying_layout *layout = b->shader->inputs->varying_layout;
+         if (layout && (layout->known & PAN_VARYING_LAYOUT_KNOWN) &&
+             layout->generic_size_B >= 96)
+            I->mem_access = VA_MEMORY_ACCESS_ISTREAM;
+      }
       I->is_psiz_write = instr->intrinsic == nir_intrinsic_store_global_psiz_pan;
       /* Only pan_nir_lower_vs_outputs() uses these hints on plain stores */
       I->g2_vs_out = (b->shader->g2_latency & BITFIELD_BIT(1)) &&
