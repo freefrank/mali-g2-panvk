@@ -5498,6 +5498,9 @@ bi_compile_variant_nir(nir_shader *nir,
    ctx->g2_reg_cap = reg_cap;
    ctx->g2_sched_mode = sched_mode & 1;
    ctx->g2_latency = inputs->arch >= 15 ? pan_g2_latency() : 0;
+   if (inputs->arch != 15 || nir->info.stage != MESA_SHADER_VERTEX || nir->info.internal ||
+       (ctx->g2_latency & BITFIELD_BIT(2)) || (sched_mode & G2_LAT_NO_SCHED))
+      ctx->g2_latency &= ~BITFIELD_BIT(17);
    if (nir->info.stage != MESA_SHADER_VERTEX)
       ctx->g2_latency &= ~(BITFIELD_BIT(2) | BITFIELD_BIT(4));
    if (sched_mode & G2_LAT_SHADER)

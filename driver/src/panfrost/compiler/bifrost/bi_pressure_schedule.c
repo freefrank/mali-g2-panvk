@@ -566,6 +566,25 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, BITSET_WORD *live,
    }
 }
 
+static bool
+g2_wide_ubo_block(bi_block *block)
+{
+   unsigned wide = 0, other = 0, count = 0;
+   bi_foreach_instr_in_block(block, I) {
+      const enum bifrost_message_type msg = bi_get_opcode_props(I)->message;
+      if (++count > 4096 || bi_is_scheduling_barrier(I) ||
+          msg == BIFROST_MESSAGE_TEX || msg == BIFROST_MESSAGE_ATOMIC ||
+          msg == BIFROST_MESSAGE_BARRIER)
+         return false;
+      if ((I->op == BI_OPCODE_LD_PKA_I128 || I->op == BI_OPCODE_LD_PKA_I96) &&
+          I->seg == BI_SEG_UBO)
+         wide++;
+      else if (msg == BIFROST_MESSAGE_LOAD || msg == BIFROST_MESSAGE_ATTRIBUTE)
+         other++;
+   }
+   return wide >= 2 && wide > other;
+}
+
 void
 bi_pressure_schedule(bi_context *ctx)
 {
@@ -575,11 +594,16 @@ bi_pressure_schedule(bi_context *ctx)
       ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->ssa_alloc));
 
    unsigned *uses_left = NULL;
-   if (ctx->g2_sched_mode)
-      uses_left = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
+   bi_foreach_block(ctx, block) {
+      const bool wide = (ctx->g2_latency & BITFIELD_BIT(17)) && g2_wide_ubo_block(block);
+      if (wide)
+         ctx->g2_latency |= BITFIELD_BIT(2);
 
-   bi_foreach_block(ctx, block)
-      pressure_schedule_block(ctx, block, live, uses_left, memctx);
+      const bool compare = wide || ctx->g2_sched_mode;
+      if (compare && !uses_left)
+         uses_left = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
+      pressure_schedule_block(ctx, block, live, compare ? uses_left : NULL, memctx);
+   }
 
    ralloc_free(memctx);
 }
@@ -628,6 +652,10 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
 {
    struct sched_node **nodes;
    unsigned n;
+
+   const bool bounded = ctx->g2_latency & BITFIELD_BIT(17);
+   if (bounded && !g2_wide_ubo_block(block))
+      return;
 
    if (!create_dag(ctx, block, memctx, &nodes, &n, true))
       return;
@@ -689,8 +717,13 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
          unsigned best = n, stall = n, tight = n;
          signed tight_delta = INT32_MAX;
 
+         unsigned end = n;
+         if (bounded) {
+            const unsigned first = __bitset_ffs(ready, BITSET_WORDS(n));
+            end = MIN2(n, first + 16);
+         }
          unsigned i;
-         BITSET_FOREACH_SET(i, ready, n) {
+         BITSET_FOREACH_SET(i, ready, end) {
             const signed d = td_delta(nodes[i]->instr, uses_left, block->ssa_live_out);
 
             if (d < tight_delta || (d == tight_delta && earliest[i] < earliest[tight])) {
@@ -758,6 +791,7 @@ bi_latency_schedule(bi_context *ctx)
    unsigned *uses_left = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
    uint8_t *size = rzalloc_array(memctx, uint8_t, ctx->ssa_alloc);
    const unsigned want = (ctx->g2_latency >> 8) & 0xff;
+   const unsigned limit = ctx->g2_latency & BITFIELD_BIT(17) ? 24 : 44;
 
    bi_foreach_instr_global(ctx, I) {
       bi_foreach_dest(I, d)
@@ -765,7 +799,7 @@ bi_latency_schedule(bi_context *ctx)
    }
 
    bi_foreach_block(ctx, block)
-      latency_schedule_block(ctx, block, size, uses_left, want ? want : 44, memctx);
+      latency_schedule_block(ctx, block, size, uses_left, want ? want : limit, memctx);
 
    ralloc_free(memctx);
 }

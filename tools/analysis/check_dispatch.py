@@ -83,6 +83,9 @@ def main():
         exe = Path(tmp) / "check_cbuf_addr"
         build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_wide_ubo"
+        build_test(args.build.resolve(), exe, "bifrost")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
