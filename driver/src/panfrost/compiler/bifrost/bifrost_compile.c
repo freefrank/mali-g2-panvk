@@ -5229,6 +5229,74 @@ g2_coalesce_word_copies(bi_context *ctx)
    }
 }
 
+static uint32_t
+g2_output_mask(const struct pan_fau_layout *fau, const bi_instr *mov,
+               const bi_instr *I)
+{
+   const bi_index output = bi_fau(BIR_FAU_SHADER_OUTPUT, false);
+
+   if ((mov->op != BI_OPCODE_MOV_I32 && mov->op != BI_OPCODE_IADD_IMM_I32) ||
+       !bi_is_value_equiv(mov->dest[0], I->dest[0]))
+      return 0;
+
+   if (mov->op == BI_OPCODE_IADD_IMM_I32) {
+      if (!mov->saturate && !mov->patch_imm_const_offset &&
+          bi_is_value_equiv(mov->src[0], va_zero_lut()) &&
+          bi_is_value_equiv(I->src[0], output) &&
+          bi_is_value_equiv(I->src[1], mov->dest[0]))
+         return mov->index;
+      return 0;
+   }
+
+   bi_index src = I->src[1];
+   if (!bi_is_value_equiv(mov->src[0], output) ||
+       !bi_is_value_equiv(I->src[0], mov->dest[0]) ||
+       src.type != BI_INDEX_FAU || !(src.value & BIR_FAU_UNIFORM) ||
+       src.neg || src.abs || src.swizzle != BI_SWIZZLE_H01)
+      return 0;
+
+   unsigned word = 2 * (src.value & ~BIR_FAU_UNIFORM) + src.offset;
+   if (word < fau->reserved || word >= fau->count || !BITSET_TEST(fau->is_const, word))
+      return 0;
+
+   return fau->words[word].constant;
+}
+
+static void
+g2_fold_output_masks(bi_context *ctx)
+{
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op != BI_OPCODE_LSHIFT_AND_I32 ||
+             I->link.prev == &block->instructions ||
+             I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].offset ||
+             I->dest[0].swizzle != BI_SWIZZLE_H01 ||
+             !bi_is_word_equiv(I->src[2], va_zero_lut()))
+            continue;
+
+         bi_instr *mov = bi_prev_op(I);
+         uint32_t mask = g2_output_mask(ctx->info.fau, mov, I);
+         bi_index lut;
+         switch (mask) {
+         case VA_SHADER_OUTPUT_POSITION_BIT: lut = bi_byte(va_lut(4), 3); break;
+         case VA_SHADER_OUTPUT_ATTRIB_BIT: lut = bi_byte(va_lut(8), 2); break;
+         case VA_SHADER_OUTPUT_VARY_BIT: lut = bi_byte(va_lut(9), 0); break;
+         default: continue;
+         }
+
+         bi_index a = I->src[0], b = I->src[1];
+         I->src[0] = lut;
+         I->src[1] = bi_fau(BIR_FAU_SHADER_OUTPUT, false);
+         if (!va_validate_fau(I)) {
+            I->src[0] = a;
+            I->src[1] = b;
+            continue;
+         }
+         bi_remove_instruction(mov);
+      }
+   }
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -5261,6 +5329,10 @@ bi_opt_post_ra(bi_context *ctx)
    if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
        (pan_g2_gcm_vn() & BITFIELD_BIT(5)))
       g2_coalesce_word_copies(ctx);
+
+   if (ctx->arch == 15 && ctx->idvs == BI_IDVS_ALL && !ctx->nir->info.internal &&
+       (pan_g2_latency() & BITFIELD_BIT(20)))
+      g2_fold_output_masks(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
