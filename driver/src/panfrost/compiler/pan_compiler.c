@@ -299,7 +299,7 @@ pan_g2_link_vary(void)
  * the nearest block that dominates all of them, so invocations that leave before that block do
  * not pay for it. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_gcm_vn, "PAN_G2_GCM_VN",
-                          DETECT_OS_ANDROID ? 4 : DETECT_OS_LINUX ? 4996 : 132)
+                          DETECT_OS_ANDROID ? 24580 : DETECT_OS_LINUX ? 29572 : 132)
 
 unsigned
 pan_g2_gcm_vn(void)

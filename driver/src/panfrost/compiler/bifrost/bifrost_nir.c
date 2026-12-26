@@ -3510,6 +3510,169 @@ g2_sink_store_lea(nir_shader *nir)
    return nir_progress(progress, impl, nir_metadata_control_flow);
 }
 
+static bool
+g2_collect_cases(nir_def *d, nir_def **cases, unsigned *count, unsigned depth)
+{
+   nir_alu_instr *a = nir_def_as_alu_or_null(d);
+   if (!a || !depth || d->bit_size != 32 || d->num_components != 1)
+      return false;
+   if (a->op == nir_op_ior) {
+      return g2_collect_cases(a->src[0].src.ssa, cases, count, depth - 1) &&
+             g2_collect_cases(a->src[1].src.ssa, cases, count, depth - 1);
+   }
+   if (a->op != nir_op_ieq_pan || *count == 128)
+      return false;
+   cases[(*count)++] = d;
+   return true;
+}
+
+static bool
+g2_narrow_default(nir_alu_instr *merge, unsigned side)
+{
+   nir_alu_instr *inv = nir_src_as_alu(merge->src[side].src);
+   if (!inv || inv->op != nir_op_inot || inv->def.num_components != 1 ||
+       merge->def.num_components != 1 || merge->def.bit_size != 32 ||
+       merge->src[1 - side].src.ssa->num_components != 1)
+      return false;
+
+   nir_def *cases[128];
+   unsigned count = 0;
+   if (!g2_collect_cases(inv->src[0].src.ssa, cases, &count, 128) || count < 8)
+      return false;
+   nir_metadata_require(merge->instr.block->impl, nir_metadata_dominance);
+   nir_src *fallback = NULL;
+   nir_def *last = NULL;
+   unsigned matched = 0;
+   nir_foreach_use_including_if(use, &merge->def) {
+      if (nir_src_is_if(use) || nir_src_use_instr(use)->type != nir_instr_type_phi)
+         return false;
+      nir_block *pred = nir_src_get_block(use);
+      if (nir_block_is_unreachable(pred))
+         return false;
+      bool excluded[128] = {false};
+      bool hit = false;
+      for (nir_cf_node *node = pred->cf_node.parent; node && node->type == nir_cf_node_if;
+           node = node->parent) {
+         nir_if *nif = nir_cf_node_as_if(node);
+         nir_def *cond = nif->condition.ssa;
+         nir_alu_instr *neg = nir_def_as_alu_or_null(cond);
+         bool invert = neg && neg->op == nir_op_inot;
+         if (invert)
+            cond = neg->src[0].src.ssa;
+         nir_def *terms[128];
+         unsigned n = 0;
+         if (!g2_collect_cases(cond, terms, &n, 8))
+            continue;
+         bool all = true;
+         bool yes = nir_block_dominates(nir_if_first_then_block(nif), pred);
+         if (!yes && !nir_block_dominates(nir_if_first_else_block(nif), pred))
+            return false;
+         for (unsigned j = 0; j < n; j++) {
+            bool found = false;
+            for (unsigned i = 0; i < count; i++) {
+               if (terms[j] != cases[i])
+                  continue;
+               excluded[i] = true;
+               found = true;
+            }
+            all &= found;
+         }
+         if (yes != invert) {
+            if (!all)
+               return false;
+            hit = true;
+            break;
+         }
+      }
+      if (hit) {
+         matched++;
+         continue;
+      }
+      if (fallback)
+         return false;
+      fallback = use;
+      for (unsigned i = 0; i < count; i++) {
+         if (!excluded[i]) {
+            if (last)
+               return false;
+            last = cases[i];
+         }
+      }
+   }
+   if (!fallback || !last || matched < 4)
+      return false;
+
+   nir_def *old = merge->src[1 - side].src.ssa;
+   nir_builder b =
+      nir_builder_at(nir_after_block_before_jump(nir_src_get_block(fallback)));
+   nir_src_rewrite(fallback, nir_ior(&b, nir_inot(&b, last), old));
+   nir_def_rewrite_uses(&merge->def, old);
+   return true;
+}
+
+static bool
+g2_simplify_cases(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->op == nir_op_ior)
+            progress |= g2_narrow_default(alu, 0) || g2_narrow_default(alu, 1);
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
+static bool
+g2_delay_masks(nir_shader *nir)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   bool progress = false;
+   nir_foreach_block(block, impl) {
+      if (!nir_block_get_following_if(block))
+         continue;
+      unsigned count = 0;
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if ((alu->op == nir_op_ior || alu->op == nir_op_iand) &&
+             alu->def.num_components == 1 && alu->def.bit_size == 32 &&
+             nir_def_used_by_if(&alu->def) && ++count >= 4)
+            break;
+      }
+      if (count < 4)
+         continue;
+      nir_metadata_require(impl, nir_metadata_block_index | nir_metadata_dominance |
+                           nir_metadata_dominance_lca);
+      nir_foreach_instr_reverse_safe(instr, block) {
+         if (instr->type != nir_instr_type_alu)
+            continue;
+         nir_alu_instr *alu = nir_instr_as_alu(instr);
+         if (alu->def.num_components != 1 || alu->def.bit_size != 32)
+            continue;
+         if (alu->op != nir_op_ior && alu->op != nir_op_iand &&
+             alu->op != nir_op_inot && alu->op != nir_op_ieq_pan &&
+             alu->op != nir_op_ine_pan)
+            continue;
+         nir_block *use_block = NULL;
+         nir_foreach_use_including_if(use, &alu->def)
+            use_block = nir_dominance_lca(use_block, nir_src_get_block(use));
+         if (use_block && use_block != block &&
+             use_block->cf_node.parent == block->cf_node.parent &&
+             nir_block_dominates(block, use_block)) {
+            nir_instr_move(nir_after_phis(use_block), instr);
+            progress = true;
+         }
+      }
+   }
+   return nir_progress(progress, impl, nir_metadata_control_flow);
+}
+
 /* Lower constants to scalar but then immediately fold so we get minimum-
  * width vectors instead of scalars
  */
@@ -3529,6 +3692,21 @@ bi_scalarize_consts_and_phis(nir_shader *nir, unsigned arch)
       NIR_PASS(split, nir, g2_sink_store_lea);
       if (split)
          NIR_PASS(_, nir, nir_opt_dce);
+   }
+
+   if (arch == 15 && !nir->info.internal && !bi_use_kraid(nir, arch)) {
+      const unsigned mask = pan_g2_gcm_vn();
+      if (nir->info.stage == MESA_SHADER_COMPUTE && (mask & BITFIELD_BIT(14)))
+         NIR_PASS(_, nir, g2_delay_masks);
+      if (nir->info.stage == MESA_SHADER_FRAGMENT && (mask & BITFIELD_BIT(13))) {
+         bool changed = false;
+         NIR_PASS(changed, nir, g2_simplify_cases);
+         if (changed) {
+            NIR_PASS(_, nir, nir_opt_dce);
+            NIR_PASS(_, nir, nir_opt_sink, nir_move_alu | nir_move_comparisons);
+            NIR_PASS(_, nir, nir_opt_move, nir_move_alu | nir_move_comparisons);
+         }
+      }
    }
 }
 

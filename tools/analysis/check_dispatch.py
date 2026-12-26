@@ -74,6 +74,9 @@ def main():
         exe = Path(tmp) / "check_store_lea"
         build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_case_masks"
+        build_test(args.build.resolve(), exe, "nir")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_guarded_channels"
         build_test(args.build.resolve(), exe, "nir")
         subprocess.run([exe], check=True)
