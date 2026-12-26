@@ -223,6 +223,7 @@ struct spill_ctx {
     * value.
     */
    dist_t cmp_dist_min_remat_dst;
+   bool prefer_backed;
 };
 
 static inline struct spill_block *
@@ -1184,6 +1185,10 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
          next_use -= ctx->ip;
       else
          next_use = DIST_INFINITY;
+      if (ctx->prefer_backed && next_use && next_use < DIST_INFINITY - 128 &&
+          !ctx->remat[i] && BITSET_TEST(ctx->S, i))
+         next_use += 128;
+
       candidates[j++] = (struct candidate){
          .node = i,
          .dist = next_use,
@@ -1500,6 +1505,8 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    bi_instr **remat = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
    uint32_t *sizes = rzalloc_array(memctx, uint32_t, ctx->ssa_alloc);
 
+   const bool prefer_backed = ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+                              !ctx->nir->info.internal && (pan_g2_spill() & BITFIELD_BIT(8));
    const bool uniform_convert = ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
                                 (pan_g2_spill() & BITFIELD_BIT(7));
    /* now record instructions that can be easily re-materialized */
@@ -1568,6 +1575,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
          .cmp_dist_min_remat_dst = 0,
+         .prefer_backed = prefer_backed,
       };
 
       compute_w_entry(&sctx);
