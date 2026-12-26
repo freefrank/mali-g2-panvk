@@ -1165,6 +1165,8 @@ cp "$src/grass-a.spv" "$src/grass_lod1-a.spv" grass/
 cp "$src/terrain_editing_floor-a.spv" floor/
 ```
 
+**双层草地网格（2.72 §194）。** `fsrun_grass.py` 加 `--grid X Y` 生成带深度测试的两层网格。已验证 `python3 "$REPO/tools/fixtures/fsrun_grass.py" grass64 --grid 64 36` 和 `python3 "$REPO/tools/fixtures/fsrun_grass.py" grass160 --grid 160 90`。把与 `grass/` 相同的两个片元模块分别复制到新目录。各目录用新 shell 执行 `. ./env.sh`，网格的 `FSRUN_DEPTH=1` 和 `FSRUN_VERTICES=12 × X × Y` 已自动写入，切回全屏时也不要沿用上次的顶点数。`cut0.bin`、`cut50.bin`、`cut90.bin` 按右半屏每格的局部 y 坐标设定目标丢弃率 0%、50%、90%，实际比例受像素采样和深度测试影响。
+
 同步后分别在新 shell 中进入各目录。Android 设 `base=0`，Linux 设 `base=96`。`FSRUN` 和 `DRIVER` 指向回放程序和驱动库。每套输入分别指定 `spv` 和唯一的 `tag`，默认 `w=256 h=144`。
 
 - `fields` 设 `export FSRUN_VS=vert.spv` 和 `spv=frag.spv`，再用 `w=317 h=201` 复查。第一通道打包四个字节，第二通道故意让低位产生进位。
