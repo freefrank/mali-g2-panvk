@@ -1,8 +1,11 @@
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from draw_measure import report, sweep
+from draw_measure import main, report, sweep
 
 
 class DrawSweep(unittest.TestCase):
@@ -22,11 +25,50 @@ class DrawSweep(unittest.TestCase):
                     "vkd3d_instance_init: vkd3d-proton - build: aa1122.\n")
 
     def test_order_and_units(self):
-        runs = report(self.folder, 0, True)["runs"]
+        result = report(self.folder, 0, True)
+        self.assertNotIn("timestamps", result)
+        runs = result["runs"]
         self.assertEqual(runs["dx0"]["elapsed_mean"], [5, 8.5])
         self.assertEqual(runs["vk1"]["elapsed_mean"], [6.5, 7])
         self.assertEqual(runs["vk0"]["record_submit"], [0.4, 0.4])
         self.assertEqual(runs["dx1"]["gpu"], [None, None])
+
+    def test_timestamp_identity(self):
+        for path in self.folder.glob("*.txt"):
+            path.write_text(path.read_text().replace("warmup=3", "warmup=3 timestamps=0")
+                            .replace("300 200\n", "300 0\n"))
+        result = report(self.folder, 0, True)
+        self.assertEqual(result["timestamps"], 0)
+        self.assertEqual(result["runs"]["vk0"]["gpu"], [None, None])
+        self.assertEqual(result["runs"]["dx1"]["wait"], [0.4, 0.4])
+        path = self.folder / "0-1-dx0.txt"
+        text = path.read_text()
+        for old, new in [(" timestamps=0", ""), ("timestamps=0", "timestamps=1"),
+                         ("500 0", "500 1"), ("500 0", "500")]:
+            with self.subTest(new=new):
+                path.write_text(text.replace(old, new))
+                with self.assertRaises(ValueError):
+                    report(self.folder, 0, True)
+
+    def test_no_timestamps_cli(self):
+        def client(command, *, stdout, **kwargs):
+            self.assertEqual(command[1:], ["over", "69", "35", "3", "2", "2", "--no-timestamps"])
+            key = Path(stdout.name).stem.split("-")[-1]
+            self.assertEqual(Path(command[0]).name, "draw_" + key[:2] + ".exe")
+            data = (self.folder / Path(stdout.name).name).read_text()
+            stdout.write(data.replace("warmup=3", "warmup=3 timestamps=0")
+                         .replace("300 200\n", "300 0\n").encode())
+
+        args = ["draw_measure", "wine", str(self.folder / "out"), "--draw",
+                "over", "69", "35", "3", "2", "2", "--no-timestamps"]
+        with patch("sys.argv", args), patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch("draw_measure.time"), patch("draw_measure.subprocess.run", side_effect=client) as run:
+            main()
+            self.assertEqual(run.call_count, 8)
+            self.assertEqual(json.loads(output.getvalue())["timestamps"], 0)
+        with patch("sys.argv", ["draw_measure", "read", str(self.folder), "--no-timestamps"]):
+            with self.assertRaisesRegex(ValueError, "timestamp mode"):
+                main()
 
     def test_bad_pair(self):
         for old, new in [("hash=408e46ce", "hash=00000000"), ("pixels=2415", "pixels=2414"),

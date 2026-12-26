@@ -33,12 +33,14 @@ int run_draw(const struct config *c);
 int
 main(int argc, char **argv)
 {
-   if (argc != 7 || (strcmp(argv[1], "over") && strcmp(argv[1], "off"))) {
-      fprintf(stderr, "usage: %s over|off width height layers draws samples\n", argv[0]);
+   if ((argc != 7 && (argc != 8 || strcmp(argv[7], "--no-timestamps"))) ||
+       (strcmp(argv[1], "over") && strcmp(argv[1], "off"))) {
+      fprintf(stderr, "usage: %s over|off width height layers draws samples [--no-timestamps]\n", argv[0]);
       return 2;
    }
    const struct config c = {arg(argv[4], 64), arg(argv[5], 4096), arg(argv[6], 256),
-                            3, arg(argv[2], 4096), arg(argv[3], 4096), !strcmp(argv[1], "over")};
+                            3, arg(argv[2], 4096), arg(argv[3], 4096), !strcmp(argv[1], "over"),
+                            argc == 7};
    if ((uint64_t)c.width * c.height * c.layers * c.draws > 268435456u) {
       fprintf(stderr, "too many covered pixels per batch\n");
       return 2;
@@ -56,8 +58,9 @@ main(int argc, char **argv)
 #else
    const char *abi = "linux-host";
 #endif
-   printf("draw api=%s abi=%s blend=%s size=%ux%u layers=%u draws=%u samples=%u warmup=%u\n",
-          api, abi, argv[1], c.width, c.height, c.layers, c.draws, c.samples, c.warmup);
+   printf("draw api=%s abi=%s blend=%s size=%ux%u layers=%u draws=%u samples=%u warmup=%u%s\n",
+          api, abi, argv[1], c.width, c.height, c.layers, c.draws, c.samples, c.warmup,
+          c.timestamps ? "" : " timestamps=0");
    int status = run_draw(&c);
    if (status)
       return status;

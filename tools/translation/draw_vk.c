@@ -99,7 +99,7 @@ run_draw(const struct config *c)
       for (uint32_t j = 0; j < count; ++j) {
          if (families[j].queueCount &&
              (families[j].queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
-             families[j].timestampValidBits) {
+             (!c->timestamps || families[j].timestampValidBits)) {
             physical = devices[i];
             family = j;
             timestamp_bits = families[j].timestampValidBits;
@@ -108,7 +108,7 @@ run_draw(const struct config *c)
       }
    }
    if (!physical) {
-      fprintf(stderr, "No Vulkan graphics queue with timestamps\n");
+      fprintf(stderr, "No suitable Vulkan graphics queue\n");
       goto done;
    }
    VkPhysicalDeviceIDProperties id = {
@@ -336,7 +336,8 @@ run_draw(const struct config *c)
       .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
       .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2,
    };
-   DRAW_CHECK(vkCreateQueryPool(device, &query_info, NULL, &queries));
+   if (c->timestamps)
+      DRAW_CHECK(vkCreateQueryPool(device, &query_info, NULL, &queries));
    VkCommandBufferBeginInfo begin_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -362,18 +363,22 @@ run_draw(const struct config *c)
       const uint64_t start = now_ns();
       DRAW_CHECK(vkResetCommandBuffer(command, 0));
       DRAW_CHECK(vkBeginCommandBuffer(command, &begin_info));
-      vkCmdResetQueryPool(command, queries, 0, 2);
-      vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
+      if (queries) {
+         vkCmdResetQueryPool(command, queries, 0, 2);
+         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
+      }
       vkCmdBeginRenderPass(command, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (unsigned draw = 0; draw < c->draws; ++draw)
          vkCmdDraw(command, 3 * c->layers, 1, 0, 0);
       vkCmdEndRenderPass(command);
-      vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
-      vkCmdCopyQueryPoolResults(command, queries, 0, 2, readback, 0, sizeof(uint64_t),
-                                VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
-      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                           0, 0, NULL, 1, &host_barrier, 0, NULL);
+      if (queries) {
+         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
+         vkCmdCopyQueryPoolResults(command, queries, 0, 2, readback, 0, sizeof(uint64_t),
+                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+         vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                              0, 0, NULL, 1, &host_barrier, 0, NULL);
+      }
       DRAW_CHECK(vkEndCommandBuffer(command));
       const uint64_t recorded = now_ns();
       DRAW_CHECK(vkResetFences(device, 1, &fence));
@@ -381,6 +386,10 @@ run_draw(const struct config *c)
       const uint64_t submitted = now_ns();
       DRAW_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
       const uint64_t finished = now_ns();
+      if (!queries) {
+         sample(c, frame, start, recorded, submitted, finished, 0);
+         continue;
+      }
       DRAW_CHECK(vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
       if (!coherent) {
          VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,

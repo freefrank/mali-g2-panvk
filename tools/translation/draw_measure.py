@@ -26,11 +26,13 @@ def parse(path, key):
     api = "d3d12" if key.startswith("dx") else "vulkan"
     header = re.fullmatch(
         rf"draw api={api} abi=([\w-]+) blend=(over|off) size=(\d+)x(\d+) "
-        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)", lines[0] if lines else "")
+        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)( timestamps=0)?",
+        lines[0] if lines else "")
     if not header or len(lines) < 5:
         raise ValueError(f"invalid draw header in {path}")
     abi, blend = header.groups()[:2]
-    width, height, layers, draws, count, warmup = map(int, header.groups()[2:])
+    width, height, layers, draws, count, warmup = map(int, header.groups()[2:8])
+    no_timestamps = header[9] is not None
     adapter = re.fullmatch(r"adapter=([0-9a-f]{16}|[0-9a-f]{32})", lines[1])
     verified = re.fullmatch(rf"verified pixels={width * height} hash=([0-9a-f]{{8}})", lines[2])
     cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[3])
@@ -43,6 +45,8 @@ def parse(path, key):
         if not match:
             raise ValueError(f"invalid timing row {i} in {path}")
         record, submit, wait, gpu = map(int, match.groups())
+        if no_timestamps and gpu:
+            raise ValueError(f"nonzero GPU time with timestamps disabled in {path} row {i}")
         rows.append((record + submit, wait, gpu, record + submit + wait))
     elapsed = int(cpu[3])
     if min(row[3] for row in rows) == 0 or sum(row[3] for row in rows) > elapsed:
@@ -50,6 +54,8 @@ def parse(path, key):
     identity = dict(abi=abi, adapter=adapter[1], hash=verified[1], blend=blend,
                     width=width, height=height, layers=layers, draws=draws,
                     samples=count, warmup=warmup)
+    if no_timestamps:
+        identity["timestamps"] = 0
     stats = dict(elapsed_mean=elapsed / count / 1000)
     for name, values in zip(("record_submit", "wait", "gpu", "batch"), zip(*rows)):
         stats[name] = None if name == "gpu" and not min(values) else median(values) / 1000
@@ -62,7 +68,7 @@ def report(folder, index, require_vkd3d):
     for stem, key in sweep(index):
         case, stats = parse(folder / (stem + ".txt"), key)
         if identity is not None and identity != case:
-            raise ValueError(f"mismatched ABI, device, workload or output in {stem}")
+            raise ValueError(f"mismatched ABI, device, workload, timestamps or output in {stem}")
         identity = case
         if require_vkd3d and key.startswith("dx"):
             version = vkd3d_build(folder / (stem + ".log"))
@@ -85,6 +91,8 @@ def main():
     p.add_argument("--prefix", default="", help="loader and arguments, shared by both APIs")
     p.add_argument("--index", type=int, default=0, help="case number when reading saved output")
     p.add_argument("--require-vkd3d", action="store_true")
+    p.add_argument("--no-timestamps", action="store_true",
+                   help="disable GPU timestamps on both clients, or require this mode when reading")
     p.add_argument("--draw", nargs=6, metavar=("BLEND", "W", "H", "LAYERS", "DRAWS", "SAMPLES"))
     args = p.parse_args()
     if args.target == "read":
@@ -101,6 +109,8 @@ def main():
                            MESA_SHADER_CACHE_DISABLE="1", VKD3D_SHADER_CACHE_PATH="0")
                 exe = args.bin.resolve() / ("draw_" + key[:2] + suffix)
                 command = [*shlex.split(args.prefix), str(exe), *args.draw]
+                if args.no_timestamps:
+                    command.append("--no-timestamps")
                 with (args.out / (stem + ".txt")).open("xb") as stdout, \
                      (args.out / (stem + ".log")).open("xb") as stderr:
                     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -109,8 +119,13 @@ def main():
                     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                 print(stem, start, end, file=times, flush=True)
     result = report(args.out, args.index, args.require_vkd3d)
-    if args.target != "read" and result["abi"] != args.target:
-        raise ValueError("unexpected client ABI")
+    if args.target != "read":
+        workload = [result[k] for k in ("width", "height", "layers", "draws", "samples")]
+        if (result["abi"] != args.target or result["blend"] != args.draw[0] or
+                workload != list(map(int, args.draw[1:]))):
+            raise ValueError("unexpected client ABI or workload")
+    if (args.target != "read" or args.no_timestamps) and args.no_timestamps != (result.get("timestamps") == 0):
+        raise ValueError("unexpected client timestamp mode")
     print(json.dumps(result, indent=2))
 
 

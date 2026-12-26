@@ -42,10 +42,12 @@ readback(ID3D12Device *dev, UINT64 bytes)
 
 static uint64_t
 execute(ID3D12CommandQueue *queue, ID3D12GraphicsCommandList *list,
-        ID3D12Fence *fence, UINT64 value)
+        ID3D12Fence *fence, UINT64 value, uint64_t *executed)
 {
    ID3D12CommandList *cmd = (ID3D12CommandList *)list;
    ID3D12CommandQueue_ExecuteCommandLists(queue, 1, &cmd);
+   if (executed)
+      *executed = now_ns();
    CHECK(ID3D12CommandQueue_Signal(queue, fence, value));
    uint64_t submitted = now_ns();
    CHECK(ID3D12Fence_SetEventOnCompletion(fence, value, NULL));
@@ -147,16 +149,22 @@ run_draw(const struct config *c)
    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &rtv);
    ID3D12Device_CreateRenderTargetView(dev, target, NULL, rtv);
 
-   UINT64 hz;
-   CHECK(ID3D12CommandQueue_GetTimestampFrequency(queue, &hz));
-   if (!hz) {
-      fprintf(stderr, "zero timestamp frequency\n");
-      return 1;
+   UINT64 hz = 0;
+   ID3D12QueryHeap *queries = NULL;
+   ID3D12Resource *times = NULL;
+   if (c->timestamps) {
+      CHECK(ID3D12CommandQueue_GetTimestampFrequency(queue, &hz));
+      if (!hz) {
+         fprintf(stderr, "zero timestamp frequency\n");
+         return 1;
+      }
+      D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
+      CHECK(ID3D12Device_CreateQueryHeap(dev, &qd, &IID_ID3D12QueryHeap, (void **)&queries));
+      times = readback(dev, 2 * sizeof(UINT64));
    }
-   D3D12_QUERY_HEAP_DESC qd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
-   ID3D12QueryHeap *queries;
-   CHECK(ID3D12Device_CreateQueryHeap(dev, &qd, &IID_ID3D12QueryHeap, (void **)&queries));
-   ID3D12Resource *times = readback(dev, 2 * sizeof(UINT64));
+   const char *diag = getenv("DX_BENCH_WAIT_DIAG");
+   const int split_submit = diag && !strcmp(diag, "1");
+   uint64_t execute_ns[256];
    D3D12_VIEWPORT vp = {0, 0, (float)c->width, (float)c->height, 0, 1};
    D3D12_RECT rect = {0, 0, (LONG)c->width, (LONG)c->height};
    D3D12_RANGE empty = {0, 0};
@@ -171,21 +179,30 @@ run_draw(const struct config *c)
       ID3D12GraphicsCommandList_RSSetViewports(list, 1, &vp);
       ID3D12GraphicsCommandList_RSSetScissorRects(list, 1, &rect);
       ID3D12GraphicsCommandList_OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
-      ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+      if (queries)
+         ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
       ID3D12GraphicsCommandList_ClearRenderTargetView(list, rtv, clear.Color, 0, NULL);
       for (unsigned d = 0; d < c->draws; d++)
          ID3D12GraphicsCommandList_DrawInstanced(list, 3 * c->layers, 1, 0, 0);
-      ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-      ID3D12GraphicsCommandList_ResolveQueryData(list, queries, D3D12_QUERY_TYPE_TIMESTAMP,
-                                                0, 2, times, 0);
+      if (queries) {
+         ID3D12GraphicsCommandList_EndQuery(list, queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+         ID3D12GraphicsCommandList_ResolveQueryData(list, queries, D3D12_QUERY_TYPE_TIMESTAMP,
+                                                   0, 2, times, 0);
+      }
       CHECK(ID3D12GraphicsCommandList_Close(list));
       const uint64_t recorded = now_ns();
-      const uint64_t submitted = execute(queue, list, fence, serial++);
+      uint64_t executed = 0;
+      const uint64_t submitted = execute(queue, list, fence, serial++, split_submit ? &executed : NULL);
       const uint64_t done = now_ns();
-      CHECK(ID3D12Resource_Map(times, 0, NULL, &ptr));
-      const UINT64 *ts = ptr;
-      const uint64_t gpu = (uint64_t)((ts[1] - ts[0]) * 1e9 / hz);
-      ID3D12Resource_Unmap(times, 0, &empty);
+      if (split_submit && f >= c->warmup)
+         execute_ns[f - c->warmup] = executed - recorded;
+      uint64_t gpu = 0;
+      if (queries) {
+         CHECK(ID3D12Resource_Map(times, 0, NULL, &ptr));
+         const UINT64 *ts = ptr;
+         gpu = (uint64_t)((ts[1] - ts[0]) * 1e9 / hz);
+         ID3D12Resource_Unmap(times, 0, &empty);
+      }
       sample(c, f, start, recorded, submitted, done, gpu);
    }
 
@@ -208,17 +225,23 @@ run_draw(const struct config *c)
    ID3D12GraphicsCommandList_ResourceBarrier(list, 1, &trans);
    ID3D12GraphicsCommandList_CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
    CHECK(ID3D12GraphicsCommandList_Close(list));
-   execute(queue, list, fence, serial);
+   execute(queue, list, fence, serial, NULL);
    CHECK(ID3D12Device_GetDeviceRemovedReason(dev));
    CHECK(ID3D12Resource_Map(dst.pResource, 0, NULL, &ptr));
    const int rc = verify_draw(c, ptr, dst.PlacedFootprint.Footprint.RowPitch);
+   if (!rc && split_submit) {
+      for (unsigned i = 0; i < c->samples; ++i)
+         fprintf(stderr, "draw_wait sample=%u execute_ns=%" PRIu64 " signal_ns=%" PRIu64
+                 " wait_ns=%" PRIu64 "\n", i, execute_ns[i], timings[i].submit - execute_ns[i],
+                 timings[i].wait);
+   }
    ID3D12Resource_Unmap(dst.pResource, 0, &empty);
 
    ID3D12GraphicsCommandList_Release(list);
    ID3D12CommandAllocator_Release(allocator);
    ID3D12Resource_Release(dst.pResource);
-   ID3D12Resource_Release(times);
-   ID3D12QueryHeap_Release(queries);
+   if (times) ID3D12Resource_Release(times);
+   if (queries) ID3D12QueryHeap_Release(queries);
    ID3D12DescriptorHeap_Release(heap);
    ID3D12Resource_Release(target);
    ID3D12PipelineState_Release(pso);
