@@ -99,13 +99,6 @@ va_fau_page(enum bir_fau value)
 static inline unsigned
 va_select_fau_page(const bi_instr *I)
 {
-   if (I->op == BI_OPCODE_LSHIFT_AND_I32 &&
-       I->src[0].type == BI_INDEX_FAU && (I->src[0].value & BIR_FAU_IMMEDIATE) &&
-       bi_is_value_equiv(I->src[1], bi_fau(BIR_FAU_SHADER_OUTPUT, false)) &&
-       bi_is_word_equiv(I->src[2], va_zero_lut()) &&
-       (pan_g2_latency() & BITFIELD_BIT(20)))
-      return va_fau_page(BIR_FAU_SHADER_OUTPUT);
-
    bi_foreach_src(I, s) {
       if (I->src[s].type == BI_INDEX_FAU)
          return va_fau_page((enum bir_fau)I->src[s].value);
