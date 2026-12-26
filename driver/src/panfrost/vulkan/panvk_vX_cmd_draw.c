@@ -153,6 +153,21 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       iview = get_ms2ss_image_view(iview, render->fb.nr_samples);
    }
 
+#if PAN_ARCH == 15
+   bool repeated_color = false;
+   unsigned repeated_of = 0;
+   for (unsigned prev = 0; prev < index; prev++) {
+      const struct panvk_image_view *other = render->color_attachments.iviews[prev];
+      if (!other)
+         continue;
+      repeated_color |= other == iview;
+      if (other == iview) {
+         repeated_of = prev;
+         break;
+      }
+   }
+#endif
+
    struct panvk_image *img =
       container_of(iview->vk.image, struct panvk_image, vk);
 
@@ -269,6 +284,26 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
          render->color_attachments.resolve[index] = resolve;
       }
    }
+
+#if PAN_ARCH == 15
+   /* A tiled v15 pass keeps one tile buffer and one store stream per colour slot. When two
+    * slots name the same colour subresource, the later, unwritten duplicate would store its
+    * stale copy over the slot the shader really wrote. G-buffer passes in Peanuts' Breath of
+    * the Wild do exactly this: slots c1=c2 and c3=c4, with write mask 0 on the duplicates.
+    * Keep the slots for shader location compatibility, but do not write them back. */
+   if (repeated_color) {
+      render->fb.store.rts[index].store = false;
+      render->fb.store.rts[index].always = false;
+      render->fb.store.rts[index].iview = NULL;
+      render->fb.store.rts[index].crc_header_addr = 0;
+      render->fb.spill.store.rts[index].store = false;
+      render->fb.spill.store.rts[index].iview = NULL;
+      static unsigned repeated_logged;
+      if (p_atomic_inc_return(&repeated_logged) <= 8)
+         fprintf(stderr, "panvk-rtdup: colour slot %u repeats slot %u; its store is disabled\n",
+                 index, repeated_of);
+   }
+#endif
 }
 
 static struct pan_image_view
