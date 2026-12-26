@@ -101,6 +101,9 @@ def main():
         exe = Path(tmp) / "check_spill_runs"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_tls_fills"
+        build_test(args.build.resolve(), exe, "bifrost")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_uniform_remat"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)

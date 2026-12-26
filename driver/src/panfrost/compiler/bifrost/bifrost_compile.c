@@ -5384,6 +5384,53 @@ g2_pair_alu(bi_instr *I)
    return true;
 }
 
+bool
+bi_opt_reuse_tls_fills(bi_context *ctx)
+{
+   bool progress = false;
+   bi_foreach_block(ctx, block) {
+      bi_instr *prev = NULL;
+      uint64_t reads = 0, writes = 0;
+
+      bi_foreach_instr_in_block_safe(block, I) {
+         unsigned words = va_direct_tls_words(I);
+         if (!words || !I->nr_dests) {
+            if (prev && !bi_is_branch(I) && g2_pair_alu(I)) {
+               reads |= bi_instr_read_mask(I, false);
+               writes |= bi_instr_write_mask(I);
+            } else {
+               prev = NULL;
+            }
+            continue;
+         }
+
+         bi_index dest = I->dest[0];
+         if (dest.type != BI_INDEX_REGISTER || dest.value + words > BI_MAX_REGS ||
+             !bi_is_value_equiv(dest, bi_register(dest.value))) {
+            prev = NULL;
+            continue;
+         }
+
+         if (prev && prev->byte_offset == I->byte_offset &&
+             prev->dest[0].value == dest.value) {
+            uint64_t earlier = bi_instr_write_mask(prev);
+            uint64_t later = bi_instr_write_mask(I);
+            if (!(writes & (earlier | later)) && !(reads & (later & ~earlier))) {
+               if (later & ~earlier)
+                  prev->op = I->op;
+               bi_remove_instruction(I);
+               progress = true;
+               continue;
+            }
+         }
+
+         prev = I;
+         reads = writes = 0;
+      }
+   }
+   return progress;
+}
+
 static void
 g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserved)
 {

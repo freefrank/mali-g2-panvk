@@ -1988,11 +1988,16 @@ bi_register_allocate(bi_context *ctx)
       spill_count = ALIGN_POT(spill_count, 16);
    ctx->info.tls_size = spill_count;
    bi_install_registers(ctx, l);
-   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
-       !ctx->nir->info.internal && ctx->info.work_reg_count == BI_MAX_REGS &&
-       no_scratch && spill_count && spill_count <= 256 &&
-       (pan_g2_spill() & (BITFIELD_BIT(2) | BITFIELD_BIT(4))) &&
-       g2_keep_spills_in_registers(ctx, spill_count)) {
+   bool reduced = false;
+   if (ctx->arch == 15 && !ctx->nir->info.internal && no_scratch && spill_count) {
+      if (ctx->stage == MESA_SHADER_COMPUTE && ctx->info.work_reg_count == BI_MAX_REGS &&
+          spill_count <= 256 && (pan_g2_spill() & (BITFIELD_BIT(2) | BITFIELD_BIT(4))))
+         reduced = g2_keep_spills_in_registers(ctx, spill_count);
+      else if (ctx->stage == MESA_SHADER_FRAGMENT && !ctx->inputs->is_blend &&
+               (pan_g2_spill() & BITFIELD_BIT(10)))
+         reduced = bi_opt_reuse_tls_fills(ctx);
+   }
+   if (reduced) {
       const unsigned spills = ctx->spills, fills = ctx->fills;
       const uint64_t cost = ctx->spill_cost;
       compute_spill_cost(ctx);
