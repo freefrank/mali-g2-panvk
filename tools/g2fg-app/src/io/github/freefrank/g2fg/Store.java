@@ -51,27 +51,37 @@ final class Store {
             return String.valueOf(value);
         }
 
+        /* A setting in a few letters, for the list. */
+        String brief(int value) {
+            if (this == MODE) return value == 0 ? "不补帧" : value == 3 ? "驱动补帧" : name(value);
+            if (this == HUD) return value == 0 ? "无浮层" : "浮层";
+            if (this == ANISO) return "各向异性 " + name(value);
+            if (this == REFRESH) return name(value) + " Hz";
+            if (this == LIMIT) return value == 0 ? "不限帧" : "限 " + name(value);
+            return this == EARLY_ZS ? (value == 0 ? "无" : "") + title : null; // where the overlay is does not matter there
+        }
+
         int standard(String pkg) {
             return this == MODE && TOTK.equals(pkg) ? 3 : standard;
         }
     }
 
     static final int LSFG = 5;
-    static final Option MODE = new Option("PANVK_G2_FRAMEGEN", "补帧", "在游戏的两帧之间插入一帧，画面更流畅，会多耗一些电", 0,
-            new String[] {"关闭", "驱动补帧", "LSFG"}, new int[] {0, 3, LSFG});
-    static final Option REFRESH = new Option("PANVK_G2_REFRESH", "屏幕刷新率", "补帧时向系统请求，给不给由系统按温度和省电决定", 120,
-            new String[] {"90 Hz", "120 Hz", "144 Hz"}, new int[] {90, 120, 144});
-    static final Option LIMIT = new Option("PANVK_G2_FPS_LIMIT", "限帧", "限制游戏自己的帧率，更省电。和补帧一起用时，限 30 就显示均匀的 60 帧", 0,
+    static final Option MODE = new Option("PANVK_G2_FRAMEGEN", "补帧", "插入中间帧，更流畅，更耗电", 0,
+            new String[] {"关闭", "驱动", "LSFG"}, new int[] {0, 3, LSFG});
+    static final Option REFRESH = new Option("PANVK_G2_REFRESH", "补帧刷新率", "向系统请求的 Hz", 120,
+            new String[] {"90", "120", "144"}, new int[] {90, 120, 144});
+    static final Option LIMIT = new Option("PANVK_G2_FPS_LIMIT", "限帧", "更省电", 0,
             new String[] {"不限", "30", "40", "45", "60", "72", "90", "120"}, new int[] {0, 30, 40, 45, 60, 72, 90, 120});
-    static final Option HUD = new Option("PANVK_G2_HUD", "性能浮层", "在游戏画面上显示帧率", 0,
-            new String[] {"关闭", "只显示帧率", "详细"}, new int[] {0, 1, 2});
-    static final Option HUD_POS = new Option("PANVK_G2_HUD_POS", "浮层位置", null, 0,
+    static final Option HUD = new Option("PANVK_G2_HUD", "性能浮层", null, 0,
+            new String[] {"关闭", "帧率", "详细"}, new int[] {0, 1, 2});
+    static final Option HUD_POS = new Option("PANVK_G2_HUD_POS", "位置", null, 0,
             new String[] {"左上", "右上", "左下", "右下"}, new int[] {0, 1, 2, 3});
-    static final Option HUD_SIZE = new Option("PANVK_G2_HUD_SIZE", "浮层大小", null, 2,
+    static final Option HUD_SIZE = new Option("PANVK_G2_HUD_SIZE", "大小", null, 2,
             new String[] {"小", "中", "大", "特大"}, new int[] {1, 2, 3, 4});
-    static final Option ANISO = new Option("PANVK_G2_ANISO", "各向异性过滤", "让斜着看的地面和墙更清楚。游戏自己要得更高时不变", 0,
-            new String[] {"由游戏决定", "至少 2x", "至少 4x", "至少 8x", "至少 16x"}, new int[] {0, 2, 4, 8, 16});
-    static final Option EARLY_ZS = new Option("PANVK_G2_EARLY_ZS", "提前深度测试", "少画被挡住的东西。遮挡少的游戏可能会稍慢，变慢了就关掉", 1,
+    static final Option ANISO = new Option("PANVK_G2_ANISO", "各向异性过滤", "斜看的地面和墙更清楚", 0,
+            new String[] {"自动", "2x", "4x", "8x", "16x"}, new int[] {0, 2, 4, 8, 16});
+    static final Option EARLY_ZS = new Option("PANVK_G2_EARLY_ZS", "提前深度测试", "少画被挡住的东西。个别游戏会稍慢，变慢就关掉", 1,
             new String[] {"关闭", "开启"}, new int[] {0, 1});
     static final Option[] OPTIONS = {MODE, REFRESH, LIMIT, HUD, HUD_POS, HUD_SIZE, ANISO, EARLY_ZS};
 

@@ -66,13 +66,23 @@ final class Status {
         }
     }
 
-    /* One line for the list of games, null without a record. */
-    String brief() {
-        if (!found) return null;
-        String s = "上次运行：" + ago(time);
-        if (fps != null) s += "，" + fps + " 帧";
-        if (fps != null && shown != null && !shown.equals(fps)) s += "（补帧后 " + shown + "）";
-        return s;
+    /* When it ran last, or null. */
+    String when() {
+        return found ? ago(time) : null;
+    }
+
+    /* The frame rate on the screen the last time, rounded; 0 without one. */
+    int rate() {
+        try {
+            return fps == null ? 0 : Math.round(Float.parseFloat(shown != null ? shown : fps));
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    /* Whether some of these frames were generated. */
+    boolean generated() {
+        return fps != null && shown != null && !shown.equals(fps);
     }
 
     /* Everything, for the diagnostics. */

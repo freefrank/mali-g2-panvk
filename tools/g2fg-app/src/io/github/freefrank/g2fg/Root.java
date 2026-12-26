@@ -64,6 +64,21 @@ final class Root {
         return s;
     }
 
+    /* The last numbers read, oldest first: clock in MHz, load in percent, board in degrees. On the main thread. */
+    static final int KEEP = 24;
+    private static final List<float[]> past = new ArrayList<>();
+
+    static void keep(State s) {
+        past.add(new float[] {s.clock() / 1e6f, s.load(), s.board()});
+        if (past.size() > KEEP) past.remove(0);
+    }
+
+    static float[] past(int which) {
+        float[] v = new float[past.size()];
+        for (int i = 0; i < v.length; i++) v[i] = past.get(i)[which];
+        return v;
+    }
+
     /* The state of the two scripts and of the GPU. */
     static final class State {
         private final Map<String, String> v = new LinkedHashMap<>();
@@ -79,9 +94,23 @@ final class Root {
             return big[0].equals("on") && big.length >= 3 ? big[1] : null;
         }
 
-        String gpu() {
-            return "GPU " + mhz(v.get("cur")) + " MHz，负载 " + v.get("util") + "%，机身 "
-                    + String.format("%.1f", Store.parseLong(v.get("board")) / 1000.0) + " °C";
+        /* The GPU's clock now and the highest it has, Hz; its load in percent; the board in degrees. */
+        long clock() {
+            return Store.parseLong(v.get("cur"));
+        }
+
+        long top() {
+            long top = 1;
+            for (String f : v.getOrDefault("freqs", "").split(",")) top = Math.max(top, Store.parseLong(f));
+            return top;
+        }
+
+        long load() {
+            return Store.parseLong(v.get("util"));
+        }
+
+        float board() {
+            return Store.parseLong(v.get("board")) / 1000f;
         }
 
         String range() {
@@ -126,7 +155,15 @@ final class Root {
      * killed). Not on the main thread. */
     static State query(Context c) {
         String path = script(c, LOCK), big = script(c, BIG);
-        String out = su("sh " + path + " check > /dev/null; sh " + big + " check > /dev/null; sh " + path + " status; sh " + big + " status");
+        return read(c, su("sh " + path + " check > /dev/null; sh " + big + " check > /dev/null; sh " + path + " status; sh " + big + " status"));
+    }
+
+    /* The same without putting anything back, for the gauges: after a query. */
+    static State look(Context c) {
+        return read(c, su("sh " + new File(c.getFilesDir(), LOCK) + " status; sh " + new File(c.getFilesDir(), BIG) + " status"));
+    }
+
+    private static State read(Context c, String out) {
         String[] lines = out == null ? new String[] {""} : out.split("\n");
         if (!lines[0].contains("|cur=")) {
             prefs(c).edit().putBoolean("root", false).apply();

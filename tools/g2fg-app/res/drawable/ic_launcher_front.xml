@@ -1,9 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- "O3", drawn as strokes inside the 66 of 108 every launcher shows. -->
-<vector xmlns:android="http://schemas.android.com/apk/res/android"
+<!-- "O3" inside the 66 of 108 every launcher shows: the O is a gauge, open at the bottom, with its needle. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android" xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
-    <path android:pathData="M42,40 A10,14 0 1,1 42,68 A10,14 0 1,1 42,40 Z"
-        android:strokeColor="#FFFFFF" android:strokeWidth="6" />
-    <path android:pathData="M61,40 H77 L68,51 A8.5,8.5 0 1,1 61,65"
-        android:strokeColor="#8CD2B6" android:strokeWidth="6" android:strokeLineCap="round" android:strokeLineJoin="round" />
+    <path android:pathData="M33.5,64.5 A15,15 0 1,1 54.5,64.5" android:strokeWidth="6">
+        <aapt:attr name="android:strokeColor">
+            <gradient android:startX="29" android:startY="54" android:endX="59" android:endY="54"
+                android:startColor="#FF4A26" android:endColor="#FFB02E" />
+        </aapt:attr>
+    </path>
+    <path android:pathData="M44,54 L51,47" android:strokeColor="#FFFFFF" android:strokeWidth="4" android:strokeLineCap="square" />
+    <path android:pathData="M64,41 H80 L72,51 H76 L80,55 V63 L76,67 H63" android:strokeColor="#FFFFFF" android:strokeWidth="5.5"
+        android:strokeLineJoin="miter" />
 </vector>

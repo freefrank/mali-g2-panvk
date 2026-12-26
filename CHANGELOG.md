@@ -10,4 +10,4 @@
 
 ### Changed
 
-- Renamed the companion app from G2 补帧 to O3 驱动助手 (0.6) and rebuilt its interface: a game list with one-tap launch, a settings page per game that saves each change at once, light and dark themes and an app icon. Root features and diagnostics are folded away. It installs over 0.5 and keeps existing settings.
+- Renamed the companion app from G2 补帧 to O3 驱动助手 (0.7) and rebuilt its interface: a dark, compact game list with each game's settings and last frame rate, one-tap launch, and settings that save at once and show what is inherited. Wide screens show the list and the settings side by side, tall ones show one at a time, which also covers wide foldables. With root, a strip shows GPU clock, load and temperature. It installs over 0.5 and keeps existing settings.

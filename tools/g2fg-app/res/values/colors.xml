@@ -1,15 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Dark only. Hot is what the user has set and the one thing to press; what is inherited stays grey. -->
 <resources>
-    <color name="page">#F3F5F3</color>
-    <color name="card">#FFFFFF</color>
-    <color name="line">#E3E7E4</color>
-    <color name="ink">#191C1A</color>
-    <color name="ink2">#5A615C</color>
-    <color name="accent">#1F6B52</color>
-    <color name="on_accent">#FFFFFF</color>
-    <color name="tonal">#DCEBE3</color>
-    <color name="notice">#FFEFD6</color>
-    <color name="on_notice">#6B4300</color>
-    <color name="ripple">#22000000</color>
-    <color name="icon_back">#12352A</color>
+    <color name="page">#0B0C0F</color>
+    <color name="card">#14161B</color>
+    <color name="raised">#1F232A</color>
+    <color name="thumb">#3A414D</color>
+    <color name="line">#14FFFFFF</color>
+    <color name="chosen">#0FFFFFFF</color>
+    <color name="ink">#ECEFF4</color>
+    <color name="ink2">#8E97A6</color>
+    <color name="hot">#FF7438</color>
+    <color name="on_hot">#1C0A02</color>
+    <color name="warm">#FFC46B</color>
+    <color name="cold">#79D7F2</color>
+    <color name="ripple">#1FFFFFFF</color>
 </resources>
