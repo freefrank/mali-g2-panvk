@@ -811,7 +811,22 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
   ```
 
   验证合并时在上面的 `ZS_TIMING=1` 命令中加入 `ZS_REPEAT_PASS=1` 或 `2`，保持 `PANVK_G2_UNUSED_ATT=35`，分别测 `PANVK_G2_PASS_MERGE=0` 和 `1`。时间戳隔开准备段，覆盖两个 LOAD pass。模式 1 用 flags 1 或 4224，第二遍沿用绑定。模式 2 只接受 4224，先只读深度，再切管线只读模板。两端实测关合并时有两条 `unused_applied`，开合并时有一条。合并后模式 1 跳过未使用的一面，模式 2 两面都要预载。`unused_applied` 在重写描述符后记录，不能据此推算物理带宽。
+- **写深度后 demote 与精细导数（2.72 §201）。** 在仓库根目录运行 `ZS_DERIV=1 sh tools/zs-build.sh`，另生成 `tools/build/bin/vulkan_zs_deriv`。此变体要求 Vulkan 1.3 和 `shaderDemoteToHelperInvocation`。[片元程序](../fixtures/zs.frag) 在写出深度后按条件执行 demote，再检查相邻调用参与的 `dFdxFine`、`dFdyFine`。Android 上分别关闭和开启 `PAN_G2_NO_ATEST` 位 4，固定单采样、关闭 alpha-to-coverage。将 `DRIVER` 设为待测驱动库，在设备端运行
+
+  ```sh
+  for mode in 0 16; do
+    for flags in 34 102 42 290 -1; do
+      PAN_G2_LATENCY=0 PAN_G2_NO_ATEST="$mode" ./vulkan_zs_deriv "$DRIVER" -1 -1 "$flags" 2
+    done
+  done
+  ```
+
+  前两个 `-1` 遍历深度布局和比较方式。34 同时启用丢弃与遮挡查询，102 和 42 加入不同的模板更新，290 在丢弃前执行 SSBO 原子写，检查有副作用时保留原路径。flags 为 `-1` 时跑内置组合。核对 `ZS_FEATURES` 中的 `demote=1 deriv=1 samples=1 a2c=0`，单独检查 `ZS_SKIP` 记录。
 - 单个 shader：`vulkan_fsrun <驱动> <spv> <宽> <高> <帧数> [格式]`，`FSRUN_PASSES`、`FSRUN_DUMP` 等见源码开头。数值检查的例子：`fixtures/fsrun_logexp.frag` 加 `fsrun_logexp.py`。原厂驱动不要跑用到 set 1 资源的 TOTK shader（GPU 缺页）。
+
+  **反向深度与局部清除（2.72 §201）。** 单采样图形回放设 `FSRUN_DEPTH=1` 启用 D32 深度测试和写入。默认清到 1 并用 `LESS_OR_EQUAL`，加 `FSRUN_DEPTH_REVERSE=1` 改为清到 0 并用 `GREATER_OR_EQUAL`。设 `FSRUN_DSCLEAR=1` 或 `2` 时颜色初始为零，视口深度固定为 0.5，分别在绘制前或绘制后仅清除左侧全高矩形的深度。仅在这两种模式下可用 `FSRUN_DSCLEAR_WIDTH` 指定宽度（1 到图宽，默认图宽整除 2），用 `FSRUN_DSCLEAR_DEPTH` 指定有限深度值（0 到 1，默认 0.25）。
+
+  [整图检查](../analysis/check_fsrun_mesh.py) 用 32×16 双实例绘制验证两种顺序。例如 `FSRUN_DEPTH=1 FSRUN_DEPTH_REVERSE=1 FSRUN_DSCLEAR=1 FSRUN_DSCLEAR_WIDTH=28 FSRUN_DSCLEAR_DEPTH=0.75` 时左侧 28 列保持零，换成 `FSRUN_DSCLEAR=2` 时已写入的颜色不变。
 - **复用进程做配对测试（2.72 §90）**。在 POSIX 环境用 [fsrun_pair.py](../analysis/fsrun_pair.py) 分别启动 `old.so` 和 `new.so`。先启动 `counter_timeline`，让 `perf.bin` 覆盖所有计时窗口，采样结束后再汇总。片元示例用 §88 的 `p3-15.spv`。
 
   ```sh
