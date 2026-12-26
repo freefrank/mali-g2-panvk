@@ -1347,9 +1347,37 @@ emit_vs_attrib(struct panvk_cmd_buffer *cmdbuf,
    }
 }
 
+#if PAN_ARCH == 15
+static bool
+g2_reuse_vs_sampler(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count,
+                    uint32_t attribs_read)
+{
+   struct panvk_shader_desc_state *desc = &cmdbuf->state.gfx.vs.desc;
+   const uint32_t size = (MAX_VS_ATTRIBS + 1) * PANVK_DESCRIPTOR_SIZE;
+
+   if (attribs_read || repeat_count != 1 || !desc->driver_set.dev_addr ||
+       desc->driver_set.size < size ||
+       cmdbuf->state.gfx.vs.shader->desc_info.dyn_bufs.count)
+      return false;
+
+   desc->driver_set.size = size;
+   gfx_state_set_dirty(cmdbuf, DESC_STATE);
+   return true;
+}
+#endif
+
 static VkResult
 prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 {
+   /* The table has room for every attribute; those the shader does not read are left alone.
+    * VERT_BIT_GENERIC_ALL stops at location 15 and is no use here. */
+   const uint32_t attribs_read = vs_attribs_read(cmdbuf);
+
+#if PAN_ARCH == 15
+   if (g2_reuse_vs_sampler(cmdbuf, repeat_count, attribs_read))
+      return VK_SUCCESS;
+#endif
+
    const struct panvk_shader_desc_info *vs_desc_info =
       &cmdbuf->state.gfx.vs.shader->desc_info;
    struct panvk_shader_desc_state *vs_desc_state = &cmdbuf->state.gfx.vs.desc;
@@ -1373,10 +1401,6 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    if (!driver_set.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-
-   /* The table has room for every attribute; those the shader does not read are left alone.
-    * VERT_BIT_GENERIC_ALL stops at location 15 and is no use here. */
-   const uint32_t attribs_read = vs_attribs_read(cmdbuf);
 
    for (uint32_t r = 0; r < repeat_count; r++) {
       u_foreach_bit(i, attribs_read) {

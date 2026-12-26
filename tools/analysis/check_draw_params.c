@@ -68,8 +68,48 @@ check_index_state(uint64_t addr, uint64_t size, uint32_t varying, unsigned index
    cs_builder_fini(&b);
 }
 
+static void
+check_vs_sampler(void)
+{
+   const uint32_t bytes = (MAX_VS_ATTRIBS + 1) * PANVK_DESCRIPTOR_SIZE;
+   const unsigned variants = PANVK_VS_VARIANT_SW + 1;
+   struct panvk_shader *shader =
+      calloc(1, sizeof(*shader) + sizeof(shader->variants[0]) * variants);
+   struct panvk_cmd_buffer *cmd = calloc(1, sizeof(*cmd));
+   if (!cmd || !shader)
+      abort();
+   cmd->state.gfx.vs.shader = shader;
+   shader->vk.stage = MESA_SHADER_VERTEX;
+   shader->num_variants = variants;
+   struct panvk_shader_desc_state *desc = &cmd->state.gfx.vs.desc;
+   struct panvk_shader_variant *hw = &shader->variants[PANVK_VS_VARIANT_HW];
+   struct panvk_shader_variant *sw = &shader->variants[PANVK_VS_VARIANT_SW];
+   for (unsigned mask = 0; mask < 256; mask++) {
+      gfx_state_clear_all_dirty(cmd);
+      uint64_t addr = mask & 1 ? 0 : 0x100001000ull;
+      uint32_t size = mask & 2 ? bytes - PANVK_DESCRIPTOR_SIZE :
+                      mask & 4 ? bytes : bytes + 3 * PANVK_DESCRIPTOR_SIZE;
+      desc->driver_set.dev_addr = addr;
+      desc->driver_set.size = size;
+      shader->desc_info.dyn_bufs.count = (mask >> 3) & 1;
+      hw->info.attributes_read = mask & 16 ? BITFIELD64_BIT(VERT_ATTRIB_GENERIC0 + 31) : 0;
+      sw->info.attributes_read = mask & 32 ? BITFIELD64_BIT(VERT_ATTRIB_GENERIC0) : 0;
+      sw->spd.bo = mask & 64 ? 0x1000 : 0;
+      unsigned repeat = mask & 128 ? 2 : 1;
+      bool want = !(mask & (1 | 2 | 8 | 16 | 128)) && (mask & 96) != 96;
+      if (g2_reuse_vs_sampler(cmd, repeat, vs_attribs_read(cmd)) != want ||
+          !!gfx_state_dirty(cmd, DESC_STATE) != want ||
+          desc->driver_set.dev_addr != addr || desc->driver_set.size != (want ? bytes : size))
+         abort();
+   }
+   free(cmd);
+   free(shader);
+   puts("VS sampler reuse: 256 cases passed");
+}
+
 int main(int argc, char **argv)
 {
+   check_vs_sampler();
    const uint32_t edge[] = {0, 1, 65535, 65536, INT32_MAX, 0x80000000u, UINT32_MAX};
    unsigned cases = 0;
    for (unsigned i = 0; i < ARRAY_SIZE(edge); i++)
