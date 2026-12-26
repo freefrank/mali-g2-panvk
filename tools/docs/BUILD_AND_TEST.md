@@ -339,11 +339,13 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    仅当完整区间内出现 `wls_wait` 事件时，板端和离线摘要才含 `wls_waits`。`intervals` 是含事件的区间数，`count` 是事件总数，`max_per_interval` 是单区间最多次数，`max_active_bytes` 是触发时累计 WLS 申请字节数的最大值。不能据此推算等待时长或常驻内存。
 
-   `profile` 把计算、片元、tiling 的时间戳覆盖情况与同一时刻的硬件活动计数对照。要求 1 GHz 时间戳，计算和至少一项图形活动的相关系数都达到 0.7。缺记录或时钟不匹配时查看 `skipped`。每个计数器样本两端各留 25 微秒，所有与这段时间重叠的作业都必须完整覆盖它。`solo_compute` 只收期间恰有一次计算派发、没有其他已记录作业的样本。`ext_GBps` 按每个外存读写 beat 32 字节估算，包含其他 GPU 活动。
+   `profile` 中的计数器统计把计算、片元、tiling 的时间戳覆盖情况与同一时刻的硬件活动计数对照。要求 1 GHz 时间戳，计算和至少一项图形活动的相关系数都达到 0.7。缺记录或时钟不匹配时查看 `skipped`。每个计数器样本两端各留 25 微秒，所有与这段时间重叠的作业都必须完整覆盖它。`solo_compute` 只收期间恰有一次计算派发、没有其他已记录作业的样本。`ext_GBps` 按每个外存读写 beat 32 字节估算，包含其他 GPU 活动。
 
    `profile.fragment_groups` 还要求片元活动相关系数达到 0.7。只收同一完整 present 区间内的片元作业，排除计算或 tiler 重叠。每个样本只计一次。按同时活跃的作业组合汇总，每项含区间内从 1 开始的作业序号 `position`、绘制数 `draws` 和片元程序哈希集合 `shaders`。旧日志没有片元标识时 `shaders` 为 `null`。新日志中，某个作业的片元记录数和绘制数对不上时，排除涉及该作业的样本。用 `job_slots[position-1]` 到 `frames.json` 的 `fragment_draws` 查对应槽内各次绘制的顶点和片元哈希、片元字节数、寄存器档、TLS、静态指令数及纹理操作数。程序列表只能缩小排查范围，无法把组内等待分摊到单个着色器。
 
    两类统计各按累计采样时长最多列出 8 项，每项至少 8 个样本且核心活跃计数非零。`ms` 是采样时长，`lsc_per_kcycle` 和 `tex_per_kcycle` 分别是每千个 EXEC_CORE_ACTIVE 周期的 EXEC_MSG_STALLED_LSC 和 EXEC_MSG_STALLED_TEX 计数，不能当百分比。主机用 `python tools/analysis/frame_capture.py read events.log --counters counters.bin` 复查，两个文件均可用 gzip 压缩。
+
+   平板摘要和上述 `read --counters` 还提供 `profile.exclusive_fragment_groups`（2.72 §170）。它沿用 `fragment_groups` 的作业组合，只按 GPU 时间戳统计整段日志中恰好仅有该组片元作业运行的时长，排除与计算、tiler、其他 present 区间或无法归组的作业重叠的部分。按累计时长保留前 8 组。`intervals` 是该组出现独占时段的完整 present 区间数，`mean_ms` 用累计时长除以**全部完整区间数**，未出现该组的区间也计入分母。时长可能含等待。此项不要求 1 GHz 或计数器采样对齐，单因对齐失败出现 `skipped` 时仍可查看。若任一完整区间有 `missing_gpu`，或整段日志没有符合条件的时段，则省略此项。
 
    `PANVK_G2_PASS_PROF=4` 时，`frames.json` 的每条 `fragment_draws` 记录增加 `sample_id` 和 `passed_samples`，前者对应日志中的 `sample=` 和 `coverage` 编号。编号 0 表示未分配计数器。未分配、缺少回读或片元起止时间戳无效时，`passed_samples` 为 `null`。只有 `passed_samples=0` 才表示实测零个通过样本。编号按录制分配，重复提交同一命令缓冲会累加到同一计数器。
 

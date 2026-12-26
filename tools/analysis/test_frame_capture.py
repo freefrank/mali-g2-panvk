@@ -13,6 +13,13 @@ def record(idx, start, end, grid="16x4x1", flags="sd"):
     return f" pprofcs {idx} abcdef01 512 8x8x1 {grid} {flags} {start} {end}\n"
 
 
+def fragment(slot, start, end, shader="deadbeef"):
+    return (event(1, f"draw slot={slot} vs=01234567 bytes=128 fs={shader} "
+                     "fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3") +
+            event(1, f"pprofjob slot={slot} draws=1") +
+            f" pprof {32768+slot} 32x16 t256 rt1 d1 p1 {start} {end} 0 0\n")
+
+
 class ComputeSummaryTests(unittest.TestCase):
     def fragments(self, suffixes, extra=""):
         log = event(0, "pprof begin freq=1000000000") + event(1, "frame_boundary 1")
@@ -40,6 +47,37 @@ class ComputeSummaryTests(unittest.TestCase):
         self.assertEqual([job["position"] for job in group["jobs"]], [1, 2])
         self.assertEqual(group["jobs"][0]["shaders"], ("deadbeef",))
         self.assertEqual((group["samples"], group["tex_per_kcycle"]), (9, 70))
+
+    def test_exclusive_fragment_sets_across_presents_without_counters(self):
+        log = (event(0, "pprof begin freq=1000") + event(1, "frame_boundary 1") +
+               fragment(4, 10, 30) + fragment(5, 15, 23, "0123abcd") +
+               event(2, "frame_boundary 2") + fragment(6, 27, 38) +
+               event(3, "frame_boundary 3") + event(4, "frame_boundary 4") +
+               record(8, 11, 12) + " pprof 9 32x16 t256 rt1 d1 p1 25 26 19 21\n")
+        profile = {}
+        analyze(log, profile=profile)
+        a = dict(position=1, draws=1, shaders=("deadbeef",))
+        b = dict(position=2, draws=1, shaders=("0123abcd",))
+        # The two frames overlap at [27,30). Outside jobs split both sets.
+        # A alone has 7 + 8 ticks, A+B has 6. The empty third frame counts.
+        self.assertEqual(profile["exclusive_fragment_groups"], [
+            dict(jobs=[a], intervals=2, mean_ms=5),
+            dict(jobs=[a, b], intervals=1, mean_ms=2),
+        ])
+        unaligned = {}
+        analyze(log, counters=bytes(514 * 8), profile=unaligned)
+        self.assertIn("skipped", unaligned)
+        self.assertEqual(unaligned["exclusive_fragment_groups"], profile["exclusive_fragment_groups"])
+
+    def test_exclusive_fragment_groups_omit_busy_or_incomplete_traces(self):
+        start = (event(0, "pprof begin freq=1000") + event(1, "frame_boundary 1") +
+                 fragment(1, 10, 20))
+        for extra in (record(9, 10, 20), event(1, "pprofjob slot=2 draws=1"),
+                      event(1, "dispatch_id 3 precomp=0")):
+            with self.subTest(extra=extra):
+                profile = {}
+                analyze(start + extra + event(2, "frame_boundary 2"), profile=profile)
+                self.assertNotIn("exclusive_fragment_groups", profile)
 
     def test_coverage_join_after_final_boundary_and_unknowns(self):
         tag = "fs=deadbeef fbytes=128 fregs=32 ftls=0 finstrs=12 ftex=3"

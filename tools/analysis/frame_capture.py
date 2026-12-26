@@ -31,8 +31,8 @@ def duration(intervals, freq):
     return round(busy * 1000 / freq, 4)
 
 
-def solo_ticks(gpu):
-    """Time with exactly one compute dispatch and no other recorded job.
+def solo_ticks(gpu, fragment_sets=None):
+    """Accumulate isolated compute dispatches and exact fragment-only sets.
 
     Sweep the entire trace, including jobs outside complete host intervals.
     A timestamp span may include stalls. This is not predicted time saved.
@@ -50,16 +50,37 @@ def solo_ticks(gpu):
     ticks = collections.Counter()
     previous = 0
     for stamp, start, key in sorted(edges):
-        if len(active) == 1 and stamp > previous:
+        if active and stamp > previous:
             kind, idx, _ = next(iter(active))
-            if kind == "pprofcs":
+            if len(active) == 1 and kind == "pprofcs":
                 ticks[idx] += stamp - previous
+            elif fragment_sets is not None and all(
+                    k == "pprof" and offset == 0 for k, _, offset in active):
+                fragment_sets[frozenset(i for _, i, _ in active)] += stamp - previous
         if start:
             active.add(key)
         else:
             active.remove(key)
         previous = stamp
     return ticks
+
+
+def exclusive_fragments(sets, fragments, freq, intervals):
+    """Group by draw signature only after excluding cross-frame overlap."""
+    ticks = collections.Counter()
+    seen = collections.defaultdict(set)
+    for ids, elapsed in sets.items():
+        if any(i not in fragments for i in ids):
+            continue
+        seq = fragments[next(iter(ids))][0]
+        if any(fragments[i][0] != seq for i in ids):
+            continue
+        jobs = tuple(sorted(fragments[i][1] for i in ids))
+        ticks[jobs] += elapsed
+        seen[jobs].add(seq)
+    return [dict(jobs=[dict(position=p, draws=n, shaders=h) for p, n, h in jobs],
+                 intervals=len(seen[jobs]), mean_ms=round(t * 1000 / (freq * intervals), 4))
+            for jobs, t in ticks.most_common(8)]
 
 
 def counter_profile(gpu, shaders, freq, counters, fragments=None):
@@ -224,7 +245,8 @@ def analyze(text, pid=None, *, counters=None, profile=None):
     if len(frequencies) > 1 or 0 in frequencies:
         raise ValueError(f"Inconsistent timestamp frequencies {frequencies}")
     freq = next(iter(frequencies), None)
-    solo = solo_ticks(gpu) if freq else {}
+    fragment_sets = collections.Counter() if profile is not None else None
+    solo = solo_ticks(gpu, fragment_sets) if freq else {}
     output = []
     slots = {i % 32768: i for i in gpu["pprof"]}
     if len(slots) != len(gpu["pprof"]):
@@ -271,7 +293,7 @@ def analyze(text, pid=None, *, counters=None, profile=None):
                     if "sample_id" in draw:
                         draw["passed_samples"] = None
             hashes = tuple(sorted({row["fs"] for row in records if row["fs"]})) if records else None
-            fragments[idx] = (f["seq"], (position, count, hashes))
+            fragments[idx] = (len(output), (position, count, hashes))
             if records:
                 f.setdefault("fragment_draws", {})[slot] = records
         kinds = collections.Counter(e.split()[0] for e in events if e)
@@ -325,11 +347,16 @@ def analyze(text, pid=None, *, counters=None, profile=None):
                   for (local, grid, flags), count in counts.items()]
             for key, counts in by_shape.items()
         }
-    if counters is not None and profile is not None:
+    if profile is not None:
         if any(f["missing_gpu"] for f in output):
             profile["skipped"] = "missing GPU records"
         else:
-            profile.update(counter_profile(gpu, shaders, freq, counters, fragments))
+            if fragment_sets:
+                groups = exclusive_fragments(fragment_sets, fragments, freq, len(output))
+                if groups:
+                    profile["exclusive_fragment_groups"] = groups
+            if counters is not None:
+                profile.update(counter_profile(gpu, shaders, freq, counters, fragments))
     return output
 
 
