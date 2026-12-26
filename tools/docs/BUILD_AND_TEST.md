@@ -631,7 +631,7 @@ shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 
 
   **跨进程复测（2.72 §101）**。将上例的 `--pairs 10` 换成 `--sessions 4 --pairs 12`，总共 12 对，分 4 组，每组 3 对。`--sessions N` 默认 1，最多等于总对数。各组均分，余数由靠前的组各多测一对。每组重建并预热两个进程，组间反转启动顺序和首对先测的版本。多组时用 `用例名@1`、`用例名@2` 等分别汇总，所有组的输出哈希必须一致。先比较各组的变化方向，再看全部配对的中位数。
 
-  **多附件回读（2.72 §125）**。图形回放用 `FSRUN_RT` 选择计算哈希和导出数据的颜色附件，默认 0，取值 0–7 且小于实际附件数。MSAA 仅在计时外解析所选附件。双附件分别用 0、1 各回读一次，核对后再计时。`python3 fsrun_summary.py out.log perf.bin --targets 2 --paired-baseline old --paired-metrics` 要求各窗口恰有两个颜色附件，按 pass 汇总。`--targets` 可取 1–8，单用 `--graphics` 仍要求一个附件。计算回放取消 `FSRUN_RT`，不传上述图形参数。
+  **多附件回读（2.72 §125、§128）**。图形回放用 `FSRUN_RT` 选择计算哈希和导出数据的颜色附件，默认 0，数字索引为 0–7 且小于实际附件数。单采样可设 `FSRUN_RT=all`，按附件顺序无填充拼接后计算哈希并导出。各附件起始偏移须同时按 4 字节和自身 texel 大小对齐，否则拒绝。MSAA 仍逐张指定数字索引，计时外解析所选附件。`python3 fsrun_summary.py out.log perf.bin --targets 2 --paired-baseline old --paired-metrics` 要求各窗口恰有两个颜色附件，按 pass 汇总。`--targets` 可取 1–8，单用 `--graphics` 仍要求一个附件。计算回放取消 `FSRUN_RT`，不传上述图形参数。
 
   **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
 
@@ -745,6 +745,16 @@ python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-h
 ```
 
 贴花回放用 `FSRUN_VS=vary16.spv FSRUN_CCLEAR=1` 和同组 `FSRUN_UBO_b1`、`FSRUN_UBO_b3`、`FSRUN_UBO_b4`，分别设 `FSRUN_RT=0` 和 1，运行 `vulkan_fsrun "$DRIVER" real.spv 192 192 1 97 97`，再换 `decal2.spv`。每次另设独立的 `FSRUN_DUMP` 文件。计时仅用 `real.spv`，7 帧、`FSRUN_PASSES=5`，每组常量用 `--pairs 10 --sessions 2`，按双附件汇总。原始输入绑定见本地 `tools/work/tg/results518/worker.sh`。
+
+**循环入口 phi 回放（2.72 §128）。** 用 `python3 tools/fixtures/fsrun_header_phi.py "$DIR"` 生成四档 UBO。`SPV` 指向本地捕获的 `4-150da408.spv`，按[脚本](../fixtures/fsrun_header_phi.py)头部 SHA256 核对。进入 `$DIR`，用 `n=0`、`1`、`4`、`8` 分别运行，`mask` 为 Android 257 / 769 或 Linux 259 / 771。
+
+```sh
+FSRUN_UBO_b1=coeff.bin FSRUN_UBO_b3=params.bin FSRUN_UBO_b4="entries$n.bin" \
+FSRUN_UBO_b18=scale.bin PAN_G2_SPILL="$mask" FSRUN_RT=all FSRUN_DUMP="$mask-$n.bin" \
+vulkan_fsrun "$DRIVER" "$SPV" 64 64 1 97 97 97 97 97 97 97 97
+```
+
+每次导出 8 × 32768 字节，按档逐字节比对。计时只用 1 / 4 / 8，去掉 `FSRUN_DUMP` 和 `FSRUN_RT`，改用 8 帧、`FSRUN_PASSES=3`，每档 `--pairs 12 --sessions 2`，汇总加 `--targets 8 --paired-baseline old --window-totals`。
 
 **SSBO 写入边界（2.72 §117）。** `FSRUN_SSBO_RANGE_s<S>b<N>` 按字节限定单个文件型 SSBO 描述符的可见前缀，须为正数且不超过文件长度和设备的 `maxStorageBufferRange`。默认用文件全长，重置与回读始终覆盖整个文件。将 [着色器](../fixtures/fsrun_store_bounds.comp) 和 [核验脚本](../fixtures/fsrun_store_bounds.py) 放在同一工作目录，编译后可把脚本与 SPIR-V 一起同步到测试端。下例用 Linux 库 `DRIVER` 核对 22 种范围的有效写入与越界哨兵。对照当前 Linux 默认值与开启位 11，复现 §117 原值则用 900 / 2948。
 
