@@ -24,6 +24,7 @@ static struct pan_ptr test_desc(void)
    ((struct pan_ptr){.gpu = (wls_gpu += 0x4000000ull)})
 #define panvk_priv_bo_create(...) VK_ERROR_OUT_OF_DEVICE_MEMORY
 #include "csf/panvk_vX_cmd_dispatch.c"
+#include "decode_moves.h"
 
 static void check_indirect_tasks(void)
 {
@@ -135,27 +136,6 @@ static void check_tsd(unsigned flags)
    printf("mixed TSD descriptors %u\n", next_desc);
 }
 
-static void decode(const uint64_t *buf, unsigned count, uint32_t *regs)
-{
-   for (unsigned n = 0; n < count; n++) {
-      pan_cast_and_unpack(&buf[n], CS_BASE, base);
-      if (base.opcode == MALI_CS_OPCODE_MOVE48) {
-         pan_cast_and_unpack(&buf[n], CS_MOVE48, move);
-         if (move.destination >= 95 || move.destination % 2)
-            abort();
-         regs[move.destination] = move.immediate;
-         regs[move.destination + 1] = move.immediate >> 32;
-      } else if (base.opcode == MALI_CS_OPCODE_MOVE32) {
-         pan_cast_and_unpack(&buf[n], CS_MOVE32, move);
-         if (move.destination >= 96)
-            abort();
-         regs[move.destination] = move.immediate;
-      } else {
-         abort();
-      }
-   }
-}
-
 static unsigned check(const struct pan_compute_dim *dim, bool pack)
 {
    uint64_t buf[16];
@@ -184,7 +164,7 @@ static unsigned check(const struct pan_compute_dim *dim, bool pack)
       want[38] = dim->y;
       want[39] = dim->z;
    }
-   decode(buf, count, regs);
+   decode_moves(buf, count, regs);
    if (memcmp(want, regs, sizeof(regs)))
       abort();
    cs_builder_fini(&b);
@@ -203,7 +183,7 @@ static unsigned emit(struct panvk_cmd_buffer *cmd, const struct panvk_shader_var
    if (!cs_is_valid(&b))
       abort();
    unsigned count = b.cur_chunk.pos;
-   decode(buf, count, regs);
+   decode_moves(buf, count, regs);
    cs_builder_fini(&b);
    return count;
 }

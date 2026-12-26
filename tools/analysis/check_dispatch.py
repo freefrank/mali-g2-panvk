@@ -56,6 +56,9 @@ def main():
         if not grids:
             p.error("no direct dispatches in the trace")
     with tempfile.TemporaryDirectory() as tmp:
+        exe = Path(tmp) / "check_draw_params"
+        build_test(args.build.resolve(), exe, "draw")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_attachment_reads"
         build_test(args.build.resolve(), exe, "draw")
         subprocess.run([exe], check=True)

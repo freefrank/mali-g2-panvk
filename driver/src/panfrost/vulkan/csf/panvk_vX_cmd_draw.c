@@ -5646,6 +5646,29 @@ launch_gfx_cs(struct panvk_cmd_buffer *cmdbuf,
    compute_state_set_dirty(cmdbuf, PUSH_UNIFORMS);
 }
 
+static inline void
+emit_direct_draw_params(struct cs_builder *b, const struct panvk_draw_info *draw)
+{
+#if PAN_ARCH == 15
+   STATIC_ASSERT(MALI_IDVS_SR_GLOBAL_ATTRIBUTE_OFFSET + 1 == MALI_IDVS_SR_INDEX_COUNT);
+   STATIC_ASSERT(MALI_IDVS_SR_INSTANCE_COUNT + 1 == MALI_IDVS_SR_INDEX_OFFSET);
+   STATIC_ASSERT(MALI_IDVS_SR_VERTEX_OFFSET + 1 == MALI_IDVS_SR_INSTANCE_OFFSET);
+   cs_move64_to(b, cs_sr_reg64(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET),
+                (uint64_t)draw->vertex.count << 32);
+   cs_move64_to(b, cs_sr_reg64(b, IDVS, INSTANCE_COUNT),
+                ((uint64_t)draw->index.offset << 32) | draw->instance.count);
+   cs_move64_to(b, cs_sr_reg64(b, IDVS, VERTEX_OFFSET),
+                (uint32_t)draw->vertex.base);
+#else
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET), 0);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_COUNT), draw->vertex.count);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_COUNT), draw->instance.count);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_OFFSET), draw->index.offset);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, VERTEX_OFFSET), draw->vertex.base);
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
+#endif
+}
+
 static void
 launch_draw(struct panvk_cmd_buffer *cmdbuf,
             const struct panvk_draw_info *draw)
@@ -5658,18 +5681,12 @@ launch_draw(struct panvk_cmd_buffer *cmdbuf,
    struct cs_index tracing_scratch_regs = cs_scratch_reg_tuple(b, 0, 4);
 
    cs_update_vt_ctx(b) {
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, GLOBAL_ATTRIBUTE_OFFSET), 0);
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_COUNT), draw->vertex.count);
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_COUNT),
-                   draw->instance.count);
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_OFFSET), draw->index.offset);
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, VERTEX_OFFSET), draw->vertex.base);
       /* NIR expects zero-based instance ID, but even if it did have an
        * intrinsic to load the absolute instance ID, we'd want to keep it
        * zero-based to work around Mali's limitation on non-zero firstInstance
        * when a instance divisor is used.
        */
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INSTANCE_OFFSET), 0);
+      emit_direct_draw_params(b, draw);
    }
 
    struct mali_primitive_flags_packed flags_override =

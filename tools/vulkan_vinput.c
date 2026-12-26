@@ -9,6 +9,7 @@
  * This keeps the random program and CPU reference identical when testing stride state reuse.
  * VINPUT_RESUBMIT=1: first submit with eligible zero firstInstance values set to one,
  * then restore them and compare the second submission of the same command buffer to the CPU.
+ * VINPUT_LARGE_INDEX=1: rebase direct indexed draws to firstIndex >= 65536 and vertexOffset -17.
  * One pixel (R32_UINT, 512x512) per vertex and instance. The CPU works out what each one has to be.
  * Prints the first wrong pixels of a program and VINPUT_RESULT programs=<n> bad=<n>.
  */
@@ -211,12 +212,16 @@ int main(int argc, char **argv)
 
    /* What the shaders read: one buffer of random words for the vertices, one for the uniforms, indices, indirect draws, results. */
    uint32_t *vb_map, *ub_map, *ib_map, *arg_map, *back_map;
-   VkBuffer vb = buffer(VBYTES, (void **)&vb_map), ub = buffer(65536, (void **)&ub_map), ib = buffer(4096, (void **)&ib_map);
+   const uint32_t index_base = getenv("VINPUT_LARGE_INDEX") ? 65536 : 0;
+   VkBuffer vb = buffer(VBYTES, (void **)&vb_map), ub = buffer(65536, (void **)&ub_map);
+   VkBuffer ib = buffer((index_base + 1024) * sizeof(*ib_map), (void **)&ib_map);
    VkBuffer args = buffer(1u << 20, (void **)&arg_map), back = buffer(HOST_BYTES, (void **)&back_map);
    rng = 0x2545f491u;
    for (uint32_t i = 0; i < VBYTES / 4; i++) vb_map[i] = rnd(0);
    for (uint32_t i = 0; i < 16384; i++) ub_map[i] = rnd(0);
    for (uint32_t i = 0; i < 1024; i++) ib_map[i] = rnd(8);
+   if (index_base)
+      for (uint32_t i = 0; i < 1024; i++) ib_map[index_base + i] = ib_map[i] + 17;
 
    VkImageCreateInfo ii = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R32_UINT,
       .extent = {W, W, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
@@ -441,7 +446,8 @@ int main(int argc, char **argv)
             else if (counted) vkCmdDrawIndirectCount(cmd, args, 4 * at, args, 4 * (arg_at - 1), most, 20);
             else if (indexed) vkCmdDrawIndexedIndirect(cmd, args, 4 * at, subs, 20);
             else vkCmdDrawIndirect(cmd, args, 4 * at, subs, 20);
-         } else if (indexed) vkCmdDrawIndexed(cmd, sub[0].vertices, sub[0].instances, sub[0].first_vertex, 0, sub[0].first_instance);
+         } else if (indexed) vkCmdDrawIndexed(cmd, sub[0].vertices, sub[0].instances, index_base + sub[0].first_vertex,
+                                              index_base ? -17 : 0, sub[0].first_instance);
          else vkCmdDraw(cmd, sub[0].vertices, sub[0].instances, sub[0].first_vertex, sub[0].first_instance);
 
          for (uint32_t s = 0; s < subs; s++) {
