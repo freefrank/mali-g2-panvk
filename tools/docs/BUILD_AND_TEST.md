@@ -1026,6 +1026,30 @@ for name in uv lit; do
 done
 ```
 
+**顶点与计算双纹理采样（2.72 §164）。** 用 `glslangValidator -V` 编译[顶点网格](../fixtures/tx_grid.vert)（`-DCASE=0` 至 `3`，输出 `vs0.spv` 至 `vs3.spv`）和[片元程序](../fixtures/tx_grid.frag)（`grid.spv`，保留四个采样器声明）。[计算程序](../fixtures/fsrun_tx_scalar.comp) 分别不加宏或加 `-DTEST_RED`、`-DTEST_MASK`、`-DTEST_BARRIER`，输出 `csDEF.spv`、`csRED.spv`、`csMASK.spv`、`csBARRIER.spv`，依次检查通道次序、首通道读 R、不同分量掩码和跨屏障采样。
+
+同步到平板后，Android 设 `base=3899647`，Linux 设 `base=2159771903`。各平台分别跑三轮，先用 `FSRUN_TEX_SIZE=109x67` 线性过滤，再给绑定 0–3 分别加 `FSRUN_NEAREST_bN=1`，最后取消最近邻过滤并改用 `1531x873`。每轮导出 `FSRUN_TEX_SIZE` 和对应过滤设置，指定独立的输出目录 `DIR`。
+
+```sh
+(
+  set -e
+  export FSRUN_TEX_FORMAT_b0=37 FSRUN_TEX_FORMAT_b1=37 FSRUN_TEX_FORMAT_b2=37 FSRUN_TEX_FORMAT_b3=37 FSRUN_TEX_FORMAT_b4=97
+  export PANVK_G2_MARK=1 MESA_SHADER_CACHE_DISABLE=true FSRUN_PASSES=1 PANVK_G2_PASS_MERGE=0
+  export PAN_G2_FLOW_CHECK=1 PAN_G2_SPILL_CHECK=1
+  for n in vs0 vs1 vs2 vs3 csDEF csRED csMASK csBARRIER; do (
+    src=$n
+    case "$n" in vs*) src=grid; export FSRUN_ORDERED=1 FSRUN_VS="$n.spv" FSRUN_VS_SHARED=1 FSRUN_VERTICES=49152;; esac
+    for bit in 0 33554432; do
+      PAN_G2_ISEL=$((base | bit)) FSRUN_DUMP="$DIR/$n-$bit.raw" \
+        vulkan_fsrun "$DRIVER" "$src.spv" 256 128 2 97
+    done
+    cmp "$DIR/$n-0.raw" "$DIR/$n-33554432.raw"
+  ); done
+)
+```
+
+核对日志无 `FLOW_CHECK_FAIL` 或 `SPILL_CHECK_FAIL`。另用 QEMU 比较 Linux 顶点机器码。位 25 开启后，采样结果同时用于位置和颜色的 VS0 纹理指令由 8 条减至 4 条，仅用于颜色的 VS1 由 4 条减至 2 条。VS2 改变坐标，VS3 使用偏移和非零 LOD，两者机器码应保持不变。
+
 **插值与纹理采样融合（2.72 §162）。** 从仓库根目录编译[透视顶点程序](../fixtures/var_tex.vert)和 [9 组片元用例](../fixtures/var_tex.frag)，将输出目录同步到平板。每个平台使用单独的空目录。
 
 ```sh
