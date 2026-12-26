@@ -20,7 +20,9 @@ WSL 里的命令带 `$` 时写成脚本文件再用 `wsl -d Ubuntu-26.04 -u root
 
 ## 出驱动包
 
-预览版可从同一提交的已测 Android 单包和 DroidDeck 双包重新封装。用新的空路径输出。脚本核对包结构、两份 Android 库及声明文件的一致性、两端库的内嵌提交和 ICD 版本。只改元数据，保留原库与 NOTICE。预览编号写进独立配对标签。另核对两端构建选项、源代码状态和库哈希，嵌入的 Git 版本不能证明构建目录干净。生成后在目标端验证 `SHA256SUMS`。
+首个预览版仍是 GitHub 草稿。用 `c060c0b` 中的脚本重新封装 `887e32c` 的驱动，得到同一版本的两种 ZIP。每个应用只选一个。支持自定义 Vulkan 驱动的 Android 应用在驱动设置中导入 `PanVK-Mali-G2-Preview1-Android.zip`，选中后重启应用。要回退就切回旧版或系统驱动后重启。DroidDeck 只用下文的 Pair 包。
+
+重新封装时，从同一提交的已测 Android 单包和 DroidDeck 双包生成预览版，输出到新的空路径。脚本核对包结构、两份 Android 库及声明文件的一致性、两端库的内嵌提交和 ICD 版本。只改元数据，保留原库与 NOTICE。预览编号写进独立配对标签。另核对两端构建选项、源代码状态和库哈希，嵌入的 Git 版本不能证明构建目录干净。生成后在目标端验证 `SHA256SUMS`。
 
 ```sh
 python3 tools/prepare_preview.py "$ANDROID_ZIP" "$PAIR_ZIP" tools/artifacts/0.1.0-preview.1 --number 1
@@ -46,8 +48,11 @@ sh tools/wsl-build.sh <标签> --droiddeck
 - 先编 Android 版，再用 [driver/build-linux.sh](../../driver/build-linux.sh) 编 glibc 版，产物里多出 `panvk-mali-g2-droiddeck-*.zip`（整包）和 `panvk-mali-g2-linux-*.zip`。只有整包能用：DroidDeck 要求两半都在，才打开非 Adreno 的那套设置。
 - 第一次用之前在 WSL 里跑一次 `driver/linux/sysroot.sh`，它下载 Ubuntu 24.04 的 arm64 开发包。编出来的库要 glibc 2.38。
 - 电脑上的检查：`tools/fakekbase/check.sh <libvulkan_panfrost.so>`，在 WSL 里跑，要 `qemu-user`、`glslangValidator` 和一份 arm64 的运行库。它能查出创建设备、编管线、录制、呈现的错误，也查几何着色器和细分着色器的各种绘制和三个队列之间的等待（死锁、剩下的令牌）；查不出像素错误，也查不出真内核会拒绝的请求。
-- 在 DroidDeck 里（0.8.0085 上按这个顺序走通）：更多 → 组件 → 驱动方式选「配对组合」→ 导入 `.zip` 并选中；最后到「配置」页关掉 Mali 桥接，Venus 也要关。**桥要最后关**：驱动方式还是 Auto 时它会自己再打开，画面就变成原厂驱动画的，看不出区别。它的文件选择器读同步文件夹需要「所有文件访问权限」；不想给的话，用 root 把包放进它的 `files/linuxfs/tmp/`，从「Linux 系统」里选。
-- 确认用的是我们的驱动：会话目录 `files/logs/<会话>/graphics-report.txt` 里 `path:` 是 `open driver pair (PanVK / RADV)`，`mali bridge setting` 是 `false`。屏幕不对时，把显示驱动改回 Auto 对照。
+- **DroidDeck 0.9.0 导入。** 先记下原驱动模式、显示与运行时驱动及桥接设置。在这台 XRing O3 平板上，「配对组合」默认列表只有「显示其他 GPU 的驱动」入口，找不到本地包。走「更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip」，一次选中完整的 `PanVK-Mali-G2-Preview1-Pair.zip`。包内已有 Android 和 Linux 两个库，无需另装 Android ZIP。导入后已核对两个库的 SHA256，原 exp432a 包仍保留。
+- **推荐设置。** 导入后 Android 显示驱动为「自动」（本机系统 Vulkan），Linux 运行时驱动为「Preview 1」，这是本机正常状态。不要再点一次显示驱动的「自动」。本机实测这样会把整个驱动模式改回自动，清空运行时选择，重新打开 Mali 桥接。最后确认运行时选择，保持 Mali 桥接和 Venus 关闭，重开会话。
+- **可选双端同版。** 如需显示和运行时都使用 Preview 1，点「更换显示驱动」，选 `PanVK Mali-G2 Preview 1 (887e32c)`（「Android + Linux：同时设置运行时驱动」）。回上页确认显示和运行时两项均为 Preview 1，保持 Mali 桥接和 Venus 关闭，重开会话。
+- **切回。** 在「自由搭配」中选择原驱动，核对显示和运行时两项，再恢复原驱动模式、Mali 桥接和 Venus 设置，重开会话。
+- **旧版记录。** 0.8.0085 曾通过「配对组合」导入整包，最后关闭 Mali 桥接和 Venus。该版本的文件选择器读取同步目录需要「所有文件访问权限」。当时在会话目录 `files/logs/<会话>/graphics-report.txt` 中核对 `path: open driver pair (PanVK / RADV)` 和 `mali bridge setting` 为 `false`。
 - 不装 DroidDeck 也能在真 GPU 上跑 Linux 库：平板的 `/data/local/tmp/mali-g2/lrt/` 里有一份 glibc 运行库和 `present`、`geometry` 两个检查程序，root 的 adb shell 里跑 `sh lrt/lx.sh <Linux 版 .so 的绝对路径> present`（脚本是 [lx.sh](../device/lx.sh)）。要重建的话：两个程序是 `check.sh` 编出来的（它的 `$BUILD`），`lib/` 是 `$ROOT` 里的 `ld-linux-aarch64.so.1` 和这两个程序、驱动依赖的库。
 - 查 Steam 窗口的透明度：`wsl -d Ubuntu-26.04 -u root -- sh tools/xalpha-build.sh` 编出 `tools/build/bin/xalpha`，放进 `lrt/`，会话开着时在那里跑 `lib/ld-linux-aarch64.so.1 --library-path lib ./xalpha :0`（`:1` 是游戏）。它只读，只打印比例；depth 24 的窗口没有 alpha，显示 255 是正常的。
 - 查 Guest 里的 GL：`wsl -d Ubuntu-26.04 -u root -- sh tools/glxalpha-build.sh` 编出 `tools/build/bin/glxalpha`，同样放进 `lrt/` 跑。`versions` 列出能建的 GL 版本，`loop <帧数> <宽> <高> [位掩码]` 反复分配并打印 `RssFile`，超过 1 GB 自己退出。

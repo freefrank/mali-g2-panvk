@@ -6,7 +6,7 @@
 
 ## 首个预览版 · 0.1.0-preview.1
 
-**准备中。** 两个本地候选包均使用提交 `887e32c` 的驱动代码，尚未打标签或发布。
+**目前是 GitHub 草稿，尚未发布。** 两个 ZIP 是同一版驱动（`887e32c`），使用 `c060c0b` 中的脚本封装。
 
 本版供测试使用，PanVK 启动时会提示尚未通过 Vulkan 一致性认证。Android 默认关闭可选功能 `robustImageAccess2`，Linux 运行时为 DX12 转译开启该功能。试用时请保留能正常工作的旧驱动。
 
@@ -14,14 +14,16 @@
 
 ### 安装与回退
 
-先记下当前驱动和设置，保留旧版 ZIP。驱动由应用单独加载，系统驱动保持不变。无需 root 或调整频率。
+**按使用的应用只选一个 ZIP。** 先记下当前驱动和设置，保留旧版 ZIP。驱动由应用单独加载，系统驱动保持不变。无需 root 或调整频率。
 
-| 使用环境 | 本地候选包 | 安装方法 |
+| 使用环境 | ZIP 文件 | 安装方法 |
 | --- | --- | --- |
 | 支持自定义 Vulkan 驱动的 Android 应用 | `PanVK-Mali-G2-Preview1-Android.zip` | 在应用的 GPU 驱动设置中导入 ZIP，选中后重启应用。 |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview1-Pair.zip` | 在「更多 → 组件」选择「配对组合」，导入并选中含 Android 和 Linux 驱动的完整双包。最后在「配置」中关闭 Mali 桥接和 Venus，重启会话。 |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview1-Pair.zip` | 进入「更多 → 组件 → 图形驱动 → 自由搭配 → 导入 .zip」，选中完整 ZIP，导入一次即可。 |
 
-**回退**时，在 Android 应用内切回旧版或系统驱动。DroidDeck 可切回旧配对或 Auto，再恢复原来的 Mali 桥接和 Venus 设置。重启应用或会话后生效。
+**DroidDeck 在这台 XRing O3 平板上的推荐设置。** 导入后 Android 显示驱动为「自动」（本机系统 Vulkan），Linux 运行时驱动为「Preview 1」，保持这样即可。Pair 包已含两个库，无需再装 Android ZIP。再次手动点「自动」可能会清空运行时选择并重新开启 Mali 桥接。保持 Mali 桥接和 Venus 关闭，重启会话。
+
+**回退**时，在 Android 应用内切回旧版或系统驱动。DroidDeck 在「自由搭配」中重新选择原驱动，核对显示和运行时两项，再恢复原来的驱动模式、Mali 桥接和 Venus 设置。重启应用或会话后生效。
 
 **可选设置。** G2 补帧 0.5 可全局或按 Android 游戏设置提前深度测试，符合条件的着色器默认开启。若遮挡较少的场景变慢，可关闭后重启游戏。DroidDeck 的 Proton 游戏需在 Steam 设置 → Games → Game environment → Custom 手动填写 `PANVK_G2_EARLY_ZS`，值为 `0` 或 `1`。伴侣 APP 可复制变量名。候选驱动未编入 LSFG，不含 `Lossless.dll`。详见[设置说明](tools/docs/BUILD_AND_TEST.md#伴侣-appg2-补帧)。
 
