@@ -18,8 +18,13 @@
 #include "panvk_blend.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_device.h"
+#include "panvk_g2_trace.h"
 #include "panvk_meta.h"
 #include "panvk_shader.h"
+
+#if PAN_ARCH == 15
+DEBUG_GET_ONCE_BOOL_OPTION(g2_alpha_one, "PANVK_G2_ALPHA_ONE", false)
+#endif
 
 struct panvk_blend_shader_key {
    enum panvk_meta_object_key_type type;
@@ -304,6 +309,9 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
    memset(loc_rt, MESA_VK_ATTACHMENT_UNUSED, sizeof(loc_rt));
    memset(rt_loc, MESA_VK_ATTACHMENT_UNUSED, sizeof(rt_loc));
 
+#if PAN_ARCH == 15
+   const bool prev_dest_read = blend_info->any_dest_read;
+#endif
    memset(blend_info, 0, sizeof(*blend_info));
    for (uint8_t i = 0; i < bs.rt_count; i++) {
       struct pan_blend_rt_state *rt = &bs.rts[i];
@@ -361,6 +369,31 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
       pan_blend_optimize_equation(&rt->equation, rt->format, bs.constants);
 
 #if PAN_ARCH == 15
+      if (rt->nr_samples == 1 && rt->equation.blend_enable &&
+          (fs_info->bifrost.g2_alpha_one & BITFIELD_BIT(loc)) &&
+          !bs.logicop_enable && !bs.alpha_to_one && !fs_info->fs.outputs_read &&
+          !(render->flags & VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT) &&
+          (rt->format == PIPE_FORMAT_R8G8B8A8_UNORM ||
+           rt->format == PIPE_FORMAT_B8G8R8A8_UNORM ||
+           rt->format == PIPE_FORMAT_R8G8B8A8_SRGB) &&
+          rt->equation.rgb_func == PIPE_BLEND_ADD &&
+          rt->equation.alpha_func == PIPE_BLEND_ADD &&
+          rt->equation.rgb_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
+          rt->equation.alpha_dst_factor == PIPE_BLENDFACTOR_INV_SRC_ALPHA &&
+          rt->equation.alpha_src_factor == PIPE_BLENDFACTOR_ONE &&
+          pan_blend_alpha_one_store(rt->equation) &&
+          debug_get_option_g2_alpha_one()) {
+         if (util_format_is_srgb(rt->format)) {
+            rt->equation.rgb_dst_factor = PIPE_BLENDFACTOR_ZERO;
+            rt->equation.alpha_dst_factor = PIPE_BLENDFACTOR_ZERO;
+            rt->equation.alpha_src_factor = PIPE_BLENDFACTOR_SRC_ALPHA;
+         } else {
+            rt->equation.blend_enable = false;
+         }
+         if (panvk_g2_diagnostics)
+            panvk_g2_trace("alpha_one rt=%u loc=%u fmt=%u samples=%u", i, loc,
+                           rt->format, rt->nr_samples);
+      }
       if (rt->nr_samples == 1 && !rt->equation.blend_enable &&
           rt->equation.color_mask != 0xf &&
           !bs.logicop_enable && !bs.alpha_to_one &&
@@ -385,6 +418,11 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
          blend_info->needs_shader = true;
       }
    }
+
+#if PAN_ARCH == 15
+   if (prev_dest_read != blend_info->any_dest_read)
+      cmdbuf->state.gfx.fs.g2_dcd_unknown = true;
+#endif
 
    /* Set the blend constant to zero if it's not used by any of the blend ops. */
    if (ff_blend_constant == ~0)

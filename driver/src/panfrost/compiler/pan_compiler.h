@@ -612,6 +612,7 @@ struct bifrost_shader_info {
    struct bifrost_shader_blend_info blend[8];
    nir_alu_type blend_src1_type;
    bool wait_6, wait_7;
+   uint8_t g2_alpha_one;
    struct bifrost_message_preload messages[2];
 
    /* Whether any flat varyings are loaded. This may disable optimizations

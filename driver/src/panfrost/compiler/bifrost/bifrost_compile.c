@@ -1651,6 +1651,21 @@ bi_emit_intrinsic(bi_builder *b, nir_intrinsic_instr *instr)
                                 rgba2, regfmt, sr_count, sr_count_2);
       I->blend_target = rt;
 
+      if (b->shader->arch == 15 && b->shader->stage == MESA_SHADER_FRAGMENT) {
+         struct bifrost_shader_info *info = b->shader->info.bifrost;
+         nir_def *color = instr->src[2].ssa;
+         if (info->blend[rt].type == nir_type_invalid &&
+             instr->intrinsic == nir_intrinsic_blend_pan &&
+             (T == nir_type_float32 || T == nir_type_float16) &&
+             color->num_components == 4 && color->bit_size == size &&
+             !b->shader->nir->info.fs.untyped_color_outputs) {
+            nir_scalar alpha = nir_scalar_resolved(color, 3);
+            if (nir_scalar_is_const(alpha) && nir_scalar_as_float(alpha) == 1.0)
+               info->g2_alpha_one |= BITFIELD_BIT(rt);
+         } else {
+            info->g2_alpha_one &= ~BITFIELD_BIT(rt);
+         }
+      }
       b->shader->info.bifrost->blend[rt].type = T;
       if (instr->intrinsic == nir_intrinsic_blend2_pan) {
          assert(b->shader->info.bifrost->blend_src1_type == nir_type_invalid);
