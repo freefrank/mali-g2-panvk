@@ -2,6 +2,7 @@
 import argparse
 import json
 import re
+from bisect import bisect_left
 from operator import add
 from pathlib import Path
 from statistics import mean
@@ -121,6 +122,23 @@ def counters(stream, points):
                 windows=windows)
 
 
+def window_displays(trace, windows):
+    # Keep the historical within-window FPS. Assign each crossing to its end.
+    previous = None
+    for window in windows:
+        start, end = window["ns"]
+        if previous is not None and previous != start:
+            raise ValueError("Non-contiguous display windows")
+        stats = display_stats(trace, start, end)
+        gap = None
+        if previous is not None:
+            index = bisect_left(trace, start)
+            gap = trace[index] - trace[index - 1]
+        stats["incoming_gap_ns"] = gap
+        window["display"] = stats
+        previous = end
+
+
 def summarize(folder):
     lines = (folder / "game").read_text().splitlines()
     points = []
@@ -142,8 +160,7 @@ def summarize(folder):
         gpu = counters(stream, points)
     trace = display_stamps((folder / "present").read_text().splitlines())
     sf = display_stats(trace, start, end)
-    for window in gpu["windows"]:
-        window["display"] = display_stats(trace, *window["ns"])
+    window_displays(trace, gpu["windows"])
     # Game FPS, submission and wait loggers each have their own ~2 s window.
     # Select by ending frame, report coverage separately from exact frame deltas.
     stats = {}

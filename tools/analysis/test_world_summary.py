@@ -5,7 +5,8 @@ from tempfile import TemporaryDirectory
 
 from fsrun_summary import RECORD
 from world_compare import compare
-from world_summary import counters, display, window_clocks, workload
+from world_summary import counters, display, display_stats, window_clocks, window_displays, workload
+from world_trends import association, trends
 
 
 class GameSummaryTest(unittest.TestCase):
@@ -94,6 +95,43 @@ class GameSummaryTest(unittest.TestCase):
         self.assertEqual(result["p99_ms"], 33)
         with self.assertRaises(ValueError):
             display(rows, 10 * ms, 100 * ms)
+
+    def test_crossings_counted_once_and_old_windows_marked(self):
+        ms = 1_000_000
+        trace = [t * ms for t in (0, 20, 50, 75, 100, 120, 151, 180, 200)]
+        windows = [self.window(t, 6000) for t in range(4)]
+        for i, w in enumerate(windows):
+            w["ns"] = [50 * ms * i, 50 * ms * (i + 1)]
+        window_displays(trace, windows)
+        overall = display_stats(trace, 0, 200 * ms)
+        result = trends(windows)
+        self.assertTrue(result["includes_crossings"])
+        self.assertEqual(result["over25_ms"], overall["over25_ms"])
+        self.assertEqual(result["intervals"], overall["frames"] - 1)
+        self.assertEqual(windows[1]["display"]["fps"], 40)
+        del windows[0]["display"]["incoming_gap_ns"]
+        with self.assertRaises(ValueError):
+            trends(windows)
+        for w in windows[1:]:
+            del w["display"]["incoming_gap_ns"]
+        old = trends(windows)
+        self.assertFalse(old["includes_crossings"])
+        self.assertEqual((old["over25_ms"], old["intervals"]), (1, 4))
+        windows[2]["ns"][0] += 1
+        with self.assertRaises(ValueError):
+            trends(windows)
+
+    def test_load_confounding_and_constant_metrics(self):
+        # A common trend hides an inverse relation within each load level.
+        load = [1, 1, 2, 2, 3, 3]
+        x = [10, 11, 20, 21, 30, 31]
+        y = [11, 10, 21, 20, 31, 30]
+        result = association(x, y, load)
+        self.assertGreater(result["raw"], 0.98)
+        self.assertEqual(result["controlling_triangles_per_frame"], -1)
+        self.assertIsNone(association(load, x, load)["controlling_triangles_per_frame"])
+        self.assertIsNone(association([1] * 6, x, load)["raw"])
+        self.assertIsNone(association(range(6), x, load)["adjacent"])
 
     def test_midpoint_at_boundary_and_per_frame_totals(self):
         def record(t):
