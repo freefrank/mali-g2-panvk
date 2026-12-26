@@ -4,6 +4,7 @@ import json
 import re
 import statistics
 import struct
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from operator import add
 from pathlib import Path
@@ -108,9 +109,44 @@ def paired_runs(runs, baseline, end):
     return kept, comparisons
 
 
-def paired_metrics(runs, baseline, graphics):
+def window_clocks(samples):
+    """Average core, top and DDR frequencies over each window using held readings."""
+    if not isinstance(samples, list) or not samples:
+        raise ValueError("Expected nonempty clock timeline")
+    times = []
+    previous_end = 0
+    for row in samples:
+        if (not isinstance(row, (list, tuple)) or len(row) != 5 or
+                any(type(x) is not int or x < 0 for x in row) or row[0] > row[4] or
+                row[0] < previous_end or (times and row[0] <= times[-1])):
+            raise ValueError(f"Invalid clock sample {len(times)}")
+        times.append(row[0])
+        previous_end = row[4]
+
+    def average(run):
+        start, end = run["start"], run["end"]
+        lo = bisect_right(times, start) - 1
+        hi = bisect_left(times, end)
+        if lo < 0 or hi >= len(times) or hi - lo < 4:
+            return None
+        totals = [0, 0, 0]
+        for i in range(lo, hi):
+            row = samples[i]
+            if (times[i+1] - row[0] > 5_000_000 or row[4] - row[0] > 800_000
+                    or not all(row[1:4])):
+                return None
+            duration = min(end, times[i+1]) - max(start, row[0])
+            for j in range(3):
+                totals[j] += row[j+1] * duration
+        return [v / (end - start) for v in totals]
+
+    return average
+
+
+def paired_metrics(runs, baseline, graphics, clocks=None):
     """Pool retained pairs across fsrun_pair's case@N sessions."""
     groups = defaultdict(list)
+    average = window_clocks(clocks) if clocks is not None else None
     for i in range(0, len(runs), 2):
         a, b = runs[i:i+2]
         first = a["mode"]
@@ -129,6 +165,18 @@ def paired_metrics(runs, baseline, graphics):
                  if not (a["totals"]["ITER_FRAG_ACTIVE"] or b["totals"]["ITER_FRAG_ACTIVE"])]
         row = dict(case=case, baseline=baseline, variant=variants.pop(), pairs=len(pairs),
                    metrics=metric_changes(pairs, graphics))
+        if average:
+            matched = []
+            missing = 0
+            for first, a, b in pairs:
+                x, y = average(a), average(b)
+                if x is None or y is None:
+                    missing += 1
+                elif all(abs(u - v) <= 0.05 * max(u, v) for u, v in zip(x, y)):
+                    matched.append((first, a, b))
+            row["clock_matched"] = dict(pairs=len(matched), incomplete=missing,
+                                        outside_band=len(pairs) - missing - len(matched),
+                                        metrics=metric_changes(matched, graphics))
         if not graphics:
             row["no_fragment_pairs"] = len(quiet)
             if 0 < len(quiet) < len(pairs):
@@ -166,7 +214,9 @@ def metric_changes(pairs, graphics=False):
 
 
 def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False, targets=None,
-              window_totals=False, metrics=False):
+              window_totals=False, metrics=False, clocks=None):
+    if clocks is not None and not metrics:
+        raise ValueError("--clocks requires --paired-metrics")
     if metrics and paired_baseline is None:
         raise ValueError("--paired-metrics requires --paired-baseline")
     runs = windows(lines, skip, graphics, targets=targets)
@@ -224,7 +274,7 @@ def summarize(lines, stream, skip=0, paired_baseline=None, *, graphics=False, ta
         results.append(row)
     summary["medians"] = results
     if metrics:
-        summary["paired_metrics"] = paired_metrics(runs, paired_baseline, graphics)
+        summary["paired_metrics"] = paired_metrics(runs, paired_baseline, graphics, clocks)
     if window_totals:
         summary["windows"] = sorted(runs, key=lambda r: r["start"])
     return summary
@@ -246,14 +296,20 @@ def main():
                              "and counts of lower values, excluding zero baselines per metric")
     parser.add_argument("--window-totals", action="store_true",
                         help="include 512 raw counter totals for each retained window in compact JSON")
+    parser.add_argument("--clocks", type=Path,
+                        help="also summarize pairs within 5%% on all three clock domains "
+                             "using JSON rows [start_ns, core, top, ddr, end_ns]")
     args = parser.parse_args()
     if args.skip < 0:
         parser.error("--skip must be nonnegative")
     try:
         with args.log.open(encoding="utf-8") as log, args.counters.open("rb") as stream:
+            clocks = json.loads(args.clocks.read_text()) if args.clocks is not None else None
+            if args.clocks is not None and clocks is None:
+                raise ValueError("Expected clock timeline, got null")
             summary = summarize(log, stream, args.skip, args.paired_baseline,
                                 graphics=args.graphics, targets=args.targets, window_totals=args.window_totals,
-                                metrics=args.paired_metrics)
+                                metrics=args.paired_metrics, clocks=clocks)
             print(json.dumps(summary, indent=None if args.window_totals else 2))
     except (ValueError, KeyError, OSError) as error:
         parser.error(str(error))

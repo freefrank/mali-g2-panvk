@@ -3,7 +3,7 @@ import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from fsrun_summary import COUNTERS, RECORD, summarize
+from fsrun_summary import COUNTERS, RECORD, summarize, window_clocks
 
 
 def sample(t, active):
@@ -18,6 +18,35 @@ def log(label, start, end, digest="abc", us=10):
 
 
 class FsrunSummaryTest(unittest.TestCase):
+    def test_held_clocks_clip_intervals_and_require_coverage(self):
+        rows = [[t, t + 1, 5, 9, t] for t in [0, 2, 6, 8, 14]]
+        run = dict(start=1, end=11)
+        self.assertEqual(window_clocks(rows)(run), [5.4, 5, 9])
+        self.assertIsNone(window_clocks(rows)(dict(start=1, end=15)))
+        self.assertIsNone(window_clocks(rows)(dict(start=2, end=11)))
+        with self.assertRaises(ValueError):
+            window_clocks(rows + rows)
+        for field, value in [(1, 0), (4, 2_800_001)]:
+            readings = [[t, 1, 1, 1, t] for t in range(0, 5_000_000, 1_000_000)]
+            readings[2][field] = value
+            self.assertIsNone(window_clocks(readings)(dict(start=0, end=4_000_000)))
+
+    def test_clock_filter_preserves_pairs_and_complete_summary(self):
+        lines, rows, clocks = [], [], []
+        for i, mode in enumerate(("ref", "opt", "opt", "ref", "ref", "opt")):
+            t = i * 10
+            lines.extend(log(mode, t, t+10, us=12 if i == 1 else 10).splitlines())
+            rows.append(sample(t, 10))
+            ddr = {1: 95, 2: 94}.get(i, 100)
+            clocks.extend([x, 100, 100, ddr, x] for x in range(t, t+10, 2))
+        report = summarize(lines, io.BytesIO(b"".join(rows)), paired_baseline="ref",
+                           metrics=True, clocks=clocks)["paired_metrics"][0]
+        self.assertEqual(report["pairs"], 3)
+        self.assertEqual(report["metrics"]["submit_us"]["median_pct"], 0)
+        subset = report["clock_matched"]
+        self.assertEqual((subset["pairs"], subset["incomplete"], subset["outside_band"]), (1, 1, 1))
+        self.assertEqual(subset["metrics"]["submit_us"]["median_pct"], 20)
+
     def test_graphics_traffic_and_normalized_pairs(self):
         rows, lines = [], []
         for i, (mode, wait, warps, triangles) in enumerate([
