@@ -31,8 +31,9 @@ COUNTERS = {
     "position_warps_per_frame": 151, "varying_warps_per_frame": 166,
     "position_wait_per_frame": 194, "visible_dvs_per_frame": 201,
     "compute_warps_per_frame": 410, "fragment_warps_per_frame": 395,
-    "raster_quads_per_frame": 397,
-    "early_zs_killed_quads_per_frame": 400, "vary_stalled_per_frame": 499,
+    "partial_quads_per_frame": 396, "raster_quads_per_frame": 397,
+    "early_zs_killed_quads_per_frame": 400, "late_zs_tests_per_frame": 401,
+    "late_zs_kills_per_frame": 402, "vary_stalled_per_frame": 499,
     "vary_slots_32_per_frame": 436, "vary_slots_16_per_frame": 437,
     "dvs_warps_per_frame": 492, "icache_starved_per_frame": 418,
     "core_active_per_frame": 412, "tex_starved_per_frame": 424,
@@ -260,6 +261,17 @@ def longest_interval(t, gaps, counts, a, b):
     return result
 
 
+def counter_ratios(totals):
+    """Use raw event totals so each ratio is weighted by its own denominator."""
+    quads = totals["raster_quads_per_frame"]
+    tests = totals["late_zs_tests_per_frame"]
+    active = totals["core_active_per_frame"]
+    return dict(partial_quads_pct=100*totals["partial_quads_per_frame"]/quads if quads else None,
+                early_kill_per_raster_pct=100*totals["early_zs_killed_quads_per_frame"]/quads if quads else None,
+                late_kill_per_test_pct=100*totals["late_zs_kills_per_frame"]/tests if tests else None,
+                vary_per_kcycle=1000*totals["vary_stalled_per_frame"]/active if active else None)
+
+
 def summarize(folder, *, fixed_view=False, target_fps=None):
     periods = None
     if target_fps is not None:
@@ -284,8 +296,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
     runs = []
     intervals = {mode: [] for mode in order}
     layer_windows = {mode: [] for mode in order}
-    cycles = Counter()
-    gpu_column = tuple(COUNTERS).index("gpu_per_frame") + 1
+    mode_totals = {mode: Counter() for mode in order}
     longest = []
     freq_file = folder / "devfreq.json"
     readings = json.loads(freq_file.read_text()) if freq_file.exists() else None
@@ -302,18 +313,19 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
         c = [v for v in counts if lo < v[0] < hi]
         if not c or counts[0][0] > lo or counts[-1][0] < hi:
             raise ValueError("Incomplete counter coverage")
+        totals = {key: sum(v[i] for v in c) for i, key in enumerate(COUNTERS, 1)}
+        mode_totals[mode].update(totals)
         gaps = [r-l for l, r in zip(t, t[1:])]
         if periods is not None:
             intervals[mode].extend(gaps)
             layer_windows[mode].append(t)
-            cycles[mode] += sum(v[gpu_column] for v in c)
             longest.append(longest_interval(t, gaps, counts, a, b))
         d = sorted(gap / 1e6 for gap in gaps)
         n = len(d)
         runs.append(dict(mode=mode, intervals=n, fps=n*1e9/(t[-1]-t[0]),
                          p95_ms=d[int(.95*(n-1))], over20_pct=100*sum(x > 20 for x in d)/n,
                          cpu_max_khz=[a[2], b[2]], battery_deci_c=[a[3], b[3]],
-                         **{key: sum(v[i] for v in c)/n for i, key in enumerate(COUNTERS, 1)}))
+                         **{key: value/n for key, value in totals.items()}, **counter_ratios(totals)))
         if readings is not None:
             rows = [row for stamp, row in readings if t[0] <= stamp <= t[-1]]
             if not rows:
@@ -331,7 +343,9 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
     keys = ("fps", "p95_ms", "over20_pct", *COUNTERS)
     medians = [{k: statistics.median(r[k] for r in runs if r["mode"] == m) for k in keys}
                for m in dict.fromkeys(order)]
-    result = dict(medians=medians, runs=runs, samples=len(counts), slot=slot)
+    result = dict(medians=medians, runs=runs, samples=len(counts), slot=slot,
+                  counter_ratios=[dict(mode=mode, **counter_ratios(total))
+                                  for mode, total in mode_totals.items()])
     if periods is not None:
         # SurfaceFlinger reports whole nanoseconds, e.g. 16666667 for 60 Hz.
         limit = 1e9 / target_fps + 0.5
@@ -340,7 +354,7 @@ def summarize(folder, *, fixed_view=False, target_fps=None):
                                  below_target=[name for name, ns in periods.items() if ns > limit])
         result["refresh"]["cadence"] = [cadence(mode, gaps, periods) for mode, gaps in intervals.items()]
         result["refresh"]["layer_timing"] = [
-            layer_timing(mode, group, ready, cycles[mode], target_fps)
+            layer_timing(mode, group, ready, mode_totals[mode]["gpu_per_frame"], target_fps)
             for mode, group in layer_windows.items()]
         result["refresh"]["longest_intervals"] = longest
     return result

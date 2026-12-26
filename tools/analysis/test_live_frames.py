@@ -29,7 +29,7 @@ class LiveFramesTest(unittest.TestCase):
                 row[6], row[34], row[35], row[51] = 100, 50, 10, 2
                 row[8], row[291], row[410], row[421], row[423] = 91, 4, 5, 7, 12
                 row[431], row[442], row[443], row[447] = 43, 56, 23, 9
-                row[395], row[397], row[400] = 21, 93, 52
+                row[395], row[396], row[397], row[400] = 21, 31, 93, 52
                 row[436], row[437], row[499] = 23, 38, 17
                 f.write(live.RECORD.pack(*row))
         (self.d / "perf.log").write_text("90 samples, 0 lost")
@@ -76,10 +76,43 @@ class LiveFramesTest(unittest.TestCase):
                             ("compute_warps", 5), ("tex_input_flits", 7),
                             ("tex_tfch_stalled", 12), ("ls_read_short", 43),
                             ("lsc_read_beats", 56), ("lsc_external_read_beats", 23),
-                            ("lsc_write_beats", 9), ("fragment_warps", 21), ("raster_quads", 93),
+                            ("lsc_write_beats", 9), ("fragment_warps", 21),
+                            ("partial_quads", 31), ("raster_quads", 93),
                             ("early_zs_killed_quads", 52), ("vary_stalled", 17),
                             ("vary_slots_32", 23), ("vary_slots_16", 38)):
             self.assertEqual(result["medians"][1][name + "_per_frame"], value)
+
+    def test_counter_ratios_sum_events_before_normalizing(self):
+        # The first window has five intervals, the others eight. Its two
+        # nonempty samples also have different denominators.
+        path = self.win / "0.sf"
+        path.write_text("\n".join(line for line in path.read_text().splitlines()
+                                  if line not in ("0 31 0", "0 41 0", "0 51 0")))
+        path = self.d / "perf.bin"
+        rows = [list(r) for r in live.RECORD.iter_unpack(path.read_bytes())]
+        for row in rows:
+            row[396] = row[397] = row[499] = row[412] = 0
+            row[400] = 0
+        rows[1][400:403] = (15, 40, 20)
+        rows[31][400:403] = (75, 60, 10)
+        for i, counts in ((1, (12, 20, 3, 100)), (2, (2, 80, 1, 900)),
+                          (9, (99, 100, 99, 100)),  # between windows
+                          (31, (10, 200, 10, 2000)), (11, (0, 0, 0, 100))):
+            rows[i][396], rows[i][397], rows[i][499], rows[i][412] = counts
+        path.write_bytes(b"".join(live.RECORD.pack(*row) for row in rows))
+        result = live.summarize(self.d)
+        first, second = result["runs"][:2]
+        self.assertEqual(first["partial_quads_per_frame"], 14/5)
+        self.assertEqual((first["early_kill_per_raster_pct"], first["late_kill_per_test_pct"]), (15, 50))
+        self.assertEqual((first["partial_quads_pct"], first["vary_per_kcycle"]), (14, 4))
+        self.assertIsNone(second["partial_quads_pct"])
+        self.assertEqual(second["vary_per_kcycle"], 0)
+        self.assertEqual(result["counter_ratios"], [
+            dict(mode=0, partial_quads_pct=8, vary_per_kcycle=14000/3000,
+                 early_kill_per_raster_pct=30, late_kill_per_test_pct=30),
+            dict(mode=1, partial_quads_pct=None, vary_per_kcycle=0,
+                 early_kill_per_raster_pct=None, late_kill_per_test_pct=None),
+        ])
 
     def test_switched_layer(self):
         (self.win / "list").write_text("game#1\ngame#2\n")
@@ -228,6 +261,10 @@ class LiveFramesTest(unittest.TestCase):
         self.assertEqual([r["mode"] for r in result["runs"]], [None] * 8)
         self.assertEqual(len(result["medians"]), 1)
         self.assertEqual(result["medians"][0]["triangles_per_present"], 3.5)
+        self.assertEqual(result["counter_ratios"], [
+            dict(mode=None, partial_quads_pct=100/3, vary_per_kcycle=None,
+                 early_kill_per_raster_pct=5200/93, late_kill_per_test_pct=None)])
+        self.assertIsNone(result["runs"][0]["vary_per_kcycle"])
         self.assertEqual(result["refresh"]["below_target"], [])
 
     def test_steady_rejects_partial_or_mixed_windows(self):
