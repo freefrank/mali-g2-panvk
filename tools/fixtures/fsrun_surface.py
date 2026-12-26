@@ -13,8 +13,10 @@ def generate(folder):
         subprocess.run(["spirv-val", output], check=True)
 
     # Keep material parameters as attributes so the compiler cannot fold them.
-    vertex_data = struct.pack("<8f", .85, .72, 713, 319, .2, .3, .9, 17)
-    (folder / "args.bin").write_bytes(vertex_data * 3)
+    # The canopy stage also converts scale to an integer at location 8.
+    for name, scale in (("args.bin", .72), ("args-bloom.bin", 1.0)):
+        vertex_data = struct.pack("<8f", .85, scale, 713, 319, .2, .3, .9, 17)
+        (folder / name).write_bytes(vertex_data * 3)
     frame = bytearray(8192)
     identity = [float(i % 5 == 0) for i in range(16)]
     for j in range(7):

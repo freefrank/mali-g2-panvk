@@ -799,6 +799,10 @@ done
 
 每档单独保存并比较完整 R32G32_UINT 回读（524288 字节），检查不同像素值的数量，排除仅清屏。计时去掉 `FSRUN_DUMP`、`FSRUN_CCLEAR`，设 `FSRUN_PASSES=4`，末四个参数改为 `1024 512 10 101`。顶点属性、纹理和常量均为合成输入，耗时只用于同一片元模块的对照。
 
+**树冠花朵采样（2.72 §165）。** 只跑 `canopy`。生成脚本保留原 `args.bin`，另生成 `args-bloom.bin`，将第二个标量 `vars.y` 从 0.72 改为 1.0。位置 8 的 `flat` 输出 `uint(vars.y)` 从 0 变为 1，激活 `flowers_depth` 和 `flowers_color` 采样分支。位置 10 的 `scale` 也随之改变，因此不要跨输入比较耗时。
+
+设 `FSRUN_VERTEX_FILE=args-bloom.bin`，Linux 用 `base=2159771903`，Android 用 `base=3899647`。固定输入和纹理尺寸，仅切换 `PAN_G2_ISEL=$base` 和 `PAN_G2_ISEL=$((base & ~1048576))`（关位 20）。依次用 `109x67`、`256x256`、`1531x873` 纹理，保留 `FSRUN_CCLEAR=1`，设 `FSRUN_ORDERED=1 PANVK_G2_PASS_MERGE=0 MESA_SHADER_CACHE_DISABLE=true`。先设 `FSRUN_PASSES=1`，用 `256 256 2 101` 分档回读并用 `cmp` 核对。计时去掉 `FSRUN_DUMP`，设 `FSRUN_PASSES=6`，用 `1024 512 22 101` 配对。
+
 ### 片元阶段按索引读取 UBO
 
 exp540b（2.72 §148）用同一份 v15 驱动对照 `PAN_G2_UBO_PUSH=23`（默认）和 `151`（加位 7）。在空目录中将 `REPO`、`FSRUN`、`DRIVER` 设为仓库、[vulkan_fsrun](../vulkan_fsrun.c) 和驱动库的绝对路径。[fsrun_indexed.py](../fixtures/fsrun_indexed.py) 生成数据、索引和 `ref/` 下的 8×8 RGBA32F 参考图。[片元着色器](../fixtures/fsrun_indexed.frag) 按索引取四列 `vec3`，每列间隔 16 字节。
