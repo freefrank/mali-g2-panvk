@@ -13,6 +13,9 @@ LOAD_GAP = 0.02
 LOAD = {"triangles": 134, "fragment_threads": 453}
 COST = {"gpu": 4, "fragment": 48, "tiler": 132, "position_wait": 192,
         "external_reads": 288, "vary_stall": 497, "lsc_stall": 500}
+UNIT_COST = {"fragment_per_thread": (COST["fragment"], LOAD["fragment_threads"]),
+             "tiler_per_triangle": (COST["tiler"], LOAD["triangles"]),
+             "position_wait_per_warp": (COST["position_wait"], 149)}
 
 
 def distance(a, b):
@@ -61,17 +64,20 @@ def compare(old, new):
         return result
     result["median_display_fps_delta"] = round(median(
         new[j]["display"]["fps"] - old[i]["display"]["fps"] for i, j in pairs), 3)
-    changes = {}
-    for name, index in {**LOAD, **COST}.items():
+
+    def delta(index, denominator=None):
         ratios = []
         for i, j in pairs:
             a, b = old[i], new[j]
-            if a["sums"][index]:
-                ratios.append((b["sums"][index] / b["frames"]) /
-                              (a["sums"][index] / a["frames"]) - 1)
-        if len(ratios) == len(pairs):
-            changes[name] = round(median(ratios) * 100, 3)
-    result["median_per_frame_pct"] = changes
+            x, y = (w["frames"] if denominator is None else w["sums"][denominator]
+                    for w in (a, b))
+            if not a["sums"][index] or not x or not y:
+                return None
+            ratios.append((b["sums"][index] / y) / (a["sums"][index] / x) - 1)
+        return round(median(ratios) * 100, 3)
+
+    result["median_per_frame_pct"] = {k: delta(v) for k, v in {**LOAD, **COST}.items()}
+    result["median_per_unit_pct"] = {k: delta(*v) for k, v in UNIT_COST.items()}
     return result
 
 

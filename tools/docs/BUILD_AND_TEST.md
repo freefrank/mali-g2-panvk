@@ -565,6 +565,14 @@ shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 
 
 从 2.72 §130 起，保留 `begin`（采样器启动前）和 `up`（每行 `clocks` 之后）的 uptime。汇总器以首条 GPU 记录为时间基准，用 uptime 差值近似对齐，在窗口文件的 `clocks` 中输出采样数、GPU 频率及利用率、DDR 频率、CPU8 上限和 CPU PLL 温度。旧数据两文件都缺时跳过逐窗频率。摘要 `workload` 按落在稳态范围内的 `[vk]` 结束帧选段，以相邻帧号差累计覆盖帧数，给出每帧绘制、派发、上传量等均值。比较驱动前先核对负载和频率范围。
 
+在仓库根目录用 [world_compare.py](../analysis/world_compare.py) 比较带 `clocks` 的窗口（2.72 §132）。
+
+```sh
+python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows tools/work/tg/results525/new.windows
+```
+
+窗口均值允许的最大差为 CPU8 上限 100 MHz、GPU 32 MHz、DDR 400 MHz、CPU PLL 温度 2 ℃。三角形和片元线程数分别按游戏帧数归一，两侧之差均不得超过较大值的 2%。按时间顺序配对，不交叉、不复用，先最大化对数，再最小化各差值除以相应容差后的总和。筛选不使用帧率或耗时。`pairs` 为从 0 开始的窗口索引，报告上屏帧率差和各项每帧计数变化百分比的配对中位数。`median_per_unit_pct` 还会按片元线程、三角形、位置 warp 分别归一。若任一对缺少有效分母，该项输出 `null`。无匹配时只列筛选结果。
+
 ### Eden（Switch 模拟器）
 
 - 脚本在 [../device/eden/](../device/eden/)，链的写法见 [chain424.sh](../device/chains/chain424.sh)。Eden 没有「所有文件访问」，驱动开关只能用属性。

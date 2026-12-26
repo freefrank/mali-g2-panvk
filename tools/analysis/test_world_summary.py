@@ -20,13 +20,22 @@ class GameSummaryTest(unittest.TestCase):
         a = [self.window(0, 6000), self.window(2, 6400)]
         b = [self.window(0, 5650), self.window(2, 6050, 110)]
         b[1]["sums"][4] //= 2
+        b[1]["sums"][149] *= 2
         b[1]["display"]["fps"] = 59
         result = compare(a, b)
         self.assertEqual(result["pairs"], ((0, 0), (1, 1)))
         self.assertEqual(result["median_per_frame_pct"]["gpu"], -25)
         self.assertEqual(result["median_per_frame_pct"]["triangles"], 0)
+        self.assertEqual(result["median_per_unit_pct"]["position_wait_per_warp"], -25)
         self.assertEqual(result["median_display_fps_delta"], 2)
         self.assertEqual(compare(a, b[1:])["pairs"], ((0, 0),))
+
+    def test_no_unit_rate_with_missing_denominator(self):
+        a, b = self.window(0, 6400), self.window(0, 6400)
+        b["sums"][149] = 0
+        result = compare([a], [b])
+        self.assertIsNone(result["median_per_unit_pct"]["position_wait_per_warp"])
+        self.assertEqual(result["median_per_frame_pct"]["position_wait"], 0)
 
     def test_matching_does_not_reverse_order(self):
         a = [self.window(0, 4200), self.window(2, 7500)]
