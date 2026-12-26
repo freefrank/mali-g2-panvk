@@ -106,6 +106,9 @@ def main():
         for enabled in (0, 1):
             subprocess.run([exe, str(enabled)], check=True,
                            env=dict(os.environ, PAN_G2_LATENCY=str(96 | (enabled << 26))))
+        exe = Path(tmp) / "check_early_discard"
+        build_test(args.build.resolve(), exe, "bifrost")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)

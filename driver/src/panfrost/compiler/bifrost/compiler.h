@@ -1793,6 +1793,7 @@ void bi_assign_scoreboard(bi_context *ctx);
 void bi_register_allocate(bi_context *ctx);
 bool bi_opt_reuse_tls_fills(bi_context *ctx);
 void bi_opt_pair_fetches(bi_context *ctx);
+void bi_opt_early_discard(bi_context *ctx);
 void va_optimize(bi_context *ctx);
 void va_lower_split_64bit(bi_context *ctx);
 

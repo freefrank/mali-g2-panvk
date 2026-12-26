@@ -968,6 +968,12 @@ cp "$src/terrain_editing_floor-a.spv" floor/
 
 只在同一平台、模块、尺寸和输入下比较四档。逐字节核对全部 R32G32_UINT 像素，检查日志无 `FLOW_CHECK_FAIL` 或 `SPILL_CHECK_FAIL`。这些回放不复现原场景的间接绘制和深度测试。
 
+**片元丢弃判定前的算术调度（2.72 §173）。** `check_dispatch.py` 的 [11 项 BIR 正反例](../analysis/check_early_discard.c) 检查 7/8 条连续指令、入口块第 64/65 条指令的边界，以及判定依赖、向量拆分和消息阻隔，成功时输出 `v15 early discard dependencies passed`。
+
+沿用 §172 的草地输入，保留 `FSRUN_CCLEAR=1`。分别导出 `FSRUN_DRAWS=1` 和 `FSRUN_DRAWS=6`，将绘制次数加入 `tag`，上例的 `bits` 改为 `0 134217728 100663296 234881024`。Linux 单开位 27 对照 96 / 134217824，已开位 25、26 时对照 100663392 / 234881120。每个剔除阈值均与同模块、同主题、同绘制次数的基线逐像素比较，特别检查右半屏剔除边界和左半屏清屏区域。
+
+计时去掉 `FSRUN_DUMP` 和两项检查，按绘制次数分开配对。Linux 高剔除率下同时核对 `EXEC_INSTR_FMA`、`EXEC_MSG_STALLED_VARY` 和提交耗时。六次重复绘制用于观察同一输入下的过度绘制，不能推算游戏帧率。
+
 **同坐标纹理读取调度（2.72 §168–169）。** 上述 `check_dispatch.py` 包含 [17 项 BIR 正反例](../analysis/check_fetch_pair.c)，检查指令间距、跨块移动、坐标、句柄及结果寄存器冲突，成功时输出 `v15 fetch pair hazards passed`。在空目录运行 `python3 "$REPO/tools/fixtures/fsrun_fetch_pair.py"`，[脚本](../fixtures/fsrun_fetch_pair.py) 用 `glslangValidator` 和 `spirv-val` 生成并验证五个模块。同步后在新 shell 中进入该目录，Android 设 `base=0`，Linux 设 `base=96`，`FSRUN` 和 `DRIVER` 分别指向回放程序和驱动库。
 
 ```sh

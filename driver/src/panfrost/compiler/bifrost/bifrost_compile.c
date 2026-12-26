@@ -5490,27 +5490,77 @@ g2_pair_tex(const bi_instr *I)
 }
 
 static bool
-g2_pair_alu(bi_instr *I)
+g2_reorderable_alu(bi_instr *I, bool post_ra)
 {
    const struct va_opcode_info *op = &valhall_opcodes[I->op];
    if (op->unit > VA_UNIT_SFU || !op->has_dest || op->nr_staging_dests ||
        op->nr_staging_srcs || op->nr_srcs != I->nr_srcs || I->nr_dests != 1 ||
-       I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].swizzle != BI_SWIZZLE_H01 ||
        bi_get_opcode_props(I)->message || bi_side_effects(I) || bi_instr_uses_helpers(I) ||
        I->op == BI_OPCODE_MMUL_F32 || I->op == BI_OPCODE_MMUL_V2F16 ||
        I->op == BI_OPCODE_MMUL_V4S8 || I->op == BI_OPCODE_MMUL_V4U8)
       return false;
+
+   if (post_ra) {
+      if (I->dest[0].type != BI_INDEX_REGISTER || I->dest[0].swizzle != BI_SWIZZLE_H01)
+         return false;
+   } else if (!bi_is_ssa(I->dest[0])) {
+      return false;
+   }
 
    bi_foreach_src(I, s) {
       bi_index src = I->src[s];
       if (src.type == BI_INDEX_FAU && !(src.value & (BIR_FAU_UNIFORM | BIR_FAU_IMMEDIATE)))
          return false;
       if (src.type == BI_INDEX_REGISTER &&
-          (src.offset || bi_count_read_registers(I, s) != 1 ||
+          (!post_ra || src.offset || bi_count_read_registers(I, s) != 1 ||
            va_src_info(I->op, s).size == VA_SIZE_64))
          return false;
    }
    return true;
+}
+
+void
+bi_opt_early_discard(bi_context *ctx)
+{
+   bi_block *entry = bi_entry_block(ctx);
+   bi_instr *window[64];
+   unsigned n = 0, count = 0;
+   bi_foreach_instr_in_block(entry, I) {
+      if (++count > ARRAY_SIZE(window))
+         return;
+      if (I->op != BI_OPCODE_DISCARD_F32) {
+         if (I->op == BI_OPCODE_SPLIT_I32 || (!bi_is_branch(I) && g2_reorderable_alu(I, false)))
+            window[n++] = I;
+         else
+            n = 0;
+         continue;
+      }
+
+      if (n < 8)
+         return;
+
+      BITSET_WORD *needed = calloc(BITSET_WORDS(ctx->ssa_alloc), sizeof(BITSET_WORD));
+      if (!needed)
+         return;
+
+      bi_foreach_ssa_src(I, s)
+         BITSET_SET(needed, I->src[s].value);
+
+      /* Keep the predicate and vector splits in place. Sink only independent
+       * SSA arithmetic, preserving the order of both groups. */
+      while (n) {
+         bi_instr *J = window[--n];
+         if (J->op == BI_OPCODE_SPLIT_I32 || BITSET_TEST(needed, J->dest[0].value)) {
+            bi_foreach_ssa_src(J, s)
+               BITSET_SET(needed, J->src[s].value);
+         } else {
+            bi_remove_instruction(J);
+            list_add(&J->link, &I->link);
+         }
+      }
+      free(needed);
+      return;
+   }
 }
 
 bool
@@ -5524,7 +5574,7 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
       bi_foreach_instr_in_block_safe(block, I) {
          unsigned words = va_direct_tls_words(I);
          if (!words || !I->nr_dests) {
-            if (prev && !bi_is_branch(I) && g2_pair_alu(I)) {
+            if (prev && !bi_is_branch(I) && g2_reorderable_alu(I, true)) {
                reads |= bi_instr_read_mask(I, false);
                writes |= bi_instr_write_mask(I);
             } else {
@@ -5587,7 +5637,8 @@ bi_opt_pair_fetches(bi_context *ctx)
       uint64_t reads = 0, writes = 0;
       bi_foreach_instr_in_block_safe(block, I) {
          if (!g2_fetch_xy(I)) {
-            if (first && gap < 12 && !I->flow && !bi_is_branch(I) && g2_pair_alu(I)) {
+            if (first && gap < 12 && !I->flow && !bi_is_branch(I) &&
+                g2_reorderable_alu(I, true)) {
                reads |= bi_instr_read_mask(I, false);
                writes |= bi_instr_write_mask(I);
                gap++;
@@ -5629,7 +5680,7 @@ g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserve
       first = bi_prev_op(first);
       if (g2_pair_tex(first))
          break;
-      if (++distance > ARRAY_SIZE(defer) || !g2_pair_alu(first))
+      if (++distance > ARRAY_SIZE(defer) || !g2_reorderable_alu(first, true))
          return;
    } while (true);
 
@@ -6377,6 +6428,10 @@ bi_compile_variant_nir(nir_shader *nir,
       bi_pressure_schedule(ctx);
       if (ctx->g2_latency & BITFIELD_BIT(2))
          bi_latency_schedule(ctx);
+      if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+          ctx->nir->info.fs.uses_discard && !ctx->nir->info.internal &&
+          !ctx->inputs->is_blend && (pan_g2_latency() & BITFIELD_BIT(27)))
+         bi_opt_early_discard(ctx);
       bi_validate(ctx, "Pre-RA scheduling");
    }
 
