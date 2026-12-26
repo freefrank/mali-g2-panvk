@@ -740,6 +740,21 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 - **图像计算复制边界（2.72 §122）**。从仓库根目录运行 `cc -O2 -Wall -Wextra -Werror -Idriver/include tools/vulkan_copy_bounds.c -ldl -o copy_bounds`，执行 `PANVK_G2_AFBC_STORAGE=0 ./copy_bounds "$DRIVER"`。使用对应架构的 Linux ICD 或 Android HAL。源和目标各选 linear / optimal，四种组合均须报告 `bytes=1691264 bad_bytes=0`。覆盖多层错位、非整工作组范围、行距、未写区域及哨兵。
 - **按布局计时**。分别设 `COPYBENCH_LAYOUT=linear` 和 `tiled`，两档均使用 STORAGE，后者为 optimal。省略变量保留原路径。另设 `COPYBENCH_FORMAT=41 COPYBENCH_VERIFY=1 PANVK_G2_AFBC_STORAGE=0`，Android 用 `vulkan_copybench "$DRIVER" 1280 720 1277 717 40 75`，glibc 用 `vulkan_copybench "$DRIVER" 512 256 512 256 56 80`。检查 `bad_rows=0`。`per_copy_us` 是各帧 GPU 时间戳差除以复制次数后取中位数。指定布局时另报 `COPYWINDOW` 的 `start_raw_ns` 和 `end_raw_ns`，用 `CLOCK_MONOTONIC_RAW` 对齐计数器，排除末尾校验回读。按计算作业数归一，检查前台动画和片元作业干扰。
 
+### 整数颜色附件回读
+
+遇到参考图不一致时可加 `TESEQ_DIAG=1`，标准错误中会显示首个错误像素的坐标和字节、错误区域及边缘计数。检查窄边清屏可用格式 37，宽度取 65 至 80，高度固定 64，再交换宽高。另测 321×257，确认第 6 至 8 步正确。
+
+2.72 §153 起，[vulkan_teseq](../vulkan_teseq.c) 支持格式 101（`R32G32_UINT`）。Android 版可用 [fsrun-build.sh](../fsrun-build.sh) 构建。设 `TESEQ` 和 `DRIVER` 为同平台的测试程序和驱动库路径，每档单独启动进程。宽高均须至少为 32。
+
+```sh
+for mode in 5 13; do
+  PAN_G2_AFBC_R32="$mode" PANVK_G2_LOG_MODS=1 TESEQ_FETCH=1 \
+    "$TESEQ" "$DRIVER" 1280 736 101 || exit 1
+done
+```
+
+默认跑两轮，每轮 18 步，覆盖清除、LOAD 后局部改写、无绘制和连续多遍渲染。每步将图像复制到缓冲区，另用[计算着色器](../fixtures/teseq_fetch.comp) 对[整数图案](../fixtures/teseq_uint.frag) 执行 `texelFetch`，两路分别与 CPU 参考逐字节比较。检查每步 `bad=0`、`fetch_bad=0`，末尾 `TESEQ_SELF`、`TESEQ_REF`、`TESEQ_FETCH` 均为 `ok`。格式 101 默认开启额外采样，设 `TESEQ_FETCH=0` 可单独排查复制路径。用 PanVK 日志中 `panvk-mod: fmt 101` 的修饰符核实两档实际布局，宿主 llvmpipe 只能验证测试流程和参考值。
+
 ## 离线分析
 
 ### 片元全屏回放（2.72 §147）

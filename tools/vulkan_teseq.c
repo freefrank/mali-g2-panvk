@@ -6,10 +6,12 @@
  * second round than on the first.
  *
  * usage: vulkan_teseq <driver.so> <w> <h> [format]
- *   format is a VkFormat number, default 97 (R16G16B16A16_SFLOAT); 37 (R8G8B8A8_UNORM) also
- *   works and is the only one with a CPU reference. w and h must be at least 32.
+ *   format is a VkFormat number, default 97 (R16G16B16A16_SFLOAT). Formats 37 (R8G8B8A8_UNORM)
+ *   and 101 (R32G32_UINT) have CPU references. w and h must be at least 32.
  * Environment:
  *   TESEQ_ROUNDS=n   repeat the whole step list n times (default 2)
+ *   TESEQ_FETCH=0    skip the extra usampler2D readback for format 101
+ *   TESEQ_DIAG=1     report the first mismatching texel and error bounds on stderr
  *   TESEQ_DEPTH=1    add a D32_SFLOAT depth attachment: cleared to 1.0 on CLEAR passes, loaded on
  *                    LOAD passes, always stored; depth test LESS_OR_EQUAL with depth write on. The
  *                    built-in vertex shader emits z = 0, so the test never rejects anything.
@@ -33,7 +35,7 @@
  *                                                 CLEAR + full A; LOAD + R1 B; LOAD + R2 C
  * Prints TESEQ round=<r> step=<n> <name> hash=<FNV-1a 64 of the readback> [bad=<n>] per step,
  * then TESEQ_SELF (steps that must match: 9, 10, 12, 14, 16 with 0; 2 with 1; 7 with 6; 17 with 3;
- * every step with the same step of round 0), TESEQ_REF (format 37 only: CPU copy of the expected
+ * every step with the same step of round 0), TESEQ_REF (formats 37 and 101: CPU copy of the expected
  * image compared after every step; bad = number of differing bytes) and TESEQ_DONE.
  * Exit code 0 only if every check that ran passed.
  */
@@ -49,6 +51,8 @@
 
 #include "ird_spv.h"
 #include "teseq_spv.h"
+#include "teseq_uint_spv.h"
+#include "teseq_fetch_spv.h"
 
 #define CHECK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { \
    fprintf(stderr, "%s failed: %d\n", #call, r); return 1; } } while (0)
@@ -124,7 +128,8 @@ bytes_per_texel(VkFormat f)
    case VK_FORMAT_R8G8B8A8_UNORM: case VK_FORMAT_R8G8B8A8_SRGB: case VK_FORMAT_B8G8R8A8_UNORM:
    case VK_FORMAT_A2B10G10R10_UNORM_PACK32: case VK_FORMAT_R32_SFLOAT:
    case VK_FORMAT_R16G16_SFLOAT: return 4;
-   case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT: return 8;
+   case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R32G32_SFLOAT:
+   case VK_FORMAT_R32G32_UINT: return 8;
    case VK_FORMAT_R32G32B32A32_SFLOAT: return 16;
    default: return 0;
    }
@@ -145,13 +150,18 @@ get_rect(int which, int32_t w, int32_t h)
    return r;
 }
 
-/* CPU reference of the RGBA8 image. */
 static void
-ref_draw(uint8_t *img, int32_t w, struct rect r, int pattern)
+ref_draw(uint8_t *img, int32_t w, struct rect r, int pattern, int rg_uint)
 {
    const int *k = patterns[pattern];
    for (int32_t y = r.y; y < r.y + r.h; y++)
       for (int32_t x = r.x; x < r.x + r.w; x++) {
+         if (rg_uint) {
+            uint32_t *p = (uint32_t *)img + 2 * ((size_t)y * w + x);
+            p[0] = ((uint32_t)x * k[0] + (uint32_t)y * k[1] + k[2]) * 0x9e3779b1u;
+            p[1] = (((uint32_t)x + k[3]) ^ (y * 65537u + k[4])) * 0x85ebca6bu;
+            continue;
+         }
          uint8_t *p = img + 4 * ((size_t)y * w + x);
          p[0] = (uint8_t)((x * k[0] + y * k[1] + k[2]) & 255);
          p[1] = (uint8_t)((x ^ y ^ k[3]) & 255);
@@ -160,14 +170,63 @@ ref_draw(uint8_t *img, int32_t w, struct rect r, int pattern)
       }
 }
 
-static void
-ref_clear(uint8_t *img, int32_t w, int32_t h, const float *c)
+static VkClearColorValue
+clear_color(const float *c, int rg_uint)
 {
+   VkClearColorValue value = {0};
+   if (rg_uint) {
+      value.uint32[0] = c[0] == 1.0f ? 0xffffffffu : c[0] ? 0x81234567u : 0;
+      value.uint32[1] = c[1] ? 0xfedcba98u : 0;
+   } else {
+      memcpy(value.float32, c, sizeof(value.float32));
+   }
+   return value;
+}
+
+static void
+ref_clear(uint8_t *img, int32_t w, int32_t h, VkClearColorValue value, int rg_uint)
+{
+   if (rg_uint) {
+      for (size_t i = 0; i < (size_t)w * h; i++)
+         memcpy(img + 8 * i, value.uint32, 8);
+      return;
+   }
    uint8_t px[4];
    for (int i = 0; i < 4; i++)
-      px[i] = (uint8_t)(c[i] * 255.0f + 0.5f);
+      px[i] = (uint8_t)(value.float32[i] * 255.0f + 0.5f);
    for (size_t i = 0; i < (size_t)w * h; i++)
       memcpy(img + 4 * i, px, 4);
+}
+
+static void
+report_diff(const char *path, unsigned round, int step, const uint8_t *got, const uint8_t *ref,
+            int32_t w, int32_t h, uint32_t bpt)
+{
+   int32_t xmin = w, ymin = h, xmax = -1, ymax = -1;
+   uint32_t count = 0, right = 0, bottom = 0, interior = 0;
+   for (int32_t y = 0; y < h; y++) {
+      for (int32_t x = 0; x < w; x++) {
+         size_t off = ((size_t)y * w + x) * bpt;
+         if (!memcmp(got + off, ref + off, bpt)) continue;
+         if (!count) {
+            fprintf(stderr, "TESEQ_DIFF round=%u step=%d path=%s first=%d,%d got=", round, step, path, x, y);
+            for (uint32_t i = 0; i < bpt; i++) fprintf(stderr, "%02x", got[off + i]);
+            fprintf(stderr, " expected=");
+            for (uint32_t i = 0; i < bpt; i++) fprintf(stderr, "%02x", ref[off + i]);
+         }
+         count++;
+         right += x == w - 1;
+         bottom += y == h - 1;
+         interior += x > 0 && x < w - 1 && y > 0 && y < h - 1;
+         if (x < xmin) xmin = x;
+         if (x > xmax) xmax = x;
+         if (y < ymin) ymin = y;
+         if (y > ymax) ymax = y;
+      }
+   }
+   if (count)
+      fprintf(stderr, " pixels=%u bbox=%d,%d-%d,%d right=%u bottom=%u interior=%u\n",
+              count, xmin, ymin, xmax, ymax, right, bottom, interior);
 }
 
 int
@@ -187,7 +246,10 @@ main(int argc, char **argv)
    if (rounds > MAX_ROUNDS) rounds = MAX_ROUNDS;
    const uint32_t bpt = bytes_per_texel(format);
    if (!bpt) { fprintf(stderr, "format %d unsupported\n", format); return 2; }
-   const int have_ref = format == VK_FORMAT_R8G8B8A8_UNORM;
+   const int rg_uint = format == VK_FORMAT_R32G32_UINT;
+   const int have_ref = format == VK_FORMAT_R8G8B8A8_UNORM || rg_uint;
+   const int fetch = rg_uint && (!getenv("TESEQ_FETCH") || atoi(getenv("TESEQ_FETCH")));
+   const int diag = getenv("TESEQ_DIAG") && atoi(getenv("TESEQ_DIAG"));
 
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    if (!library) { fprintf(stderr, "%s\n", dlerror()); return 1; }
@@ -246,6 +308,7 @@ main(int argc, char **argv)
    DLOAD(vkCmdEndRenderPass); DLOAD(vkCmdDraw); DLOAD(vkCmdSetViewport); DLOAD(vkCmdSetScissor);
    DLOAD(vkCmdPipelineBarrier); DLOAD(vkCmdCopyImageToBuffer); DLOAD(vkCmdClearColorImage);
    DLOAD(vkCreateFence); DLOAD(vkResetFences); DLOAD(vkQueueSubmit); DLOAD(vkWaitForFences);
+   DLOAD(vkCmdBindDescriptorSets); DLOAD(vkCmdDispatch);
 
 #define BUFFER(buf, mapped, bytes, use) \
    VkBuffer buf; uint8_t *mapped; do { \
@@ -326,7 +389,8 @@ main(int argc, char **argv)
    VkShaderModuleCreateInfo vmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
       .codeSize = sizeof(ird_vert_spv), .pCode = ird_vert_spv};
    VkShaderModuleCreateInfo fmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(teseq_frag_spv), .pCode = teseq_frag_spv};
+      .codeSize = rg_uint ? sizeof(teseq_uint_spv) : sizeof(teseq_frag_spv),
+      .pCode = rg_uint ? teseq_uint_spv : teseq_frag_spv};
    VkShaderModule vs, fs;
    CHECK(vkCreateShaderModule(device, &vmi, NULL, &vs));
    CHECK(vkCreateShaderModule(device, &fmi, NULL, &fs));
@@ -387,6 +451,60 @@ main(int argc, char **argv)
 
    const VkDeviceSize bytes = (VkDeviceSize)w * h * bpt;
    BUFFER(readback, pixels, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+   VkPipeline fetch_pipe = VK_NULL_HANDLE;
+   VkPipelineLayout fetch_layout = VK_NULL_HANDLE;
+   VkDescriptorSet fetch_set = VK_NULL_HANDLE;
+   uint8_t *fetched = NULL;
+   if (fetch) {
+      DLOAD(vkCreateDescriptorSetLayout); DLOAD(vkCreateDescriptorPool);
+      DLOAD(vkAllocateDescriptorSets); DLOAD(vkUpdateDescriptorSets);
+      DLOAD(vkCreateSampler); DLOAD(vkCreateComputePipelines);
+      if (bytes > props.limits.maxStorageBufferRange) {
+         fprintf(stderr, "fetch output exceeds maxStorageBufferRange\n");
+         return 2;
+      }
+      BUFFER(output, mapped, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+      fetched = mapped;
+      VkDescriptorSetLayoutBinding bindings[] = {
+         {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL},
+         {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL}};
+      VkDescriptorSetLayoutCreateInfo dli = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2, .pBindings = bindings};
+      VkDescriptorSetLayout dl;
+      CHECK(vkCreateDescriptorSetLayout(device, &dli, NULL, &dl));
+      VkDescriptorPoolSize sizes[] = {{bindings[0].descriptorType, 1}, {bindings[1].descriptorType, 1}};
+      VkDescriptorPoolCreateInfo dpi = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+         .maxSets = 1, .poolSizeCount = 2, .pPoolSizes = sizes};
+      VkDescriptorPool pool;
+      CHECK(vkCreateDescriptorPool(device, &dpi, NULL, &pool));
+      VkDescriptorSetAllocateInfo sai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+         .descriptorPool = pool, .descriptorSetCount = 1, .pSetLayouts = &dl};
+      CHECK(vkAllocateDescriptorSets(device, &sai, &fetch_set));
+      VkSamplerCreateInfo sci = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+         .borderColor = VK_BORDER_COLOR_INT_TRANSPARENT_BLACK};
+      VkSampler sampler;
+      CHECK(vkCreateSampler(device, &sci, NULL, &sampler));
+      VkDescriptorImageInfo src = {sampler, views[0], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+      VkDescriptorBufferInfo dst = {output, 0, bytes};
+      VkWriteDescriptorSet writes[] = {
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = fetch_set,
+          .dstBinding = 0, .descriptorCount = 1, .descriptorType = bindings[0].descriptorType, .pImageInfo = &src},
+         {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = fetch_set,
+          .dstBinding = 1, .descriptorCount = 1, .descriptorType = bindings[1].descriptorType, .pBufferInfo = &dst}};
+      vkUpdateDescriptorSets(device, 2, writes, 0, NULL);
+      VkPipelineLayoutCreateInfo fli = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1, .pSetLayouts = &dl};
+      CHECK(vkCreatePipelineLayout(device, &fli, NULL, &fetch_layout));
+      VkShaderModuleCreateInfo cmi = {.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+         .codeSize = sizeof(teseq_fetch_spv), .pCode = teseq_fetch_spv};
+      VkShaderModule cs;
+      CHECK(vkCreateShaderModule(device, &cmi, NULL, &cs));
+      VkComputePipelineCreateInfo ci = {.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                   .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = cs, .pName = "main"},
+         .layout = fetch_layout};
+      CHECK(vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &ci, NULL, &fetch_pipe));
+   }
 
    /* Setup: both images into their attachment layouts. */
    CHECK(vkBeginCommandBuffer(cmd, &cbbi));
@@ -426,7 +544,8 @@ main(int argc, char **argv)
       VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
    uint8_t *ref = have_ref ? calloc(1, bytes) : NULL;
    uint64_t hashes[MAX_ROUNDS][MAX_STEPS];
-   uint32_t ref_bad_total = 0;
+   if (have_ref && !ref) return 1;
+   uint64_t ref_bad_total = 0, fetch_bad_total = 0;
 
    for (uint32_t round = 0; round < rounds; round++) {
       for (int s = 0; s < MAX_STEPS; s++) {
@@ -443,8 +562,7 @@ main(int argc, char **argv)
                .image = image, .subresourceRange = color_range};
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                                  VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-            VkClearColorValue cv;
-            memcpy(cv.float32, st->pre_clear, sizeof(cv.float32));
+            VkClearColorValue cv = clear_color(st->pre_clear, rg_uint);
             vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &cv, 1, &color_range);
             b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             b.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -452,7 +570,7 @@ main(int argc, char **argv)
             b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
             vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                  VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-            if (ref) ref_clear(ref, w, h, st->pre_clear);
+            if (ref) ref_clear(ref, w, h, cv, rg_uint);
          }
          for (int p = 0; p < st->n_pass; p++) {
             const struct pass *ps = &st->pass[p];
@@ -465,7 +583,7 @@ main(int argc, char **argv)
             struct rect area = get_rect(ps->area, w, h), sc = get_rect(ps->scissor, w, h);
             VkClearValue clears[2];
             memset(clears, 0, sizeof(clears));
-            memcpy(clears[0].color.float32, ps->color, sizeof(ps->color));
+            clears[0].color = clear_color(ps->color, rg_uint);
             clears[1].depthStencil.depth = 1.0f;
             VkRenderPassBeginInfo rbi = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
                .renderPass = rps[ps->clear ? 0 : 1], .framebuffer = fb,
@@ -484,8 +602,8 @@ main(int argc, char **argv)
             }
             vkCmdEndRenderPass(cmd);
             if (ref) {
-               if (ps->clear) ref_clear(ref, w, h, ps->color);
-               if (ps->pattern >= 0) ref_draw(ref, w, sc, ps->pattern);
+               if (ps->clear) ref_clear(ref, w, h, clears[0].color, rg_uint);
+               if (ps->pattern >= 0) ref_draw(ref, w, sc, ps->pattern, rg_uint);
             }
          }
          /* Copy to the host buffer: attachment layout -> TRANSFER_SRC -> back. */
@@ -496,7 +614,22 @@ main(int argc, char **argv)
             .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
             .image = image, .subresourceRange = color_range};
-         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+         VkPipelineStageFlags src_stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+         if (fetch) {
+            VkImageMemoryBarrier sample = b;
+            sample.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            sample.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            vkCmdPipelineBarrier(cmd, src_stages, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 0, 0, NULL, 0, NULL, 1, &sample);
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fetch_pipe);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fetch_layout,
+                                    0, 1, &fetch_set, 0, NULL);
+            vkCmdDispatch(cmd, (w + 7) / 8, (h + 7) / 8, 1);
+            b.oldLayout = sample.newLayout;
+            b.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+            src_stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+         }
+         vkCmdPipelineBarrier(cmd, src_stages,
                               VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &b);
          VkBufferImageCopy region = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
             .imageExtent = {(uint32_t)w, (uint32_t)h, 1}};
@@ -509,7 +642,12 @@ main(int argc, char **argv)
                               VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, NULL, 0, NULL, 1, &b);
          VkMemoryBarrier to_host = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
             .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
-         vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+         VkPipelineStageFlags host_src = VK_PIPELINE_STAGE_TRANSFER_BIT;
+         if (fetch) {
+            host_src |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            to_host.srcAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
+         }
+         vkCmdPipelineBarrier(cmd, host_src, VK_PIPELINE_STAGE_HOST_BIT,
                               0, 1, &to_host, 0, NULL, 0, NULL);
          CHECK(vkEndCommandBuffer(cmd));
          VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1,
@@ -522,15 +660,23 @@ main(int argc, char **argv)
          for (VkDeviceSize i = 0; i < bytes; i++)
             hash = (hash ^ pixels[i]) * UINT64_C(0x100000001b3);
          hashes[round][s] = hash;
+         uint32_t bad = 0, fetch_bad = 0;
          printf("TESEQ round=%u step=%d %s hash=%016llx", round, s, st->name, (unsigned long long)hash);
          if (ref) {
-            uint32_t bad = 0;
             for (VkDeviceSize i = 0; i < bytes; i++)
                bad += pixels[i] != ref[i];
             ref_bad_total += bad;
             printf(" bad=%u", bad);
+            if (fetch) {
+               for (VkDeviceSize i = 0; i < bytes; i++)
+                  fetch_bad += fetched[i] != ref[i];
+               fetch_bad_total += fetch_bad;
+               printf(" fetch_bad=%u", fetch_bad);
+            }
          }
          printf("\n");
+         if (diag && bad) report_diff("copy", round, s, pixels, ref, w, h, bpt);
+         if (diag && fetch_bad) report_diff("fetch", round, s, fetched, ref, w, h, bpt);
       }
    }
 
@@ -551,7 +697,8 @@ main(int argc, char **argv)
    if (!have_ref) printf("TESEQ_REF skipped\n");
    else if (ref_bad_total) printf("TESEQ_REF FAIL\n");
    else printf("TESEQ_REF ok\n");
+   if (fetch) printf("TESEQ_FETCH %s\n", fetch_bad_total ? "FAIL" : "ok");
    printf("TESEQ_DONE dev=%s %dx%d format=%d depth=%d rounds=%u\n", props.deviceName, w, h, format,
           depth, rounds);
-   return len || ref_bad_total ? 1 : 0;
+   return len || ref_bad_total || fetch_bad_total ? 1 : 0;
 }
