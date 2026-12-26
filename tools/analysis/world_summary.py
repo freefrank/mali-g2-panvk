@@ -9,7 +9,7 @@ from statistics import mean
 from fsrun_summary import COUNTERS, RECORD
 
 
-def display(lines, start, end):
+def display_stamps(lines):
     # The ring overlaps across dumps. Column 2 is actual present time.
     stamps = set()
     for line in lines:
@@ -18,15 +18,75 @@ def display(lines, start, end):
             stamp = int(fields[1])
             if 0 < stamp < 2**63 - 1:
                 stamps.add(stamp)
-    if not stamps or min(stamps) > start or max(stamps) < end:
+    return sorted(stamps)
+
+
+def display_stats(stamps, start, end):
+    if not stamps or stamps[0] > start or stamps[-1] < end:
         raise ValueError("Display trace does not cover the game window")
-    times = sorted(t for t in stamps if start <= t < end)
+    times = [t for t in stamps if start <= t < end]
     if len(times) < 2:
         raise ValueError("No display intervals")
     gaps = sorted((b - a) / 1e6 for a, b in zip(times, times[1:]))
     return dict(frames=len(times), fps=round(1e3 / mean(gaps), 3),
                 over25_ms=sum(d > 25 for d in gaps), over50_ms=sum(d > 50 for d in gaps),
                 p99_ms=round(gaps[(99 * len(gaps) - 1) // 100], 3), max_ms=round(max(gaps), 3))
+
+
+def display(lines, start, end):
+    return display_stats(display_stamps(lines), start, end)
+
+
+def clock_stats(rows):
+    return dict(samples=len(rows), gpu_mhz=round(mean(r[3] for r in rows) / 1e6, 1),
+                util=round(mean(r[4] for r in rows), 1),
+                ddr_mhz=round(mean(r[5] for r in rows) / 1e6, 1),
+                big_limit_mhz=round(mean(r[6] for r in rows) / 1e3),
+                cpu_pll_c=round(mean(r[7] for r in rows) / 1000, 1))
+
+
+def window_clocks(folder, clocks, first, windows):
+    # Uptime includes suspend. Anchor it to the counter launch within this run.
+    if not (folder / "begin").exists() and not (folder / "up").exists():
+        return
+    launch = float((folder / "begin").read_text().split()[0])
+    times = [first + round((float(s.split()[0]) - launch) * 1e9)
+             for s in (folder / "up").read_text().splitlines()]
+    if len(times) != len(clocks) or any(b <= a for a, b in zip(times, times[1:])):
+        raise ValueError("Inconsistent clock samples")
+    for w in windows:
+        a, b = w["ns"]
+        rows = [r for t, r in zip(times, clocks) if a <= t < b]
+        if not rows:
+            raise ValueError("Missing clock samples in game window")
+        w["clocks"] = clock_stats(rows)
+
+
+def workload(lines, lo, hi):
+    """Use successive vk frame IDs, independent of the scale logger's frame count."""
+    last = None
+    frames = 0
+    totals = dict.fromkeys(("draws", "skipped", "passes", "dispatches", "chained", "flushes",
+                            "wait_ms", "compiles", "compile_wait_ms", "fbcopy", "fb_reads",
+                            "fb_breaks", "upload_mb", "pipe_binds", "sets"), 0)
+    for line in lines:
+        m = re.match(r"\[vk\] t=[\d.]+ frame (\d+) ", line)
+        if not m:
+            continue
+        prev, last = last, int(m[1])
+        if prev is None or not lo < last <= hi:
+            continue
+        values = re.search(
+            r"\((\d+) draws, (\d+) skipped, (\d+) passes, (\d+) dispatches \((\d+) chained\), "
+            r"(\d+) flushes, wait (\d+)ms, compile (\d+) \(waited (\d+)ms\), "
+            r"fbcopy (\d+) \(read (\d+), breaks (\d+)\), upload ([\d.]+)MB, "
+            r"binds (\d+) pipe (\d+) sets,", line)
+        if values and 0 < last - prev:
+            frames += last - prev
+            for key, value in zip(totals, values.groups()):
+                totals[key] += float(value)
+    return dict(frames=frames, per_frame={k: round(v / frames, 4) for k, v in totals.items()}
+                if frames else {})
 
 
 def counters(stream, points):
@@ -80,10 +140,10 @@ def summarize(folder):
         frames = hi - lo
         stream.seek(0)
         gpu = counters(stream, points)
-    trace = (folder / "present").read_text().splitlines()
-    sf = display(trace, start, end)
+    trace = display_stamps((folder / "present").read_text().splitlines())
+    sf = display_stats(trace, start, end)
     for window in gpu["windows"]:
-        window["display"] = display(trace, *window["ns"])
+        window["display"] = display_stats(trace, *window["ns"])
     # Game FPS, submission and wait loggers each have their own ~2 s window.
     # Select by ending frame, report coverage separately from exact frame deltas.
     stats = {}
@@ -111,17 +171,15 @@ def summarize(folder):
         n = sum(count for count, _ in values)
         averages[key] = dict(frames=n, ms=round(sum(c * v for c, v in values) / n, 3))
     clocks = [list(map(int, line.split())) for line in (folder / "clocks").read_text().splitlines()]
+    window_clocks(folder, clocks, first, gpu["windows"])
     clocks = [row for row in clocks if 100 <= row[0] < 140]
     return dict(window_ns=[start, end], frame_range=[lo, hi], frames=frames,
                 fps=round(frames * 1e9 / (end - start), 3), display=sf,
                 scale=sorted({p[2] for p in points}), gpu=gpu, timings=averages,
+                workload=workload(lines, lo, hi),
                 game=dict(windows=len(rates), min_fps=min(rates), max_ms=max(max_gaps),
                           draws=sum(draws), skipped=sum(skips)),
-                clocks_100_140=dict(samples=len(clocks), gpu_mhz=round(mean(r[3] for r in clocks) / 1e6, 1),
-                                    util=round(mean(r[4] for r in clocks), 1),
-                                    ddr_mhz=round(mean(r[5] for r in clocks) / 1e6, 1),
-                                    big_limit_mhz=round(mean(r[6] for r in clocks) / 1e3),
-                                    cpu_pll_c=round(mean(r[7] for r in clocks) / 1000, 1)))
+                clocks_100_140=clock_stats(clocks))
 
 
 if __name__ == "__main__":
