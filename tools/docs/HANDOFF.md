@@ -21,12 +21,12 @@ XRing O3 的 Mali-G2-Ultra-NX（Valhall v15）上的 PanVK。只改驱动；伴�
 
 ### 平板上的驱动
 
-首个预览候选 `0.1.0-preview.1` 已建 GitHub 预发布草稿，未发布或打标签。来源 `887e32c`，两包位于平板 Resilio 的 `drv/0.1.0-preview.1/`，未改下面各应用的选择。实测范围和回退见 [中文说明](../../README.zh-CN.md) 和 2.72 §204。公开前优先验证配对导入与切回、默认画质实游和前后台切换。
+首个预览候选 `0.1.0-preview.1` 已建 GitHub 预发布草稿，未发布或打标签。来源 `887e32c`，平板 Resilio 的 `drv/0.1.0-preview.1/` 下每个应用只选一个 ZIP。DroidDeck 0.9.0 实测 Pair 一次导入，系统显示配 Preview 1 运行时。已切回 exp432a 并核对原配置，保留已安装的预览包。实测范围和回退见 [中文说明](../../README.zh-CN.md) 和 2.72 §204–205。发布配图在本机 `tools/artifacts/PanVK-Mali-G2-Preview1-Screenshots.zip`。预览范围仅限本机短测。仍需 Steam 登录后复验 Tiny Glade、排查错误弹窗黑块，补测 Eden、真实 DX12 游戏和持续热态。
 
 | 应用 | 驱动 | 说明 |
 | --- | --- | --- |
 | Eden（`com.miHoYo.Yuanshen.nightly`） | **exp414，推荐** | 提交 `f58b54e`，库 `5b237798027e8806353346538d8d7794`，包 `panvk-mali-g2-exp414-f58b54e-c0c1a914.zip`。设置由 `edenfinal.sh <包>` 写：异步 GPU 模拟、异步呈现、顶点缓冲优化打开（用户原来都关着），`panvk.conf` 里 `PANVK_G2_PACE=1`，卡比单独一份 `speed_limit=200`。`sh edenfinal.sh undo` 回到用户原来的设置和 `test62` |
-| TOTKDroid（`com.totkrecompandroid`） | exp295 | 0.5.3-beta 监视堡仅用独立目录测试 `dc5c2fa3`、`94fb7df6`、`5c5e882c` 和 `43856575`，未换常驻，exp414 的合并 pass 上限仍待单独核对（2.72 §126、§130、§136） |
+| TOTKDroid（`com.totkrecompandroid`） | exp295 | 0.5.3-beta 监视堡用独立目录验证 Preview 1，默认动态画质、无补帧，短测上屏 56.664 fps，P99 33.343 ms，单次前后台恢复正常，未换常驻（2.72 §205） |
 | LOR（`io.github.freefrank.lostodyssey`） | 系统驱动 | 用户自己设的，**不要改回**，所以现在不能做 A/B。exp301 以后的版本没有在 LOR 里跑过。exp220 会让它崩 |
 
 exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
