@@ -932,6 +932,27 @@ cmp result.bin ref/1-0.raw
 python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-host --events tools/work/tg/post439b/events.log
 ```
 
+**同坐标纹理读取调度（2.72 §168–169）。** 上述 `check_dispatch.py` 包含 [17 项 BIR 正反例](../analysis/check_fetch_pair.c)，检查指令间距、跨块移动、坐标、句柄及结果寄存器冲突，成功时输出 `v15 fetch pair hazards passed`。在空目录运行 `python3 "$REPO/tools/fixtures/fsrun_fetch_pair.py"`，[脚本](../fixtures/fsrun_fetch_pair.py) 用 `glslangValidator` 和 `spirv-val` 生成并验证五个模块。同步后在新 shell 中进入该目录，Android 设 `base=0`，Linux 设 `base=96`，`FSRUN` 和 `DRIVER` 分别指向回放程序和驱动库。
+
+```sh
+(
+  set -e
+  export FSRUN_TEX_SIZE=512x512 FSRUN_TEX_FORMAT_b3=97 FSRUN_OUTPUT=s0b3
+  export MESA_SHADER_CACHE_DISABLE=true PAN_G2_FLOW_CHECK=1 PAN_G2_SPILL_CHECK=1
+  for n in linear4 linear7 scatter4 scatter7 dependent; do
+    for k in 1 3; do
+      for bit in 0 16777216; do
+        PAN_G2_LATENCY=$((base | bit)) FSRUN_PASSES=$k FSRUN_DUMP="$base-$n-$k-$bit.raw" \
+          "$FSRUN" "$DRIVER" "$n.spv" 512 512 1
+      done
+      cmp "$base-$n-$k-0.raw" "$base-$n-$k-16777216.raw"
+    done
+  done
+)
+```
+
+另按平台和开关分别导出机器码。§169 的两套 QEMU 配置中，仅 `linear4` 和 `linear7` 改码。`scatter4`、`scatter7` 混合 X、Y 坐标，`dependent` 的第二次读取依赖第一次结果，三者和两项实际 GI 回放均保持原码。早期未筛选坐标的版本在分散读取时有回退，复测时须保留这两项反例。
+
 **片元 TLS 回读复用（2.72 §166）。** 上述 `check_dispatch.py` 包含 [30 项 BIR 正反例](../analysis/check_tls_fills.c)，检查指令顺序、回读宽度及重复运行的结果，成功时输出 `v15 TLS fill reuse passed`。仅切换 `PAN_G2_SPILL` 位 10，Android 用 `base=785`，Linux 用 `base=787`。
 
 在仓库根目录运行 `python3 tools/fixtures/fsrun_canopy_light.py "$DIR"`，按[脚本](../fixtures/fsrun_canopy_light.py)头部的 SHA256 核对本地 `deferred_canopy_light_sun_sky-a.spv`。同步后进入生成目录，将 `SPV` 和 `DRIVER` 设为模块和驱动的绝对路径。每个平台分别回读有灯和无灯两套输入。

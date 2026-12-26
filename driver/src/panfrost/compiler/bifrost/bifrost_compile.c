@@ -3550,6 +3550,39 @@ valhall_tex_dimension(enum glsl_sampler_dim dim)
    }
 }
 
+static bool
+g2_pair_fetch_enabled(const bi_context *ctx)
+{
+   return ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
+          !ctx->nir->info.internal && !ctx->nir->info.workgroup_size_variable &&
+          ctx->nir->info.workgroup_size[0] >= 8 && (pan_g2_latency() & BITFIELD_BIT(24));
+}
+
+/* Locality hint only. Accept the corresponding global ID component plus
+ * uniform offsets, optionally wrapped with a uniform mask. Mixing X and Y
+ * or indexing from an earlier sample can make adjacent reads much slower.
+ */
+static bool
+g2_fetch_axis(nir_scalar coord, unsigned axis)
+{
+   for (unsigned i = 0; i < 8 && nir_scalar_is_alu(coord); ++i) {
+      nir_op op = nir_scalar_alu_op(coord);
+      if (op != nir_op_iadd && (i || op != nir_op_iand))
+         return false;
+
+      nir_alu_instr *alu = nir_scalar_as_alu(coord);
+      bool a = nir_src_is_divergent(&alu->src[0].src);
+      bool b = nir_src_is_divergent(&alu->src[1].src);
+      if (a == b)
+         return false;
+      coord = nir_scalar_chase_alu_src(coord, a ? 0 : 1);
+   }
+
+   return nir_scalar_is_intrinsic(coord) &&
+          nir_scalar_intrinsic_op(coord) == nir_intrinsic_load_global_invocation_id &&
+          coord.comp == axis;
+}
+
 static void
 bi_emit_tex_valhall(bi_builder *b, nir_tex_instr *tex)
 {
@@ -3618,11 +3651,16 @@ bi_emit_tex_valhall(bi_builder *b, nir_tex_instr *tex)
                        mask, sr_count);
       break;
    case nir_texop_txf:
-   case nir_texop_txf_ms:
-      bi_tex_fetch_to(b, dest, sr, src0, src1, flags.array_enable, dim,
-                      regfmt, flags.texel_offset, flags.wide_indices,
-                      mask, sr_count);
+   case nir_texop_txf_ms: {
+      bi_instr *I = bi_tex_fetch_to(b, dest, sr, src0, src1, flags.array_enable, dim,
+                                    regfmt, flags.texel_offset, flags.wide_indices,
+                                    mask, sr_count);
+      if (tex->op == nir_texop_txf && sr0->num_components == 2 &&
+          g2_pair_fetch_enabled(b->shader) && !tex->instr.block->divergent)
+         I->g2_linear_fetch = g2_fetch_axis(nir_scalar_resolved(sr0, 0), 0) &&
+                              g2_fetch_axis(nir_scalar_resolved(sr0, 1), 1);
       break;
+   }
    case nir_texop_tg4:
       bi_tex_gather_to(b, dest, sr, src0, src1, flags.array_enable, dim,
                        tex->component, false, regfmt, flags.compare_enable,
@@ -5431,6 +5469,64 @@ bi_opt_reuse_tls_fills(bi_context *ctx)
    return progress;
 }
 
+static bool
+g2_fetch_xy(bi_instr *I)
+{
+   if (I->op != BI_OPCODE_TEX_FETCH || !I->g2_linear_fetch || I->sr_count != 2 ||
+       I->dimension != BI_DIMENSION_2D || I->array_enable ||
+       I->texel_offset || I->wide_indices || I->src[0].type != BI_INDEX_REGISTER ||
+       I->dest[0].type != BI_INDEX_REGISTER || I->flow)
+      return false;
+
+   bi_foreach_src(I, s) {
+      bi_index src = I->src[s];
+      if (src.type == BI_INDEX_FAU && !(src.value & (BIR_FAU_UNIFORM | BIR_FAU_IMMEDIATE)))
+         return false;
+   }
+
+   return true;
+}
+
+void
+bi_opt_pair_fetches(bi_context *ctx)
+{
+   bi_foreach_block(ctx, block) {
+      bi_instr *first = NULL;
+      unsigned gap = 0;
+      uint64_t reads = 0, writes = 0;
+      bi_foreach_instr_in_block_safe(block, I) {
+         if (!g2_fetch_xy(I)) {
+            if (first && gap < 12 && !I->flow && !bi_is_branch(I) && g2_pair_alu(I)) {
+               reads |= bi_instr_read_mask(I, false);
+               writes |= bi_instr_write_mask(I);
+               gap++;
+            } else {
+               first = NULL;
+            }
+            continue;
+         }
+
+         /* Issue the second fetch before the first result is consumed.
+          * Leave the order of messages intact and check RAW, WAR and WAW
+          * against every scalar instruction crossed, including descriptors.
+          */
+         if (first && gap && bi_is_equiv(first->src[0], I->src[0]) &&
+             !(bi_instr_write_mask(first) & bi_instr_read_mask(I, false)) &&
+             (bi_instr_write_mask(first) & reads) &&
+             !(writes & bi_instr_read_mask(I, false)) &&
+             !((reads | writes) & bi_instr_write_mask(I))) {
+            bi_remove_instruction(I);
+            list_add(&I->link, &first->link);
+            first = NULL;
+         } else {
+            first = I;
+            gap = 0;
+            reads = writes = 0;
+         }
+      }
+   }
+}
+
 static void
 g2_overlap_tex(bi_block *block, bi_instr *next, uint64_t *live, uint64_t reserved)
 {
@@ -5632,6 +5728,9 @@ bi_opt_post_ra(bi_context *ctx)
        (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        (pan_g2_latency() & BITFIELD_BIT(22)))
       g2_overlap_textures(ctx);
+
+   if (g2_pair_fetch_enabled(ctx))
+      bi_opt_pair_fetches(ctx);
 
    if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
        !ctx->nir->info.internal && !ctx->inputs->is_blend &&
@@ -5983,6 +6082,9 @@ bi_compile_variant_nir(nir_shader *nir,
    ctx->allocated_vec = _mesa_hash_table_u64_create(ctx);
 
    nir_foreach_function_impl(impl, nir) {
+      if (g2_pair_fetch_enabled(ctx))
+         nir_metadata_require(impl, nir_metadata_divergence);
+
       nir_index_blocks(impl);
       nir_index_ssa_defs(impl);
 

@@ -759,6 +759,7 @@ typedef struct {
           * this many components, from the register after the first texture's. */
          uint8_t tex_dual_comps;
          bool g2_var_tex;
+         bool g2_linear_fetch;
          enum bi_fetch_component fetch_component;
          enum bi_va_lod_mode va_lod_mode;
          enum bi_dimension dimension;
@@ -1791,6 +1792,7 @@ uint64_t bi_instr_write_mask(bi_instr *I);
 void bi_assign_scoreboard(bi_context *ctx);
 void bi_register_allocate(bi_context *ctx);
 bool bi_opt_reuse_tls_fills(bi_context *ctx);
+void bi_opt_pair_fetches(bi_context *ctx);
 void va_optimize(bi_context *ctx);
 void va_lower_split_64bit(bi_context *ctx);
 

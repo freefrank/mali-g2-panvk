@@ -98,6 +98,9 @@ def main():
         exe = Path(tmp) / "check_mrt"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
+        exe = Path(tmp) / "check_fetch_pair"
+        build_test(args.build.resolve(), exe, "bifrost")
+        subprocess.run([exe], check=True)
         exe = Path(tmp) / "check_wait_reads"
         build_test(args.build.resolve(), exe, "bifrost")
         subprocess.run([exe], check=True)
