@@ -928,14 +928,86 @@ g2_cbuf_field(struct hash_table *ht, nir_scalar x, uint32_t s, uint32_t w, uint3
 }
 
 static bool
-g2_cbuf_addr_instr(nir_builder *b, nir_alu_instr *alu, void *data)
+g2_u16_product(nir_scalar x, nir_scalar *src, uint32_t *half, uint32_t *factor)
 {
-   struct hash_table *ht = data;
+   if (!nir_scalar_is_alu(x) || nir_scalar_alu_op(x) != nir_op_imul)
+      return false;
+
+   for (unsigned i = 0; i < 2; i++) {
+      nir_scalar c = nir_scalar_chase_alu_src(x, i);
+      nir_scalar ext = nir_scalar_chase_alu_src(x, 1 - i);
+      if (!nir_scalar_is_const(c) || !nir_scalar_is_alu(ext) ||
+          nir_scalar_alu_op(ext) != nir_op_extract_u16)
+         continue;
+      nir_scalar h = nir_scalar_chase_alu_src(ext, 1);
+      *src = nir_scalar_chase_alu_src(ext, 0);
+      if (!nir_scalar_is_const(h) || nir_scalar_as_uint(h) > 1 || src->def->bit_size != 32)
+         return false;
+      *half = nir_scalar_as_uint(h);
+      *factor = nir_scalar_as_uint(c);
+      return true;
+   }
+   return false;
+}
+
+static bool
+g2_cbuf_addr_instr(nir_builder *b, nir_alu_instr *alu, struct hash_table *ht, bool compact)
+{
    if (alu->def.bit_size != 32 || alu->def.num_components != 1)
       return false;
 
    uint32_t s, w, m, v;
    switch (alu->op) {
+   case nir_op_ishl: {
+      if (!compact || !g2_const_u32(alu, 1, &s) || !(s &= 31))
+         return false;
+      nir_scalar y = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]);
+      if (!nir_scalar_is_alu(y) || nir_scalar_alu_op(y) != nir_op_umin)
+         return false;
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar limit = nir_scalar_chase_alu_src(y, i);
+         nir_scalar shift = nir_scalar_chase_alu_src(y, 1 - i);
+         if (!nir_scalar_is_const(limit) || nir_scalar_as_uint(limit) > (UINT32_MAX >> s) ||
+             !nir_scalar_is_alu(shift) || nir_scalar_alu_op(shift) != nir_op_ushr)
+            continue;
+         nir_scalar rhs = nir_scalar_chase_alu_src(shift, 1);
+         nir_scalar x = nir_scalar_chase_alu_src(shift, 0);
+         if (!nir_scalar_is_const(rhs) || (nir_scalar_as_uint(rhs) & 31) != s ||
+             nir_def_num_lsb_zero(ht, x) < s)
+            continue;
+         b->cursor = nir_before_instr(&alu->instr);
+         nir_def *clamp = nir_imm_int(b, (uint32_t)nir_scalar_as_uint(limit) << s);
+         nir_def_replace(&alu->def, nir_umin(b, nir_channel(b, x.def, x.comp), clamp));
+         return true;
+      }
+      return false;
+   }
+   case nir_op_iadd: {
+      if (!compact)
+         return false;
+      nir_scalar src[2];
+      uint32_t half[2], factor[2], offset = 0;
+      for (unsigned i = 0; i < 2; i++) {
+         nir_scalar a = nir_get_scalar(alu->src[i].src.ssa, alu->src[i].swizzle[0]), base;
+         uint32_t k;
+         if (g2_iadd_const(a, &base, &k)) {
+            offset += k;
+            a = base;
+         }
+         if (!g2_u16_product(a, &src[i], &half[i], &factor[i]))
+            return false;
+      }
+      if (half[0] == half[1] || !nir_scalar_equal(src[0], src[1]))
+         return false;
+      const unsigned low = half[0] ? 1 : 0;
+      const uint32_t k = factor[low];
+      if (factor[1 - low] != (k << 16))
+         return false;
+      b->cursor = nir_before_instr(&alu->instr);
+      nir_def *mul = nir_imul_imm(b, nir_channel(b, src[0].def, src[0].comp), k);
+      nir_def_replace(&alu->def, offset ? nir_iadd_imm(b, mul, offset) : mul);
+      return true;
+   }
    case nir_op_ushr: {
       nir_scalar x = nir_get_scalar(alu->src[0].src.ssa, alu->src[0].swizzle[0]), base;
       uint32_t k;
@@ -1007,7 +1079,7 @@ g2_cbuf_candidate(nir_function_impl *impl)
 }
 
 static bool
-g2_opt_cbuf_addr(nir_shader *nir, bool selective)
+g2_opt_cbuf_addr(nir_shader *nir, bool selective, bool compact)
 {
    bool progress = false;
    nir_foreach_function_impl(impl, nir) {
@@ -1021,7 +1093,7 @@ g2_opt_cbuf_addr(nir_shader *nir, bool selective)
       nir_foreach_block(block, impl) {
          nir_foreach_instr_safe(instr, block) {
             if (instr->type == nir_instr_type_alu)
-               changed |= g2_cbuf_addr_instr(&b, nir_instr_as_alu(instr), &ht);
+               changed |= g2_cbuf_addr_instr(&b, nir_instr_as_alu(instr), &ht, compact);
          }
       }
       _mesa_hash_table_fini(&ht, NULL);
@@ -4003,11 +4075,11 @@ bifrost_compile_shader_nir(nir_shader *nir,
    /* PAN_G2_CBUF_ADDR: here rather than in bifrost_postprocess_nir() so that it runs after the
     * driver's UBO promotion and so that replay_nir, which starts from this point, sees it. */
    const unsigned cbuf_addr = arch >= 15 ? pan_g2_cbuf_addr() : 0;
-   const bool selective = cbuf_addr == 2;
+   const bool selective = cbuf_addr == 2 || cbuf_addr == 3;
    if (cbuf_addr && (!selective || (arch == 15 && nir->info.stage == MESA_SHADER_VERTEX &&
                                    !nir->info.internal))) {
       bool cb_progress = false;
-      NIR_PASS(cb_progress, nir, g2_opt_cbuf_addr, selective);
+      NIR_PASS(cb_progress, nir, g2_opt_cbuf_addr, selective, cbuf_addr == 3);
       if (cb_progress) {
          NIR_PASS(_, nir, nir_opt_constant_folding);
          NIR_PASS(_, nir, nir_opt_algebraic);
