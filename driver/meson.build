@@ -35,6 +35,16 @@ cc = meson.get_compiler('c')
 cpp = meson.get_compiler('cpp')
 fs = import('fs')
 
+g2_profile = meson.project_source_root() / 'android/pgo/driver.profdata'
+if not meson.is_subproject() and '-fprofile-use=' + g2_profile in get_option('c_args') + get_option('cpp_args')
+  g2_digest = run_command(
+    'python3', '-c',
+    'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())',
+    files('android/pgo/driver.profdata'), check : true,
+  ).stdout().strip()
+  add_global_arguments('-DPANVK_G2_PROFILE_' + g2_digest, language : ['c', 'cpp'], native : false)
+endif
+
 sizeof_pointer = cc.sizeof('void*').to_string()
 
 null_dep = dependency('', required : false)
