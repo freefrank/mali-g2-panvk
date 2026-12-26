@@ -1,0 +1,118 @@
+"""Run or read forward/reverse PanVK alpha-one sweeps on a single ABI."""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+from statistics import median
+import subprocess
+import time
+
+from measure import vkd3d_build
+
+
+ORDER = ("dx0", "dx1", "vk0", "vk1")
+
+
+def sweep(index):
+    for direction, order in enumerate((ORDER, ORDER[::-1])):
+        for key in order:
+            yield f"{index}-{direction}-{key}", key
+
+
+def parse(path, key):
+    lines = path.read_text().splitlines()
+    api = "d3d12" if key.startswith("dx") else "vulkan"
+    header = re.fullmatch(
+        rf"draw api={api} abi=([\w-]+) blend=(over|off) size=(\d+)x(\d+) "
+        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)", lines[0] if lines else "")
+    if not header or len(lines) < 5:
+        raise ValueError(f"invalid draw header in {path}")
+    abi, blend = header.groups()[:2]
+    width, height, layers, draws, count, warmup = map(int, header.groups()[2:])
+    adapter = re.fullmatch(r"adapter=([0-9a-f]{16}|[0-9a-f]{32})", lines[1])
+    verified = re.fullmatch(rf"verified pixels={width * height} hash=([0-9a-f]{{8}})", lines[2])
+    cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[3])
+    if (not adapter or not int(adapter[1], 16) or not verified or not cpu or
+            len(lines) != count + 4 or not min(width, height, layers, draws, count, warmup)):
+        raise ValueError(f"missing identity, pixels or measurements in {path}")
+    rows = []
+    for i, line in enumerate(lines[4:]):
+        match = re.fullmatch(rf"ns {i} (\d+) (\d+) (\d+) (\d+)", line)
+        if not match:
+            raise ValueError(f"invalid timing row {i} in {path}")
+        record, submit, wait, gpu = map(int, match.groups())
+        rows.append((record + submit, wait, gpu, record + submit + wait))
+    elapsed = int(cpu[3])
+    if min(row[3] for row in rows) == 0 or sum(row[3] for row in rows) > elapsed:
+        raise ValueError(f"invalid elapsed interval in {path}")
+    identity = dict(abi=abi, adapter=adapter[1], hash=verified[1], blend=blend,
+                    width=width, height=height, layers=layers, draws=draws,
+                    samples=count, warmup=warmup)
+    stats = dict(elapsed_mean=elapsed / count / 1000)
+    for name, values in zip(("record_submit", "wait", "gpu", "batch"), zip(*rows)):
+        stats[name] = None if name == "gpu" and not min(values) else median(values) / 1000
+    return identity, stats
+
+
+def report(folder, index, require_vkd3d):
+    identity = build = None
+    runs = {key: [] for key in ORDER}
+    for stem, key in sweep(index):
+        case, stats = parse(folder / (stem + ".txt"), key)
+        if identity is not None and identity != case:
+            raise ValueError(f"mismatched ABI, device, workload or output in {stem}")
+        identity = case
+        if require_vkd3d and key.startswith("dx"):
+            version = vkd3d_build(folder / (stem + ".log"))
+            if build is not None and version != build:
+                raise ValueError("vkd3d-proton changed within the sweep")
+            build = version
+        runs[key].append(stats)
+    results = {}
+    for key, pair in runs.items():
+        results[key] = {name: [round(row[name], 3) if row[name] is not None else None
+                               for row in pair] for name in pair[0]}
+    return dict(**identity, vkd3d_proton=build, units="us per batch", runs=results)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("target", choices=("wine", "linux-arm64", "linux-host", "read"))
+    p.add_argument("out", type=Path)
+    p.add_argument("--bin", type=Path, default=Path(__file__).parent)
+    p.add_argument("--prefix", default="", help="loader and arguments, shared by both APIs")
+    p.add_argument("--index", type=int, default=0, help="case number when reading saved output")
+    p.add_argument("--require-vkd3d", action="store_true")
+    p.add_argument("--draw", nargs=6, metavar=("BLEND", "W", "H", "LAYERS", "DRAWS", "SAMPLES"))
+    args = p.parse_args()
+    if args.target == "read":
+        if args.draw or args.index < 0:
+            p.error("read expects a nonnegative case index and no --draw")
+    else:
+        if not args.draw or args.index:
+            p.error("new sweeps need --draw and use case index 0")
+        suffix = {"wine": ".exe", "linux-arm64": "-arm64", "linux-host": "-host"}[args.target]
+        args.out.mkdir()
+        with (args.out / "times").open("x") as times:
+            for stem, key in sweep(0):
+                env = dict(os.environ, PANVK_G2_ALPHA_ONE=key[-1], VKD3D_DEBUG="info",
+                           MESA_SHADER_CACHE_DISABLE="1", VKD3D_SHADER_CACHE_PATH="0")
+                exe = args.bin.resolve() / ("draw_" + key[:2] + suffix)
+                command = [*shlex.split(args.prefix), str(exe), *args.draw]
+                with (args.out / (stem + ".txt")).open("xb") as stdout, \
+                     (args.out / (stem + ".log")).open("xb") as stderr:
+                    start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+                    subprocess.run(command, env=env, stdout=stdout, stderr=stderr,
+                                   timeout=120, check=True)
+                    end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
+                print(stem, start, end, file=times, flush=True)
+    result = report(args.out, args.index, args.require_vkd3d)
+    if args.target != "read" and result["abi"] != args.target:
+        raise ValueError("unexpected client ABI")
+    print(json.dumps(result, indent=2))
+
+
+if __name__ == "__main__":
+    main()

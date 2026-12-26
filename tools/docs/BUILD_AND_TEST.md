@@ -136,7 +136,7 @@ python3 tools/analysis/blit_pairs.py blit-run 0 1 >blit-run/result.json
 
 ### DX12 和 Vulkan 对照
 
-[基准](../translation/measure.py) 只测离屏计算和 UAV 同步。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
+[measure.py](../translation/measure.py) 用于离屏计算和 UAV 同步。离屏图形对照单独运行下方 §189 的绘制程序。依次在仓库根目录用 WSL、Windows x64 开发人员命令提示符和 WSL 执行以下三行，共用输出目录。需要 glslangValidator、Windows SDK 的 fxc、MSVC 和已构建的 ARM64 vkd3d-proton。按实际路径设置 [build.sh](../translation/build.sh) 的 `VKD3D_SOURCE`、`VKD3D_BUILD`、`SYSROOT` 和 `VK_LIB_DIR`。
 
 ```text
 bash tools/translation/build.sh tools/work/tg/dx453 headers
@@ -144,7 +144,7 @@ tools\translation\windows.cmd tools\work\tg\dx453
 bash tools/translation/build.sh tools/work/tg/dx453 arm64
 ```
 
-推荐 `quick462.zip`，与 `quick458.zip` 相比更新了四个基准程序和 `measure.py`，`tablet.sh` 和库不变。`quick447.zip` 只支持基础负载。将 `vk-arm64`、`dx-arm64`、`vk.exe`、`dx.exe`、`libvkd3d-proton-d3d12.so`、`libvkd3d-proton-d3d12core.so`、`measure.py` 和 [tablet.sh](../translation/tablet.sh) 放在包根目录，`vkd3d-proton/` 保留许可和版本信息，经 Resilio 的 `drv/` 传输。以普通 DroidDeck 用户解压到可执行、可写的目录，从该目录运行。两个 ARM64 程序要有执行权限。`DRIVER` 指向当前 Linux 驱动库的绝对路径，每次运行用新结果目录。
+复现历史计算对照用 `quick462.zip`，与 `quick458.zip` 相比更新了四个基准程序和 `measure.py`，`tablet.sh` 和库不变。`quick447.zip` 只支持基础负载。将 `vk-arm64`、`dx-arm64`、`vk.exe`、`dx.exe`、`libvkd3d-proton-d3d12.so`、`libvkd3d-proton-d3d12core.so`、`measure.py` 和 [tablet.sh](../translation/tablet.sh) 放在包根目录，`vkd3d-proton/` 保留许可和版本信息，经 Resilio 的 `drv/` 传输。以普通 DroidDeck 用户解压到可执行、可写的目录，从该目录运行。两个 ARM64 程序要有执行权限。`DRIVER` 指向当前 Linux 驱动库的绝对路径，每次运行用新结果目录。
 
 ```sh
 SAMPLES=7 sh tablet.sh "$DRIVER" result-arm64
@@ -200,6 +200,55 @@ python3 win/measure.py read wineab --require-vkd3d
 ```
 
 `droiddeck-proton-run` 只做初始化。保留两份结果目录后退出专用会话，停止临时 Xvfb，清理本次临时资源。
+
+**离屏绘制对照（2.72 §189）。** 按本节开头的三条命令重建，将 `draw_vk.exe`、`draw_dx.exe`、`draw_vk-arm64` 和 `draw_dx-arm64` 放入临时目录的 `win/`，保留上面的 vkd3d-proton 库和初始化前缀用的 `vk.exe`。以 DroidDeck 应用 UID（本机 10328）运行，ARM64 文件需可执行。§189 沿用 §64 的临时 Xvfb 和独立前缀流程，改用 DroidDeck-Proton 11-19.10，使用新的临时路径、显示号和前缀，保留游戏配置。不要沿用历史的 `PAN_G2_GCM_VN=4`。
+
+分别在应用侧（`abi=arm`，`FS` 指向 linuxfs）和已初始化的来宾会话（`abi=wine`）进入临时目录。将 `ICD` 设为该侧可读的清单绝对路径，两个清单指向同一份 Linux 驱动。每个用例固定负载，按 DX12 关、开，Vulkan 关、开的顺序启动独立进程，再反序运行。只切换 `PANVK_G2_ALPHA_ONE`，首次小图校验单独跑一轮。
+
+```sh
+set -e
+unset PAN_G2_GCM_VN
+export VK_DRIVER_FILES="$ICD" VK_ICD_FILENAMES="$ICD" PAN_G2_LATENCY=234881120
+export MESA_SHADER_CACHE_DISABLE=1 VKD3D_DEBUG=info VKD3D_SHADER_CACHE_PATH=0 PANVK_G2_DIAGNOSTICS=0
+if [ "$abi" = arm ]; then
+  L="$FS/usr/lib/aarch64-linux-gnu"
+  export VK_LOADER_LAYERS_DISABLE='~all~' TMPDIR="$PWD" HOME="$PWD"
+fi
+mkdir "$abi"
+run_draw_case() (
+  name=$1; shift
+  mkdir "$abi/$name"
+  order="dx0 dx1 vk0 vk1"
+  if [ "$name" != check ]; then order="$order vk1 vk0 dx1 dx0"; fi
+  i=0
+  for key in $order; do
+    api=${key%?}; export PANVK_G2_ALPHA_ONE=${key#??}
+    out="$abi/$name/0-$((i / 4))-$key"
+    if [ "$name" = check ]; then
+      export PANVK_G2_DIAGNOSTICS=1 PANVK_G2_TRACE_FILE="$PWD/$out.trace"
+      : > "$PANVK_G2_TRACE_FILE"
+    fi
+    if [ "$abi" = wine ]; then
+      ./proton11/proton runinprefix "$PWD/win/draw_$api.exe" "$@" >"$out.txt" 2>"$out.log"
+    else
+      "$L/ld-linux-aarch64.so.1" --library-path "$PWD/win:$L" "$PWD/win/draw_$api-arm64" "$@" >"$out.txt" 2>"$out.log"
+    fi
+    i=$((i + 1))
+  done
+)
+run_draw_case check over 69 35 3 2 5
+run_draw_case layers over 1280 720 6 1 181
+run_draw_case draws over 64 64 1 256 181
+run_draw_case control off 1280 720 6 1 181
+```
+
+将 [draw_measure.py](../translation/draw_measure.py) 和 [measure.py](../translation/measure.py) 放在一起，可在平板上直接复算完整的正反序用例。例 `python3 -B draw_measure.py read wine/layers --require-vkd3d`。每个指标依次列出正序、反序的微秒值。`elapsed_mean` 是整轮墙钟除以批数，其他指标取逐批中位数。小图只有正序，单独核对日志。
+
+也可以让脚本直接启动两轮测试。沿用上面的环境和空闲的输出路径，在来宾中运行 `python3 -B draw_measure.py wine wine-auto --bin win --prefix "$PWD/proton11/proton runinprefix" --draw over 1280 720 6 1 181 --require-vkd3d`。应用侧把目标换成 `linux-arm64`，用 linuxfs 的 Python，前缀换成 `"$L/ld-linux-aarch64.so.1 --library-path $PWD/win:$L"`。仅在测试程序结束且校验通过后读取输出。
+
+[参数](../translation/draw.h)依次为混合模式、宽、高、每次绘制的全屏三角形层数、每批绘制次数和测量批数。每批清空一个 RGBA8 目标，片元 alpha 恒为 1。`over` 用预乘混合，`off` 关闭混合作阴性对照。固定预热 3 批，每次只允许一批在途，不支持 `--inflight`。整轮计时后回读一次，逐像素核对 RGBA 为 `(x & 255, y & 255, layers, 255)`。核对同一负载的 `verified pixels=… hash=…`、同一环境的 `adapter` 和 DX12 日志中的 vkd3d-proton 构建。只在小图校验的 `.trace` 中查 `alpha_one rt=`，正式计时关闭诊断。
+
+标准输出的 `ns 序号 录制 提交 等待 GPU` 每批一行，序号从 0 开始。另有整轮进程 CPU 核时 `process_ns`、调用线程核时 `caller_ns` 和墙钟 `elapsed_ns`，时间均为纳秒。GPU 时间与 CPU 计时可能重叠，进程核时不含外部服务。离屏结果不含呈现，不能直接换算游戏帧率或把两条路径的全部差值归给转译层。
 
 **拆分 DX12 提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
 
