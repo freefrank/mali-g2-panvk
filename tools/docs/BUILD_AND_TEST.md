@@ -549,6 +549,15 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    [csbench_window.py](../analysis/csbench_window.py) 要求两组成功编译的样本名和源码标记一致。用基线机器码的 32 位哈希和字节数匹配单进程窗口中的 `pprofcs`。先看有效派发数 `dispatches`、有候选的 `matched` 和单一候选的 `unique`。只有单一候选才列出前后统计。候选唯一只限于这批样本。基线跨度之和 `baseline_span_sum_ms` 含作业重叠和等待，不能推算新版帧率。
 
+   **复核一维缓冲区任务划分（2.72 §185–187）。** 在 Linux 或 WSL 按 [fakekbase](../fakekbase/run.sh) 配置 QEMU、SYSROOT 和 CLANG。`CORPUS/spv/` 放原始 SPIR-V，`CORPUS/197/` 和 `CORPUS/453/` 分别放上述格式的 shaderdb 日志（`*.txt`）。`--push` 第一档的 `PAN_G2_BDA_PUSH` 必须匹配旧日志。脚本固定 `CSB_ROBUST=1`，只录制，不提交。
+
+   ```sh
+   python3 -B tools/analysis/check_dispatch_tasks.py events.log.gz "$CORPUS" "$LIB" "$CSBENCH" \
+     --push 197 453 >tasks.json
+   ```
+
+   [脚本](../analysis/check_dispatch_tasks.py) 按 MC16 筛选直接派发，要求工作组 64×1×1、网格 X ≥128 且 Y、Z 为 1、TLS 和 WLS 均为零。用同哈希、工作组和网格的直接 `pprofcs` 记录确定机器码字节数，再按哈希和字节数唯一匹配首档 shaderdb。逐档核对源码标记，以 `PANVK_G2_TASK_THREADS=2/3` 重录，检查每任务工作组数是否从 1 变为 2。缺失或歧义计入 `unmatched`。`changed_pct_of_direct_lower_bound` 以全部 CPU 直接派发记录为分母，仅表示已确认命中比例的下限，不外推到未知项、间接派发或 GPU 耗时。
+
 4. **只录制计算派发，核对图像依赖（2.72 §45）。** 沿用上一步的路径，使用支持 `CSB_RECORD_ONLY=1` 的 `vulkan_csbench`。该模式优先于 `CSB_R=0`，每个着色器录制 `CSB_N+1` 次派发，不提交、不计时。同一绑定的定长数组元素共用一份资源。下例手动开启 `VT_TRACK` 位 14，预先创建独立日志，检查 `cdep` 的读写范围。
 
    ```sh
@@ -763,6 +772,8 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
   **按用例汇总配对变化（2.72 §115）**。平板运行 `python3 fsrun_summary.py out.log perf.bin --paired-baseline old --paired-metrics >brief.json`，可加 `--window-totals`。将 `old` 换成日志中的基线名。工具按用例合并 `case@N` 各组保留的配对，要求实验档、帧数、pass 数和输出哈希一致。`paired_metrics[].metrics` 对 `submit_us` 和各具名计数分别剔除基线为零的对，报告有效对数 `pairs`、下降对数 `lower`、逐对百分比变化的中位数 `median_pct` 及按先测版本分组的中位数 `by_first`。
 
   2.72 §142 起另报外存写入量及停顿、LSC 读写、DVS 和 varying 计数。图形回放加 `--graphics --paired-metrics` 及 `--paired-baseline old`，可看 `position_wait_per_warp`（位置等待 / 位置 warp）和 `tiler_cycles_per_triangle`（分块活跃周期 / 三角形）。任一侧分母为零时跳过该对的相应比值。
+
+  计算回放用 `--paired-baseline old --paired-metrics`，不加 `--graphics`。§185 新增 `tasks_per_job`（`ITER_COMP_TASK_COMPLETED / ITER_COMP_JOB_COMPLETED`）和 `compute_cycles_per_warp`（`ITER_COMP_ACTIVE / COMPUTE_WARPS`）。每侧先按窗口总量求比值，再计算配对变化。任一侧分母为零或基线比值为零时跳过该指标。
 
   计算回放另报双方 `ITER_FRAG_ACTIVE=0` 的 `no_fragment_pairs`。仅当部分配对符合时，才另列 `no_fragment_metrics`。全部符合直接看 `metrics`，零对则缺少无片元对照。`--graphics` 不做该筛选。计算测试前可在静态页面先测空闲活动，无片元活动和下述频率匹配两项分别统计，不自动取交集。
 
@@ -1016,7 +1027,7 @@ done
 
 每轮用同一份 SPIR-V 和同一个管线缓存创建四条管线，先用普通 `flags`，再用 `flags2`，各自交替关闭和开启 `DISPATCH_BASE`。`--base-first` 反转开关顺序。严格序列让间接派发紧跟 `vkCmdDispatchBase`，逐字核对工作组 ID、全局线程 ID 和工作组数，成功时输出 `DISPATCH_BASE_PASS`。
 
-另加 `--direct-before-indirect` 会在间接派发前插入普通直接派发，仅用于诊断。llvmpipe 26.0.8 在严格序列中可能读到上次的非零基址，不能用诊断序列替代严格检查。MC16 上 197、453 两档、两种管线顺序和两种间接派发前序均通过，常驻驱动未换。
+另加 `--direct-before-indirect` 会在间接派发前插入普通直接派发，仅用于诊断。llvmpipe 26.0.8 在严格序列中可能读到上次的非零基址，不能用诊断序列替代严格检查。MC16 上 197、453 两档、两种管线顺序和两种间接派发前序均通过，§187 复核后位 8 仍默认关闭，常驻驱动未换。
 
 **字节字段打包与中心插值（2.72 §171–172）。** 上述 `check_dispatch.py` 分别关闭和开启位 26，运行 [19 项 BIR 正反例](../analysis/check_center_varying.c)，检查位置更新和最终等待，成功时两次输出 `v15 center varying waits passed`。在空目录生成[合成顶点](../fixtures/fsrun_fields.vert)和[片元程序](../fixtures/fsrun_fields.frag)，并为[草地](../fixtures/fsrun_grass.py)和[地面](../fixtures/fsrun_floor.py)准备全屏顶点和合成资源。后两组需另从本地捕获复制原始片元模块。
 
