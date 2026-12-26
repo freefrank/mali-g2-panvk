@@ -7,6 +7,9 @@ from unittest.mock import patch
 
 from draw_measure import main, report, sweep
 
+DIAG = ("draw_wait sample=0 execute_ns=100 signal_ns=100 wait_ns=300\n"
+        "draw_wait sample=1 execute_ns=260 signal_ns=40 wait_ns=500\n")
+
 
 class DrawSweep(unittest.TestCase):
     def setUp(self):
@@ -51,10 +54,13 @@ class DrawSweep(unittest.TestCase):
                     report(self.folder, 0, True)
 
     def test_no_timestamps_cli(self):
-        def client(command, *, stdout, **kwargs):
+        def client(command, *, stdout, env, **kwargs):
             self.assertEqual(command[1:], ["over", "69", "35", "3", "2", "2", "--no-timestamps"])
             key = Path(stdout.name).stem.split("-")[-1]
             self.assertEqual(Path(command[0]).name, "draw_" + key[:2] + ".exe")
+            self.assertEqual(env["PANVK_G2_ALPHA_ONE"], key[-1])
+            self.assertEqual(env["PANVK_G2_BATCH_SPLIT"], "0")
+            self.assertEqual(env["DX_BENCH_WAIT_DIAG"], "0")
             data = (self.folder / Path(stdout.name).name).read_text()
             stdout.write(data.replace("warmup=3", "warmup=3 timestamps=0")
                          .replace("300 200\n", "300 0\n").encode())
@@ -69,6 +75,56 @@ class DrawSweep(unittest.TestCase):
         with patch("sys.argv", ["draw_measure", "read", str(self.folder), "--no-timestamps"]):
             with self.assertRaisesRegex(ValueError, "timestamp mode"):
                 main()
+
+    def test_batch_split_cli(self):
+        def client(command, *, stdout, stderr, env, **kwargs):
+            path = Path(stdout.name)
+            self.assertEqual(env["PANVK_G2_ALPHA_ONE"], "1")
+            self.assertEqual(env["PANVK_G2_BATCH_SPLIT"], path.stem[-1])
+            self.assertEqual(env["DX_BENCH_WAIT_DIAG"], "1")
+            stdout.write((self.folder / path.name).read_bytes())
+            if "dx" in path.stem:
+                stderr.write(DIAG.encode())
+
+        out = self.folder / "split"
+        args = ["draw_measure", "wine", str(out), "--draw", "over", "69", "35", "3", "2", "2",
+                "--batch-split", "--wait-diag"]
+        with patch("sys.argv", args), patch("sys.stdout", new_callable=io.StringIO) as output, \
+             patch("draw_measure.time"), patch("draw_measure.subprocess.run", side_effect=client):
+            main()
+            result = json.loads(output.getvalue())
+        self.assertEqual(result["sweep"], "PANVK_G2_BATCH_SPLIT")
+        self.assertEqual(result["alpha_one"], 1)
+        self.assertTrue(result["wait_diag"])
+        self.assertEqual(result["runs"]["dx1"]["execute"], [0.18, 0.18])
+        self.assertEqual(result["runs"]["dx0"]["signal"], [0.07, 0.07])
+        self.assertNotIn("execute", result["runs"]["vk0"])
+        self.assertEqual(report(out, 0, False), result)
+        (out / "draw_mode.json").write_text('{"batch_split":false,"wait_diag":false}')
+        for flag in ("batch_split", "wait_diag"):
+            with self.assertRaisesRegex(ValueError, "requested sweep mode"):
+                report(out, 0, False, **{flag: True})
+        (out / "draw_mode.json").write_text('{"batch_split":1,"wait_diag":false}')
+        with self.assertRaisesRegex(ValueError, "invalid sweep mode"):
+            report(out, 0, False)
+
+    def test_legacy_wait_logs(self):
+        for path in self.folder.glob("*.log"):
+            path.write_text(path.read_text() + DIAG)
+        with patch("sys.argv", ["draw_measure", "read", str(self.folder), "--batch-split",
+                                "--wait-diag", "--require-vkd3d"]), \
+             patch("sys.stdout", new_callable=io.StringIO) as output:
+            main()
+            result = json.loads(output.getvalue())
+            self.assertEqual(result["runs"]["dx0"]["wait"], [0.4, 0.4])
+            self.assertEqual(result["runs"]["dx1"]["signal"], [0.07, 0.07])
+        for bad in ("", DIAG + DIAG, DIAG.replace("sample=1", "sample=0"),
+                    DIAG.replace("execute_ns=260", "execute_ns=261"),
+                    DIAG.replace("wait_ns=300", "wait_ns=301"), DIAG.replace("40 ", "-40 ")):
+            with self.subTest(bad=bad):
+                (self.folder / "0-1-dx0.log").write_text(bad)
+                with self.assertRaisesRegex(ValueError, "draw_wait"):
+                    report(self.folder, 0, False, wait_diag=True)
 
     def test_bad_pair(self):
         for old, new in [("hash=408e46ce", "hash=00000000"), ("pixels=2415", "pixels=2414"),

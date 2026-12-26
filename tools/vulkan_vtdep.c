@@ -416,6 +416,17 @@ main(int argc, char **argv)
    const uint32_t frames = argc > 2 ? strtoul(argv[2], NULL, 10) : 10;
    const uint32_t iters = argc > 3 ? strtoul(argv[3], NULL, 10) : 20000;
    const uint32_t many = argc > 4 ? strtoul(argv[4], NULL, 10) : 0;
+   const char *limit_env = getenv("VTDEP_MAX_CBS");
+   uint32_t max_cbs = CMDS;
+   if (limit_env) {
+      char *end;
+      unsigned long limit = strtoul(limit_env, &end, 10);
+      if (!limit || limit > CMDS || *end) {
+         fprintf(stderr, "VTDEP_MAX_CBS must be in 1..%u\n", (unsigned)CMDS);
+         return 2;
+      }
+      max_cbs = limit;
+   }
    const char *push_env = getenv("VTDEP_PUSH");
    const int push = push_env && atoi(push_env);
    const char *event_env = getenv("VTDEP_EVENT");
@@ -661,7 +672,7 @@ main(int argc, char **argv)
    vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_ALL, 0, 24, &pc); } while (0)
    /* A new command buffer takes over. */
 #define OPEN(i) do { cmd = cmds[i]; CHECK(vkBeginCommandBuffer(cmd, &begin)); BIND(); } while (0)
-#define CUT() do { if (cur + 1 < CMDS) { CHECK(vkEndCommandBuffer(cmd)); OPEN(++cur); } } while (0)
+#define CUT() do { if (cur + 1 < max_cbs) { CHECK(vkEndCommandBuffer(cmd)); OPEN(++cur); } } while (0)
 
    /* Cases: writer * R_COUNT + reader, then war, chain, via, through, the three writers of an image, then dvs
     * with a uniform buffer and with a vertex buffer, then those of mrg. */

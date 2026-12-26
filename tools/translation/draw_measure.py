@@ -1,4 +1,4 @@
-"""Run or read forward/reverse PanVK alpha-one sweeps on a single ABI."""
+"""Run or read forward/reverse PanVK alpha-one or batch-split sweeps on a single ABI."""
 import argparse
 import json
 import os
@@ -21,7 +21,7 @@ def sweep(index):
             yield f"{index}-{direction}-{key}", key
 
 
-def parse(path, key):
+def parse(path, key, wait_diag=False):
     lines = path.read_text().splitlines()
     api = "d3d12" if key.startswith("dx") else "vulkan"
     header = re.fullmatch(
@@ -40,6 +40,13 @@ def parse(path, key):
             len(lines) != count + 4 or not min(width, height, layers, draws, count, warmup)):
         raise ValueError(f"missing identity, pixels or measurements in {path}")
     rows = []
+    diagnostics = []
+    if wait_diag and api == "d3d12":
+        log = path.with_suffix(".log").read_text(errors="replace")
+        diagnostics = [line for line in log.splitlines() if line.startswith("draw_wait")]
+        if len(diagnostics) != count:
+            raise ValueError(f"missing or extra draw_wait rows for {path}")
+    execute, signal = [], []
     for i, line in enumerate(lines[4:]):
         match = re.fullmatch(rf"ns {i} (\d+) (\d+) (\d+) (\d+)", line)
         if not match:
@@ -47,6 +54,13 @@ def parse(path, key):
         record, submit, wait, gpu = map(int, match.groups())
         if no_timestamps and gpu:
             raise ValueError(f"nonzero GPU time with timestamps disabled in {path} row {i}")
+        if diagnostics:
+            diag = re.fullmatch(rf"draw_wait sample={i} execute_ns=(\d+) signal_ns=(\d+) wait_ns=(\d+)",
+                                diagnostics[i])
+            if not diag or int(diag[1]) + int(diag[2]) != submit or int(diag[3]) != wait:
+                raise ValueError(f"invalid draw_wait row {i} for {path}")
+            execute.append(int(diag[1]))
+            signal.append(int(diag[2]))
         rows.append((record + submit, wait, gpu, record + submit + wait))
     elapsed = int(cpu[3])
     if min(row[3] for row in rows) == 0 or sum(row[3] for row in rows) > elapsed:
@@ -59,14 +73,26 @@ def parse(path, key):
     stats = dict(elapsed_mean=elapsed / count / 1000)
     for name, values in zip(("record_submit", "wait", "gpu", "batch"), zip(*rows)):
         stats[name] = None if name == "gpu" and not min(values) else median(values) / 1000
+    if diagnostics:
+        stats.update(execute=median(execute) / 1000, signal=median(signal) / 1000)
     return identity, stats
 
 
-def report(folder, index, require_vkd3d):
+def report(folder, index, require_vkd3d, batch_split=False, wait_diag=False):
+    # Before draw_mode.json, both sweeps used the same file names.
+    mode = folder / "draw_mode.json"
+    if mode.exists():
+        saved = json.loads(mode.read_text())
+        if (not isinstance(saved, dict) or saved.keys() != {"batch_split", "wait_diag"} or
+                not all(isinstance(v, bool) for v in saved.values())):
+            raise ValueError(f"invalid sweep mode in {mode}")
+        if (batch_split and not saved["batch_split"]) or (wait_diag and not saved["wait_diag"]):
+            raise ValueError(f"requested sweep mode differs from {mode}")
+        batch_split, wait_diag = saved["batch_split"], saved["wait_diag"]
     identity = build = None
     runs = {key: [] for key in ORDER}
     for stem, key in sweep(index):
-        case, stats = parse(folder / (stem + ".txt"), key)
+        case, stats = parse(folder / (stem + ".txt"), key, wait_diag)
         if identity is not None and identity != case:
             raise ValueError(f"mismatched ABI, device, workload, timestamps or output in {stem}")
         identity = case
@@ -80,6 +106,10 @@ def report(folder, index, require_vkd3d):
     for key, pair in runs.items():
         results[key] = {name: [round(row[name], 3) if row[name] is not None else None
                                for row in pair] for name in pair[0]}
+    if batch_split:
+        identity.update(sweep="PANVK_G2_BATCH_SPLIT", alpha_one=1)
+    if wait_diag:
+        identity["wait_diag"] = True
     return dict(**identity, vkd3d_proton=build, units="us per batch", runs=results)
 
 
@@ -91,6 +121,10 @@ def main():
     p.add_argument("--prefix", default="", help="loader and arguments, shared by both APIs")
     p.add_argument("--index", type=int, default=0, help="case number when reading saved output")
     p.add_argument("--require-vkd3d", action="store_true")
+    p.add_argument("--batch-split", action="store_true",
+                   help="vary PANVK_G2_BATCH_SPLIT with alpha-one enabled, or label old logs this way")
+    p.add_argument("--wait-diag", action="store_true",
+                   help="enable and validate D3D12 execute, signal and wait timings")
     p.add_argument("--no-timestamps", action="store_true",
                    help="disable GPU timestamps on both clients, or require this mode when reading")
     p.add_argument("--draw", nargs=6, metavar=("BLEND", "W", "H", "LAYERS", "DRAWS", "SAMPLES"))
@@ -103,9 +137,13 @@ def main():
             p.error("new sweeps need --draw and use case index 0")
         suffix = {"wine": ".exe", "linux-arm64": "-arm64", "linux-host": "-host"}[args.target]
         args.out.mkdir()
+        (args.out / "draw_mode.json").write_text(json.dumps(
+            dict(batch_split=args.batch_split, wait_diag=args.wait_diag)) + "\n")
         with (args.out / "times").open("x") as times:
             for stem, key in sweep(0):
-                env = dict(os.environ, PANVK_G2_ALPHA_ONE=key[-1], VKD3D_DEBUG="info",
+                env = dict(os.environ, PANVK_G2_ALPHA_ONE="1" if args.batch_split else key[-1],
+                           PANVK_G2_BATCH_SPLIT=key[-1] if args.batch_split else "0",
+                           DX_BENCH_WAIT_DIAG="1" if args.wait_diag else "0", VKD3D_DEBUG="info",
                            MESA_SHADER_CACHE_DISABLE="1", VKD3D_SHADER_CACHE_PATH="0")
                 exe = args.bin.resolve() / ("draw_" + key[:2] + suffix)
                 command = [*shlex.split(args.prefix), str(exe), *args.draw]
@@ -118,7 +156,7 @@ def main():
                                    timeout=120, check=True)
                     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                 print(stem, start, end, file=times, flush=True)
-    result = report(args.out, args.index, args.require_vkd3d)
+    result = report(args.out, args.index, args.require_vkd3d, args.batch_split, args.wait_diag)
     if args.target != "read":
         workload = [result[k] for k in ("width", "height", "layers", "draws", "samples")]
         if (result["abi"] != args.target or result["blend"] != args.draw[0] or
