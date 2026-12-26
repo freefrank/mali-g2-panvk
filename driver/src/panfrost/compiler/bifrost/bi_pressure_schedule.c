@@ -77,6 +77,7 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
    struct sched_node **last_write =
       calloc(ctx->ssa_alloc, sizeof(struct sched_node *));
    struct sched_node *coverage = NULL;
+   struct sched_node *last_blend = NULL;
    struct sched_node *preload = NULL;
 
    /* Last memory load, to serialize stores against */
@@ -170,6 +171,21 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
          break;
 
       case BIFROST_MESSAGE_BLEND:
+         /* MRT colours are distinct SSA values but RA precolours each
+          * staging copy to the same registers. Keep its definition after
+          * the previous BLEND without serializing the colour computation.
+          */
+         if (ctx->arch == 15 && I->op == BI_OPCODE_BLEND) {
+            if (last_blend) {
+               bi_foreach_ssa_src(I, s) {
+                  struct sched_node *def = last_write[I->src[s].value];
+                  if (bi_is_staging_src(I, s) && def && def->index > last_blend->index)
+                     add_dep(def, last_blend);
+               }
+            }
+            last_blend = node;
+         }
+         FALLTHROUGH;
       case BIFROST_MESSAGE_Z_STENCIL:
       case BIFROST_MESSAGE_TILE:
          add_dep(node, coverage);
