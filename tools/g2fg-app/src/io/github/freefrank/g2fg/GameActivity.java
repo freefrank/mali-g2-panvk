@@ -61,6 +61,7 @@ public class GameActivity extends Page {
     }
 
     private void options() {
+        Status last = all ? null : new Status(pkg);
         section("流畅度");
         LinearLayout c = card();
         option(c, Store.MODE);
@@ -70,16 +71,15 @@ public class GameActivity extends Page {
         option(c, Store.LIMIT);
         if (mode == Store.LSFG && !Store.dll().isFile())
             notice("还缺 Lossless.dll", "没有它时会改用驱动补帧。", "导入", this::pickDll);
-        else if (mode == Store.LSFG && !all) {
-            Status last = new Status(pkg);
-            if (last.driver != null && !last.lsfg)
-                notice("上次运行的驱动不带 LSFG", "这时会改用驱动补帧。", null, null);
-        }
+        else if (mode == Store.LSFG && last != null && last.driver != null && !last.lsfg)
+            notice("上次运行的驱动不带 LSFG", "这时会改用驱动补帧。", null, null);
 
         section("画质与性能");
         c = card();
         option(c, Store.EARLY_ZS);
         option(c, Store.ANISO);
+        if (last != null && last.driver != null && last.earlyZs == null)
+            notice("上次运行的驱动不支持提前深度测试", "这一项要换成更新的驱动才会生效。", null, null);
 
         section("帧率显示");
         c = card();
@@ -115,10 +115,10 @@ public class GameActivity extends Page {
         set(o.key, value);
     }
 
-    /* The user came for LSFG: choose it now that it can work. */
+    /* The user came for LSFG: choose it now that it can work, unless it is the one in use already. */
     @Override
     void dllImported() {
-        set(Store.MODE.key, Store.LSFG);
+        if (Store.effective(pkg, Store.MODE) != Store.LSFG) set(Store.MODE.key, Store.LSFG);
     }
 
     private void set(String key, Integer value) {
