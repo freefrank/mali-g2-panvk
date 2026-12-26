@@ -17,9 +17,18 @@ configure() {
         -Dnlohmann_json_DIR="$src/external/nlohmann-json/share/cmake/nlohmann_json" "$@"
 }
 case "${1:-layer}" in
-    layer)
+    layer|replay)
         export PKG_CONFIG_SYSROOT_DIR=/root/mali-g2-project/driver/build-linux-sysroot
         export PKG_CONFIG_LIBDIR="$PKG_CONFIG_SYSROOT_DIR/usr/lib/aarch64-linux-gnu/pkgconfig:$PKG_CONFIG_SYSROOT_DIR/usr/share/pkgconfig"
+        if [ "${1:-layer}" = replay ]; then
+            configure -B "$root/build-replay" -DCMAKE_TOOLCHAIN_FILE="$here/aarch64-linux.cmake" \
+                -DZLIB_USE_STATIC_LIBS=TRUE -DBUILD_WSI_XCB_SUPPORT=OFF -DBUILD_WSI_XLIB_SUPPORT=OFF \
+                -DBUILD_WSI_WAYLAND_SUPPORT=OFF -DBUILD_WSI_DISPLAY_SUPPORT=OFF -DHEADLESS=ON
+            cmake --build "$root/build-replay" --target gfxrecon-replay
+            cmake --install "$root/build-replay/tools/replay" --strip --prefix "$root/build-replay/stage"
+            sha256sum "$root/build-replay/stage/bin/gfxrecon-replay"
+            exit 0
+        fi
         configure -B "$root/build" -DCMAKE_TOOLCHAIN_FILE="$here/aarch64-linux.cmake" -DZLIB_USE_STATIC_LIBS=TRUE
         cmake --build "$root/build" --target VkLayer_gfxreconstruct VkLayer_gfxreconstruct_json
         sha256sum "$root/build/layer/libVkLayer_gfxreconstruct.so" "$root/build/layer/VkLayer_gfxreconstruct.json"
@@ -31,5 +40,5 @@ case "${1:-layer}" in
         cmake --build "$root/build-host" --target gfxrecon-info gfxrecon-convert gfxrecon-replay
         "$root/build-host/tools/info/gfxrecon-info" --version
         ;;
-    *) echo "Usage: $0 [layer|host]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [layer|replay|host]" >&2; exit 2 ;;
 esac
