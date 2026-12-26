@@ -121,6 +121,8 @@ va_count_instr_stats(bi_instr *I, struct va_stats *stats, unsigned arch)
       return;
 
    case VA_UNIT_T:
+      if (I->op == BI_OPCODE_TEX_SINGLE && I->g2_var_tex)
+         stats->v += 2;
       stats->t++;
       return;
 

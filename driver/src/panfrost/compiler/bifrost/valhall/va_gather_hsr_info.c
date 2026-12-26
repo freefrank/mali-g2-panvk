@@ -75,6 +75,10 @@ walk_bir_shader(bi_context *ctx, struct pan_shader_info *info)
                info->fs.hsr.centroid_interpolation = true;
             /* LD_VAR_SPECIAL should not fallthrough */
             break;
+         case BI_OPCODE_TEX_SINGLE:
+            if (!instr->g2_var_tex)
+               break;
+            FALLTHROUGH;
          case BI_OPCODE_LD_VAR:
          case BI_OPCODE_LD_VAR_IMM:
          case BI_OPCODE_LD_VAR_BUF_F16:

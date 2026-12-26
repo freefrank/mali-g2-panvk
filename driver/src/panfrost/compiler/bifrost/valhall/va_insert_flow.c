@@ -89,6 +89,8 @@ static bool
 bi_ld_vary_writes_hidden_register(const bi_instr *I)
 {
    /* Only varying loads can write the hidden register */
+   if (I->op == BI_OPCODE_TEX_SINGLE && I->g2_var_tex)
+      return true;
    if (bi_get_opcode_props(I)->message != BIFROST_MESSAGE_VARYING)
       return false;
 
@@ -182,7 +184,8 @@ bi_push_instr(struct bi_scoreboard_state *st, bi_instr *I, uint64_t *tls, uint64
          st->store |= BITFIELD_BIT(I->slot);
    }
 
-   if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING)
+   if (bi_get_opcode_props(I)->message == BIFROST_MESSAGE_VARYING ||
+       (I->op == BI_OPCODE_TEX_SINGLE && I->g2_var_tex))
       st->varying |= BITFIELD_BIT(I->slot);
 }
 
@@ -507,6 +510,7 @@ g2_independent_read(const bi_instr *I, unsigned waits)
 
    switch (bi_get_opcode_props(I)->message) {
    case BIFROST_MESSAGE_TEX:
+      return !(I->op == BI_OPCODE_TEX_SINGLE && I->g2_var_tex);
    case BIFROST_MESSAGE_LOAD: /* Only UBO loads reach this point. */
       return true;
    case BIFROST_MESSAGE_ATTRIBUTE:

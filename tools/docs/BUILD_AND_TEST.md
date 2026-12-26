@@ -1026,6 +1026,34 @@ for name in uv lit; do
 done
 ```
 
+**插值与纹理采样融合（2.72 §162）。** 从仓库根目录编译[透视顶点程序](../fixtures/var_tex.vert)和 [9 组片元用例](../fixtures/var_tex.frag)，将输出目录同步到平板。每个平台使用单独的空目录。
+
+```sh
+glslangValidator -V tools/fixtures/var_tex.vert -o "$DIR/perspective.spv"
+for i in 0 1 2 3 4 5 6 7 8; do
+  glslangValidator -V -DCASE="$i" tools/fixtures/var_tex.frag -o "$DIR/case$i.spv"
+done
+```
+
+在平板的对应目录执行。Linux 设 `base=96`，Android 设 `base=0`。每档各跑两帧，逐字节比较最后一帧。
+
+```sh
+(
+  set -e
+  export FSRUN_VS=perspective.spv FSRUN_TEX_FORMAT_b0=37 FSRUN_TEX_SIZE=109x67
+  export FSRUN_ORDERED=1 FSRUN_PASSES=1 PANVK_G2_PASS_MERGE=0 MESA_SHADER_CACHE_DISABLE=true
+  for i in 0 1 2 3 4 5 6 7 8; do
+    for bit in 0 8388608; do
+      PAN_G2_LATENCY=$((base | bit)) FSRUN_DUMP="case$i-$bit.raw" \
+        vulkan_fsrun "$DRIVER" "case$i.spv" 127 73 2 37
+    done
+    cmp "case$i-0.raw" "case$i-8388608.raw"
+  done
+)
+```
+
+另按档位分开导出片元机器码核对。§162 的 QEMU 编译中，开启位 23 后，0–3 生成 `VAR_TEX_BUF_SINGLE`，4–8 的机器码保持不变。4–6 分别复用坐标、读取不连续分量和指定 LOD 偏差，7、8 的两路坐标均合并为一次更宽的 varying 读取。
+
 **宽 varying 写入（2.72 §142）。** 从仓库根目录运行，`N` 依次取 2、3、4、5、6、8、10，每项 16 字节。顶点和片元程序用同一档位。终版 `mask` 对照 Android 0 / 262144、Linux 96 / 262240，按平台、档位和模式分别指定 `DUMP`。
 
 ```sh

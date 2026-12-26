@@ -877,6 +877,13 @@ va_pack_instr(const bi_instr *I, unsigned arch)
 {
    struct va_opcode_info info = valhall_opcodes[I->op];
 
+   if (I->op == BI_OPCODE_TEX_SINGLE && I->g2_var_tex) {
+      return UINT64_C(0x0130800011c02000) | ((uint64_t)I->flow << 59) |
+             ((uint64_t)I->slot << 30) | ((uint64_t)I->skip << 39) |
+             ((uint64_t)(bi_count_write_registers(I, 0) - 1) << 36) |
+             ((uint64_t)va_pack_reg(I, I->dest[0]) << 40) | va_pack_src(I, 1);
+   }
+
    uint64_t hex = info.exact | (((uint64_t)I->flow) << 59);
    hex |= ((uint64_t)va_select_fau_page(I)) << 57;
 

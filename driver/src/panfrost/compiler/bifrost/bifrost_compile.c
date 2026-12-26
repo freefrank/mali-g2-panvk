@@ -5473,6 +5473,76 @@ g2_overlap_textures(bi_context *ctx)
    }
 }
 
+static bool
+g2_var_tex_match(const bi_instr *load, const bi_instr *tex)
+{
+   if (load->op != BI_OPCODE_LD_VAR_BUF_IMM_F32 || load->index ||
+       load->source_format != BI_SOURCE_FORMAT_F32 ||
+       load->register_format != BI_REGISTER_FORMAT_F32 ||
+       load->sample != BI_SAMPLE_CENTER || load->update != BI_UPDATE_STORE ||
+       load->vecsize != BI_VECSIZE_V2 || tex->op != BI_OPCODE_TEX_SINGLE ||
+       tex->dimension != BI_DIMENSION_2D || tex->tex_dual_comps ||
+       tex->va_lod_mode != BI_VA_LOD_MODE_COMPUTED_LOD ||
+       tex->array_enable || tex->texel_offset || tex->wide_indices || tex->shadow ||
+       tex->register_format != BI_REGISTER_FORMAT_F32 || tex->sr_count != 2 ||
+       !tex->write_mask || (tex->write_mask & (tex->write_mask + 1)) ||
+       tex->nr_srcs != 3 || tex->src[0].type != BI_INDEX_REGISTER ||
+       !bi_is_value_equiv(load->dest[0], tex->src[0]))
+      return false;
+
+   bi_index handle = tex->src[1];
+   return handle.type == BI_INDEX_FAU && !handle.offset &&
+          (handle.value & ~31u) == BIR_FAU_UNIFORM &&
+          bi_is_equiv(handle, tex->src[2]) && tex->src[2].offset == 1;
+}
+
+static void
+g2_fuse_var_tex(bi_context *ctx)
+{
+   uint64_t partial = 0;
+   bool candidate = false;
+   bi_foreach_block(ctx, block) {
+      bi_foreach_instr_in_block(block, I) {
+         if (I->op == BI_OPCODE_LD_VAR_BUF_IMM_F32 &&
+             I->link.next != &block->instructions && g2_var_tex_match(I, bi_next_op(I)))
+            candidate = true;
+         bi_foreach_dest(I, d) {
+            if (I->dest[d].type == BI_INDEX_REGISTER && I->dest[d].swizzle != BI_SWIZZLE_H01)
+               partial |= bi_instr_write_mask(I);
+         }
+      }
+   }
+   if (!candidate)
+      return;
+
+   bi_postra_liveness(ctx);
+   bi_foreach_block(ctx, block) {
+      uint64_t live = block->reg_live_out;
+      bi_instr *remove = NULL;
+      bi_foreach_instr_in_block_safe_rev(block, I) {
+         if (I == remove) {
+            bi_remove_instruction(I);
+            remove = NULL;
+            continue;
+         }
+
+         if (I->op == BI_OPCODE_TEX_SINGLE && I->link.prev != &block->instructions) {
+            bi_instr *load = bi_prev_op(I);
+            if (g2_var_tex_match(load, I) &&
+                !(bi_instr_write_mask(load) & (partial | (live & ~bi_instr_write_mask(I))))) {
+               I->g2_var_tex = true;
+               I->sample = load->sample;
+               I->update = load->update;
+               I->src[0] = bi_null();
+               I->sr_count = 0;
+               remove = load;
+            }
+         }
+         live = bi_postra_liveness_ins(live, I);
+      }
+   }
+}
+
 static void
 bi_opt_post_ra(bi_context *ctx)
 {
@@ -5515,6 +5585,11 @@ bi_opt_post_ra(bi_context *ctx)
        (ctx->stage == MESA_SHADER_FRAGMENT || ctx->stage == MESA_SHADER_COMPUTE) &&
        (pan_g2_latency() & BITFIELD_BIT(22)))
       g2_overlap_textures(ctx);
+
+   if (ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !ctx->nir->info.internal && !ctx->inputs->is_blend &&
+       (pan_g2_latency() & BITFIELD_BIT(23)))
+      g2_fuse_var_tex(ctx);
 }
 
 /* Dead code elimination for branches at the end of a block - only one branch
