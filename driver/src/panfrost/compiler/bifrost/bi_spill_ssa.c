@@ -200,13 +200,9 @@ struct spill_ctx {
    /* Max index reserved for spilled indices */
    uint32_t spill_max;
 
-   /* count of spilled bytes */
-   uint32_t spill_bytes;
+   unsigned *entry_freq;
+   struct candidate *entry_candidates;
 
-   /* mapping of registers to spill locations */
-   uint32_t *spill_map;
-   /* and the reverse */
-   uint32_t *mem_map;
    /* used to mark if a location has been stored to already. */
    BITSET_WORD *spill_map_store;
 
@@ -784,8 +780,7 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
    }
 
    /* Start with candidates := { v : v ∈ alive and used_in_loop(v) }. */
-   struct candidate *candidates =
-      calloc(ctx->n_alloc, sizeof(struct candidate));
+   struct candidate *candidates = ctx->entry_candidates;
    uint32_t n_ca = 0;
 
    uint32_t max_loop_pressure = 0;
@@ -858,7 +853,6 @@ compute_w_entry_loop_header(struct spill_ctx *ctx)
 
    assert(ctx->nW <= ctx->k && "invariant");
 
-   free(candidates);
    free(flag_mem);
 }
 
@@ -873,7 +867,7 @@ compute_w_entry_usual(struct spill_ctx *ctx)
    bi_block *block = ctx->block;
    struct spill_block *sb = spill_block(ctx, block);
 
-   unsigned *freq = calloc(ctx->n_alloc, sizeof(unsigned));
+   unsigned *freq = ctx->entry_freq;
 
    /* Record what's written at the end of each predecessor */
    bi_foreach_predecessor(ctx->block, P) {
@@ -885,7 +879,7 @@ compute_w_entry_usual(struct spill_ctx *ctx)
       }
    }
 
-   struct candidate *candidates = calloc(ctx->n_alloc, sizeof(struct candidate));
+   struct candidate *candidates = ctx->entry_candidates;
    unsigned j = 0;
 
    /* Variables that are in all predecessors are assumed in W_entry. Phis and
@@ -950,8 +944,11 @@ compute_w_entry_usual(struct spill_ctx *ctx)
 
    assert(ctx->nW <= ctx->k && "invariant");
 
-   free(freq);
-   free(candidates);
+   bi_foreach_predecessor(block, pred) {
+      struct spill_block *sp = spill_block(ctx, *pred);
+      for (unsigned i = 0; i < sp->nW_exit; ++i)
+         freq[sp->W_exit[i]] = 0;
+   }
 }
 
 /*
@@ -1570,22 +1567,24 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    /* we may need to allocate some temporaries for spilling PHIs, hence the max_temps */
    BITSET_WORD *W = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
    BITSET_WORD *S = ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(n));
-   uint32_t *spill_map = ralloc_array(memctx, uint32_t, n);
-   uint32_t *mem_map = ralloc_array(memctx, uint32_t, n);
    BITSET_WORD *spill_map_store = BITSET_RZALLOC(memctx, n);
 
    bi_instr **ssa_defs = rzalloc_array(memctx, bi_instr *, n);
    bi_block **ssa_def_blocks = rzalloc_array(memctx, bi_block *, n);
    record_ssa_defs(ctx, ssa_defs, ssa_def_blocks);
 
-   /* initialize to FFFFFFFF */
-   memset(spill_map, 0xff, sizeof(uint32_t) * n);
-   memset(mem_map, 0xff, sizeof(uint32_t) * n);
-
    /* Required for finding blocks belonging to loops. */
    bi_calc_dominance(ctx);
 
+   unsigned *entry_freq = NULL;
+   struct candidate *entry_candidates = NULL;
+
    bi_foreach_block(ctx, block) {
+      if (!entry_candidates && bi_num_predecessors(block)) {
+         entry_freq = rzalloc_array(memctx, unsigned, n);
+         entry_candidates = ralloc_array(memctx, struct candidate, n);
+      }
+
       memset(W, 0, BITSET_BYTES(n));
       memset(S, 0, BITSET_BYTES(n));
 
@@ -1603,14 +1602,13 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .size = sizes,
          .spill_max = 2*n,
          .spill_base = n,
-         .spill_map = spill_map,
-         .spill_bytes = 0,
          .spill_map_store = spill_map_store,
-         .mem_map = mem_map,
          .ssa_defs = ssa_defs,
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
          .cmp_dist_min_remat_dst = 0,
+         .entry_freq = entry_freq,
+         .entry_candidates = entry_candidates,
          .prefer_backed = fs_spill & BITFIELD_BIT(8),
          .spill_header_phi = block->loop_header && (fs_spill & BITFIELD_BIT(9)),
       };
@@ -1619,6 +1617,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
       compute_s_entry(&sctx);
       min_algorithm(&sctx);
    }
+
+   ralloc_free(entry_freq);
+   ralloc_free(entry_candidates);
 
    /* Now that all blocks are processed separately, stitch it together */
    bi_foreach_block(ctx, block) {
@@ -1635,10 +1636,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .size = sizes,
          .spill_max = 2*n,
          .spill_base = n,
-         .spill_map = spill_map,
-         .spill_bytes = 0,
          .spill_map_store = spill_map_store,
-         .mem_map = mem_map,
          .ssa_defs = ssa_defs,
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
