@@ -577,7 +577,7 @@ alloc_wls(struct panvk_cmd_buffer *cmdbuf, uint32_t size)
 #if PAN_ARCH == 15
 DEBUG_GET_ONCE_BOOL_OPTION(g2_wls_pad, "PANVK_G2_WLS_PAD", !DETECT_OS_ANDROID)
 DEBUG_GET_ONCE_NUM_OPTION(g2_dispatch_pack, "PANVK_G2_DISPATCH_PACK", 0)
-DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 0 : 2)
+DEBUG_GET_ONCE_NUM_OPTION(g2_task_threads, "PANVK_G2_TASK_THREADS", DETECT_OS_ANDROID ? 0 : 3)
 DEBUG_GET_ONCE_BOOL_OPTION(g2_indirect_reg_task, "PANVK_G2_INDIRECT_REG_TASK", false)
 
 static unsigned
@@ -598,7 +598,9 @@ g2_indirect_task_increment(const struct panvk_shader_variant *cs,
 static unsigned
 g2_task_budget(const struct panvk_shader_variant *cs, unsigned setting)
 {
-   if (setting == 2)
+   if (setting == 3 && !cs->info.reads_images)
+      return 128;
+   if (setting == 2 || setting == 3)
       return cs->info.cs.g2_horizontal_filter && !cs->info.contains_barrier &&
              !cs->info.has_shader_clk_instr ? 256 : 0;
    if (setting != 1)
@@ -612,6 +614,25 @@ g2_task_budget(const struct panvk_shader_variant *cs, unsigned setting)
       return 0;
 
    return 256;
+}
+
+static unsigned
+g2_buffer_task_increment(const struct panvk_shader_variant *cs,
+                         const struct pan_compute_dim *dim, unsigned cores,
+                         unsigned increment, unsigned budget)
+{
+   const struct pan_compute_dim *local = &cs->cs.local_size;
+   const struct valhall_stats *stats = &cs->info.stats.valhall;
+   if (increment != 1 || budget < 128 || !cores || dim->x / 2 < 4 * cores ||
+       dim->y != 1 || dim->z != 1 || local->x != 64 || local->y != 1 ||
+       local->z != 1 || cs->gs.poly || cs->info.reads_images ||
+       cs->info.work_reg_count > 32 || cs->info.wls_size || cs->info.tls_size ||
+       cs->info.contains_barrier || cs->info.has_shader_clk_instr ||
+       cs->info.stats.isa != PAN_STAT_VALHALL || !stats->instrs ||
+       stats->instrs > 32 || stats->loops || stats->t ||
+       !stats->ls || stats->ls > 4)
+      return increment;
+   return 2;
 }
 
 static unsigned
@@ -973,8 +994,10 @@ panvk_per_arch(cmd_dispatch_shader)(
          if (requested && task_axis == MALI_TASK_AXIS_X && !cmdbuf->state.g2_meta_compute) {
             const unsigned budget = MIN2(requested, pan_compute_max_thread_count(
                &phys_dev->kmod.dev->props, cs->info.work_reg_count));
-            const unsigned groups = g2_image_task_increment(
-               cs, &dim, util_bitcount64(phys_dev->compute_core_mask), task_increment, budget);
+            const unsigned cores = util_bitcount64(phys_dev->compute_core_mask);
+            const unsigned groups = setting == 3 && !cs->info.reads_images
+               ? g2_buffer_task_increment(cs, &dim, cores, task_increment, budget)
+               : g2_image_task_increment(cs, &dim, cores, task_increment, budget);
             if (panvk_g2_diagnostics && groups != task_increment)
                panvk_g2_trace("compute task %ux%u groups=%u->%u", dim.x, dim.y, task_increment, groups);
             task_increment = groups;

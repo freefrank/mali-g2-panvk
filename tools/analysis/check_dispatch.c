@@ -264,6 +264,58 @@ static void check_sequence(unsigned mode)
    }
 }
 
+static void check_buffer_tasks(void)
+{
+   struct panvk_shader_variant shader = {.cs.local_size = {64, 1, 1}};
+   shader.info.work_reg_count = 32;
+   shader.info.stats.isa = PAN_STAT_VALHALL;
+   shader.info.stats.valhall.instrs = 32;
+   shader.info.stats.valhall.ls = 4;
+   struct pan_compute_dim grid = {128, 1, 1};
+   if (g2_task_budget(&shader, 2) || g2_task_budget(&shader, 3) != 128 ||
+       g2_buffer_task_increment(&shader, &grid, 0, 1, 128) != 1 ||
+       g2_buffer_task_increment(&shader, &grid, 16, 1, 127) != 1 ||
+       g2_buffer_task_increment(&shader, &grid, 16, 3, 128) != 3)
+      abort();
+
+   for (unsigned cores = 1; cores <= 16; cores *= 2) {
+      for (unsigned n = 0; n <= 257; n++) {
+         const struct pan_compute_dim dim = {n, 1, 1};
+         unsigned step = g2_buffer_task_increment(&shader, &dim, cores, 1, 128);
+         if (step != (n >= 8 * cores ? 2 : 1))
+            abort();
+      }
+   }
+
+   for (unsigned i = 0; i < 19; i++) {
+      struct panvk_shader_variant cs = shader;
+      struct pan_compute_dim dim = grid;
+      switch (i) {
+      case 0: dim.y = 2; break;
+      case 1: dim.z = 2; break;
+      case 2: cs.cs.local_size.x = 32; break;
+      case 3: cs.cs.local_size.y = 2; break;
+      case 4: cs.cs.local_size.z = 2; break;
+      case 5: cs.gs.poly = true; break;
+      case 6: cs.info.reads_images = true; break;
+      case 7: cs.info.work_reg_count = 33; break;
+      case 8: cs.info.wls_size = 512; break;
+      case 9: cs.info.tls_size = 16; break;
+      case 10: cs.info.contains_barrier = true; break;
+      case 11: cs.info.has_shader_clk_instr = true; break;
+      case 12: cs.info.stats.isa = PAN_STAT_BIFROST; break;
+      case 13: cs.info.stats.valhall.instrs = 0; break;
+      case 14: cs.info.stats.valhall.instrs = 33; break;
+      case 15: cs.info.stats.valhall.loops = 1; break;
+      case 16: cs.info.stats.valhall.t = 1; break;
+      case 17: cs.info.stats.valhall.ls = 0; break;
+      case 18: cs.info.stats.valhall.ls = 5; break;
+      }
+      if (g2_buffer_task_increment(&cs, &dim, 16, 1, 128) != 1)
+         abort();
+   }
+}
+
 static void check_image_tasks(void)
 {
    struct panvk_shader_variant shader = {.cs.local_size = {8, 8, 1}, .info.reads_images = true};
@@ -283,6 +335,7 @@ static void check_image_tasks(void)
       cs.info.contains_barrier = flags & 1;
       cs.info.has_shader_clk_instr = flags & 2;
       if (g2_task_budget(&cs, 2) != (flags ? 0 : 256) ||
+          g2_task_budget(&cs, 3) != g2_task_budget(&cs, 2) ||
           g2_task_budget(&cs, 0) != 0 || g2_task_budget(&cs, 128) != 128 ||
           g2_task_budget(&cs, 256) != 256)
          abort();
@@ -346,6 +399,7 @@ int main(void)
    if (!setting)
       return 2;
    check_tsd(atoi(setting));
+   check_buffer_tasks();
    check_image_tasks();
    check_indirect_tasks();
    check_sequence(atoi(setting));
