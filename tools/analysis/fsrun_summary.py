@@ -15,7 +15,8 @@ COUNTERS = {
     "GPU_ACTIVE": 6, "ITER_COMP_ACTIVE": 34, "EXEC_CORE_ACTIVE": 412,
     "ITER_COMP_JOB_COMPLETED": 35, "ITER_COMP_TASK_COMPLETED": 36, "COMPUTE_WARPS": 410,
     "ITER_FRAG_ACTIVE": 50, "TILER_ACTIVE": 134, "TRIANGLES": 136,
-    "FRAG_WARPS": 395, "FRAG_QUADS_RAST": 397, "FRAG_PTILES": 404,
+    "FRAG_WARPS": 395, "FRAG_PARTIAL_QUADS_RAST": 396, "FRAG_QUADS_RAST": 397,
+    "FRAG_QUADS_EZS_KILL": 400, "FRAG_PTILES": 404,
     "QUAD_FPK_KILLER": 406, "CALL_BLEND_SHADER": 420, "BLEND_ISSUE": 493,
     "POS_SHADER_WARPS": 151, "PRIMASSY_POS_SHADER_WAIT": 194,
     "PRIM_VISIBLE_DVS": 201, "DVS_WARPS": 492,
@@ -32,11 +33,12 @@ RECORD = struct.Struct("<514Q")
 
 
 def windows(lines, skip, graphics=False, *, targets=None):
-    if targets is not None and targets not in range(1, 9):
-        raise ValueError("--targets must be between 1 and 8")
+    if targets not in (None, "mixed") and targets not in range(1, 9):
+        raise ValueError("--targets must be mixed or between 1 and 8")
     expected_rt = int(graphics) if targets is None else targets
     pending = None
     last = 0
+    target_counts = {}
     hashes = {}
     runs = []
     for line in lines:
@@ -56,7 +58,13 @@ def windows(lines, skip, graphics=False, *, targets=None):
             last = end
             fields = dict(re.findall(r"(\w+)=(\S+)", line))
             frames, passes = int(fields["frames"]), int(fields["passes"])
-            if frames < 1 or passes < 1 or int(fields["rt"]) != expected_rt:
+            rt = int(fields["rt"])
+            if targets == "mixed":
+                if rt not in range(1, 9):
+                    raise ValueError(f"Expected 1 to 8 colour targets for {case} {mode}")
+                base = re.sub(r"@[1-9][0-9]*$", "", case)
+                expected_rt = target_counts.setdefault(base, rt)
+            if frames < 1 or passes < 1 or rt != expected_rt:
                 raise ValueError(f"Expected a nonempty run with rt={expected_rt} for {case} {mode}")
             if skip:
                 skip -= 1
@@ -327,8 +335,9 @@ def main():
     parser.add_argument("counters", type=Path)
     parser.add_argument("--graphics", action="store_true",
                         help="report counters per render pass, expecting one target unless --targets is set")
-    parser.add_argument("--targets", type=int, choices=range(1, 9),
-                        help="expect exactly this many graphics render targets and report per pass")
+    parser.add_argument("--targets", type=lambda x: x if x == "mixed" else int(x),
+                        choices=(*range(1, 9), "mixed"),
+                        help="expect this many colour targets, or mixed for a fixed count per case")
     parser.add_argument("--skip", type=int, default=0, help="discard leading warmup runs")
     parser.add_argument("--paired-baseline", metavar="MODE",
                         help="pair successive runs per case, dropping pairs past counter end")

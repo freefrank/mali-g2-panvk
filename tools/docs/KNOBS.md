@@ -106,6 +106,7 @@ Android 上的属性名由环境变量名转换而来：全部小写，`_` 换�
 | `PANVK_KBASE_GROUP_PRIORITY` | Android −1，其他 **3**（exp431a 起） | kbase 组优先级原值：0 高、1 中、2 低；−1 跟随 Vulkan；3 跟随 Vulkan，但自己建交换链、又没有要求优先级的程序用低（引擎是 zink 的除外）。kbase 对同优先级的组每 100 ms 轮换一次，游戏占满 GPU 时合成器最多等 130 ms（2.72 §14） |
 | `PANVK_KBASE_QUEUE_PRIO` | 0（exp213 加） | 组内每个队列的优先级（1–15），每队列 4 位，从低位起是顶点 / tiler、片元、计算；0 = 全部为 1。原厂全部是 8。31 = 顶点优先，3871 = 顶点和计算优先；TOTK 锁频都没有变化（2.69 §118） |
 | `PANVK_G2_TIB_SIZE` | **65536**（2.55 起） | 覆盖 tile buffer 大小。0 为不覆盖，默认 32 KiB（2.14）。代码 0 的分支未核对 |
+| `PANVK_G2_WIDE_TILE` | 0 | v15 实验（2.72 §193）。设 1，仅对单采样、至少 3 个颜色附件、原有效 tile 为 1024 像素的 pass 尝试扩大到 2048 像素。原颜色分配须大于颜色半预算的 1/2 且不超过半预算，翻倍后 Z 占用须严格小于 Z 半预算。默认 64 KiB 下原颜色分配须大于 16 KiB 且不超过 32 KiB。960×540 多附件回放的 `FRAG_PTILES` 反而约翻倍，须结合耗时及 GPU 周期判断。 |
 | `PANVK_KBASE_MEM_SET`、`PANVK_KBASE_MEM_CLR`、`PANVK_KBASE_FLUSH_MODE` | 0 | BO 内存标志、提交结束时的缓存刷新模式。合成测试中差别在 4% 以内 |
 | `PANVK_G2_MEM_GROUP` | 10 | 普通读写 BO 的 memory group，0 关闭。2.1。LOR 里 12 没有收益（2.70 §7） |
 | `PANVK_KBASE_FLUSH_ID` | **1**（exp281 起） | 提交时读 USER 寄存器页的 `LATEST_FLUSH`，放进 call 前那条 `FLUSH_CACHE2`，之后已经刷过就由 GPU 跳过（panthor 的做法）；映射失败时退回每次都刷。0：每次都刷。LOR 锁 979.2 MHz 每帧周期 0 和 1 没有差别（2.70 §7） |

@@ -597,6 +597,8 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
 }
 
 #if PAN_ARCH == 15
+DEBUG_GET_ONCE_BOOL_OPTION(g2_wide_tile, "PANVK_G2_WIDE_TILE", false)
+
 /* PANVK_G2_PRICE_ATT (debug.mesa.panvk.g2.price.att): MEASUREMENT ONLY, the images come out
  * wrong. Prices what loading and writing back attachments costs per pass (Eden splits a
  * G-buffer pass at every small buffer copy, ~300 passes a frame in Kirby): bit 0 colour LOAD
@@ -802,6 +804,17 @@ panvk_per_arch(cmd_select_tile_size)(struct panvk_cmd_buffer *cmdbuf)
       fb->sample_count = render->fb.nr_samples;
 
       GENX(pan_select_fb_tile_size)(fb);
+
+#if PAN_ARCH == 15
+      if (fb->sample_count == 1 && fb->rt_count >= 3 && fb->tile_size_px == 1024 &&
+          fb->tile_rt_alloc_B > fb->tile_rt_budget_B / 2 &&
+          fb->tile_rt_alloc_B <= fb->tile_rt_budget_B &&
+          2 * sizeof(float) * fb->tile_size_px < fb->tile_z_budget_B &&
+          debug_get_option_g2_wide_tile()) {
+         fb->tile_size_px *= 2;
+         fb->tile_rt_alloc_B *= 2;
+      }
+#endif
 
 #if PAN_ARCH != 6
       if (fb->tile_rt_alloc_B > fb->tile_rt_budget_B) {

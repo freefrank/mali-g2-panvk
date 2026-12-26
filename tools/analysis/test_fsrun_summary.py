@@ -133,6 +133,20 @@ class FsrunSummaryTest(unittest.TestCase):
                     self.assertEqual(counts, {"ref": 10, "alt": 7})
                     self.assertNotIn("no_fragment_pairs", result["paired_metrics"][0])
 
+    def test_mixed_targets_are_fixed_per_case(self):
+        data = sample(0, 1) + sample(10, 1)
+        first = log("main@1 ref", 0, 10).replace("rt=0", "rt=6")
+
+        def run(case, count, skip=0):
+            second = log(f"{case} alt", 10, 20).replace("rt=0", f"rt={count}")
+            return summarize((first + second).splitlines(), io.BytesIO(data),
+                             targets="mixed", skip=skip)
+
+        self.assertIn("per_pass", run("post", 1)["medians"][0])
+        for case, count in (("main@1", 3), ("main@2", 8), ("post", 0), ("post", 9)):
+            with self.subTest(case=case, count=count), self.assertRaises(ValueError):
+                run(case, count, skip=1)
+
     def test_exact_target_count_including_warmup(self):
         data = sample(0, 1) + sample(10, 1)
         first = log("ref", 0, 10).replace("rt=0", "rt=2")

@@ -690,6 +690,8 @@ shell（UID 2000）在全新的 `/data/local/tmp/mali-g2/stage519` 依次执行 
 
 脚本将本次启动的进程号写入 `$tag/pid`。每轮由 shell 读取并把数值传给应用 UID（本机 10252），由后者执行 `logcat -d --pid="$pid" -v threadtime -v monotonic | grep -E 'vt.track=|g2 carry:'`。将结果保存为本轮的 `carry.txt`，在下文的 `world_summary.py` 命令加 `--carry "/data/local/tmp/mali-g2/stage563/$tag/carry.txt"`，目录也换成对应轮次。汇总器按 PID 和单个报告线程核对日志，只计完全落在稳态内的相邻报告，间隔超出 4.9–5.2 秒时拒绝计算速率。`split` 是每个约 5 秒报告期内仍需软件拆分的次数。按单调时间对齐下文的匹配窗口，结合帧率和耗时判断收益，不能只看拆分次数。
 
+**多附件分块对照（2.72 §193）。** 在 `files/bench564/{old,new}` 放同一份驱动，在新建的 `stage564` 中分别执行 `sh world519.sh new bench564 --wide-tile` 和 `sh world519.sh old bench564 --wide-tile`。两轮固定 `PANVK_G2_VT_TRACK=2530`，只切换 `PANVK_G2_WIDE_TILE`（new 为 1、old 为 0）。第三参数与 `--batch-split` 互斥。按下文汇总游戏窗口，路径改为 `stage564`，无需 `--carry`。
+
 应用 UID 从本轮 `game.log` 仅提取以 `[vk] t=`、`[matrix-scale]`、`[gpu-submissions]`、`[present-waits]` 开头的行，交给 shell 存为对应子目录的 `game`。平板上将 [world_summary.py](../analysis/world_summary.py) 与 `fsrun_summary.py` 放在一起，在有写权限的工作目录对每轮运行 `python3 -B world_summary.py "/data/local/tmp/mali-g2/stage519/$tag" --windows "$tag.windows" > "$tag.json"`（`tag=new` 或 `old`）。经 Resilio 只回传摘要和窗口，核对后清理本轮平板临时目录。
 
 取 GPU 采样起点后第 4–46 秒内完整的约 2 秒游戏窗，按单调时间戳近似对齐。每窗按样本中点合计 512 项计数，按游戏帧数归一。游戏帧率取帧号差除以时长，上屏帧率取去重后的实际显示间隔，`over25_ms` 和 `over50_ms` 是间隔个数。提交和等待日志按结束帧选窗、按帧数加权，覆盖帧数另列。`clocks_100_140` 保留脚本第 100–140 秒的频率及温度均值。
@@ -832,6 +834,26 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
   ```
 
   格式 100 的掩码 1 和格式 83 的掩码 3 覆盖全部实际通道。格式 83 改用 1 时，G 须保留清屏值。多附件的第三张仅写 R、B。将三套完整回读放在同一目录，执行 `(set -e; for i in r rg3 rg1 mrt; do cmp "old-$i" "new-$i"; cmp "lvp-$i" "new-$i"; done)`，逐字节核对整图。
+
+  **小三角形与多附件分块（2.72 §193）。** 在空目录编译[网格顶点程序](../fixtures/fsrun_grid.vert)和[片元程序](../fixtures/fsrun_grid.frag)。[网格生成函数](../fixtures/fsrun_grid.glsl)按顶点序号逐层铺满画面，每格两个三角形，顶点数为 `6 × GRID_X × GRID_Y × 层数`。示例用三层、深度测试和 6 个 RGBA8 附件。同步两份 SPIR-V 后，设 `FSRUN` 和 `DRIVER` 为对应平台的回放程序和同一份驱动。
+
+  ```sh
+  glslangValidator -V -DGRID_X=64 -DGRID_Y=36 "$REPO/tools/fixtures/fsrun_grid.vert" -o grid.vert.spv
+  glslangValidator -V -DTARGETS=6 "$REPO/tools/fixtures/fsrun_grid.frag" -o grid.frag.spv
+  (
+    set -e
+    export FSRUN_VS=grid.vert.spv FSRUN_VERTICES=41472 FSRUN_DEPTH=1
+    for mode in 0 1; do
+      PANVK_G2_WIDE_TILE="$mode" FSRUN_RT=all FSRUN_DUMP="grid-$mode.bin" \
+        "$FSRUN" "$DRIVER" grid.frag.spv 317 201 1 37 37 37 37 37 37
+    done
+    cmp grid-0.bin grid-1.bin
+  )
+  ```
+
+  计时保留相同的顶点、附件和深度设置，去掉 `FSRUN_DUMP` 和 `FSRUN_RT`，宽、高、帧数改为 `960 540 22`。用 `fsrun_pair.py` 交错两档，固定 6 个附件用 `fsrun_summary.py --targets 6`。一轮混合多种附件数可用 `--targets mixed`，同一用例跨模式、预热和各个 `@N` 会话须保持相同附件数。对比同频窗口的提交耗时、`GPU_ACTIVE` 和 `FRAG_PTILES`，不能按有效 tile 大小推算物理块数。
+
+  `TARGETS` 可取 1、3、6、8，格式参数个数须与之相同。片元编译加 `-DCUTOUT` 可按层丢弃部分像素，回放配合 `FSRUN_BLEND=over` 让附件初始值为零。4× MSAA 用 `FSRUN_SAMPLES=4`，取消 `FSRUN_DEPTH`，按数字索引逐个设置 `FSRUN_RT` 回读，不能用 `all`。单附件和多采样用于验证开关未命中的路径。
 
   **常量 alpha 混合回归（2.72 §188）。** `FSRUN_BLEND` 默认不设，关闭混合。图形回放可选 `over`（预乘）、`straight`（非预乘）或 `add`（相加），所有颜色附件都须支持混合。在空目录编译[分层顶点程序](../fixtures/fsrun_colormask.vert)和[片元程序](../fixtures/fsrun_alpha_one.frag)，同步后为每个平台准备独立目录。设 `FSRUN` 和 `DRIVER` 为对应的回放程序和驱动库。
 
