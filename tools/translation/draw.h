@@ -1,10 +1,10 @@
-/* One cleared RGBA8 target, one or more draws of overlapping triangles. */
+/* One cleared RGBA8 target per slot, one or more draws of overlapping triangles. */
 #pragma once
 #define BENCH_DRAW 1
 #include "bench.h"
 
 static int
-verify_draw(const struct config *c, const void *data, size_t pitch)
+verify_draw(const struct config *c, const void *data, size_t pitch, unsigned slot)
 {
    if (pitch < 4 * c->width)
       return 1;
@@ -16,15 +16,18 @@ verify_draw(const struct config *c, const void *data, size_t pitch)
          for (unsigned i = 0; i < 4; i++) {
             uint8_t value = row[4 * x + i];
             if (value != expected[i]) {
-               fprintf(stderr, "pixel %u,%u channel %u got %u expected %u\n",
-                       x, y, i, value, expected[i]);
+               fprintf(stderr, "slot %u pixel %u,%u channel %u got %u expected %u\n",
+                       slot, x, y, i, value, expected[i]);
                return 1;
             }
             hash = (hash ^ value) * 16777619u;
          }
       }
    }
-   printf("verified pixels=%u hash=%08x\n", c->width * c->height, hash);
+   printf("verified pixels=%u hash=%08x", c->width * c->height, hash);
+   if (c->inflight > 1)
+      printf(" slot=%u", slot);
+   putchar('\n');
    return 0;
 }
 
@@ -33,14 +36,31 @@ int run_draw(const struct config *c);
 int
 main(int argc, char **argv)
 {
-   if ((argc != 7 && (argc != 8 || strcmp(argv[7], "--no-timestamps"))) ||
+   if (argc < 7 ||
        (strcmp(argv[1], "over") && strcmp(argv[1], "off"))) {
-      fprintf(stderr, "usage: %s over|off width height layers draws samples [--no-timestamps]\n", argv[0]);
+      fprintf(stderr, "usage: %s over|off width height layers draws samples [--no-timestamps] [--inflight=N]\n", argv[0]);
       return 2;
    }
-   const struct config c = {arg(argv[4], 64), arg(argv[5], 4096), arg(argv[6], 256),
-                            3, arg(argv[2], 4096), arg(argv[3], 4096), !strcmp(argv[1], "over"),
-                            argc == 7};
+   struct config c = {arg(argv[4], 64), arg(argv[5], 4096), arg(argv[6], 256),
+                      3, arg(argv[2], 4096), arg(argv[3], 4096), !strcmp(argv[1], "over"), 1, 0};
+   for (int i = 7; i < argc; i++) {
+      if (!strcmp(argv[i], "--no-timestamps") && c.timestamps)
+         c.timestamps = 0;
+      else if (!strncmp(argv[i], "--inflight=", 11) && !c.inflight)
+         c.inflight = arg(argv[i] + 11, MAX_INFLIGHT);
+      else {
+         fprintf(stderr, "unknown or duplicate option: %s\n", argv[i]);
+         return 2;
+      }
+   }
+   if (!c.inflight)
+      c.inflight = 1;
+   if (c.samples < c.inflight) {
+      fprintf(stderr, "samples must cover every in-flight slot\n");
+      return 2;
+   }
+   if (c.warmup < c.inflight)
+      c.warmup = c.inflight;
    if ((uint64_t)c.width * c.height * c.layers * c.draws > 268435456u) {
       fprintf(stderr, "too many covered pixels per batch\n");
       return 2;
@@ -58,9 +78,12 @@ main(int argc, char **argv)
 #else
    const char *abi = "linux-host";
 #endif
-   printf("draw api=%s abi=%s blend=%s size=%ux%u layers=%u draws=%u samples=%u warmup=%u%s\n",
+   printf("draw api=%s abi=%s blend=%s size=%ux%u layers=%u draws=%u samples=%u warmup=%u%s",
           api, abi, argv[1], c.width, c.height, c.layers, c.draws, c.samples, c.warmup,
           c.timestamps ? "" : " timestamps=0");
+   if (c.inflight > 1)
+      printf(" inflight=%u", c.inflight);
+   putchar('\n');
    int status = run_draw(&c);
    if (status)
       return status;

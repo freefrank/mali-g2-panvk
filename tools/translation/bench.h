@@ -15,13 +15,12 @@
 
 struct config {
 #ifdef BENCH_DRAW
-   unsigned layers, draws, samples, warmup, width, height, blend, timestamps;
+   unsigned layers, draws, samples, warmup, width, height, blend, timestamps, inflight;
 #else
    unsigned groups, dispatches, samples, warmup, independent, wide, record_only, shared, inflight;
 #endif
 };
 
-#ifndef BENCH_DRAW
 struct batch_window {
    unsigned slot, wait_count, wait_first;
 };
@@ -36,7 +35,6 @@ batch_window(const struct config *c, unsigned frame)
       return (struct batch_window){slot, n < depth ? n : depth, 0};
    return (struct batch_window){slot, n >= depth, n % depth};
 }
-#endif
 
 static void
 adapter(const void *data, size_t bytes)

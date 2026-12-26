@@ -29,21 +29,25 @@ run_draw(const struct config *c)
 {
    VkInstance instance = VK_NULL_HANDLE;
    VkDevice device = VK_NULL_HANDLE;
-   VkImage image = VK_NULL_HANDLE;
-   VkImageView view = VK_NULL_HANDLE;
-   VkDeviceMemory image_memory = VK_NULL_HANDLE, readback_memory = VK_NULL_HANDLE;
-   VkBuffer readback = VK_NULL_HANDLE;
+   VkImage images[MAX_INFLIGHT] = {0};
+   VkImageView views[MAX_INFLIGHT] = {0};
+   VkDeviceMemory image_memory[MAX_INFLIGHT] = {0}, readback_memory[MAX_INFLIGHT] = {0};
+   VkBuffer readbacks[MAX_INFLIGHT] = {0};
    VkRenderPass render_pass = VK_NULL_HANDLE;
-   VkFramebuffer framebuffer = VK_NULL_HANDLE;
+   VkFramebuffer framebuffers[MAX_INFLIGHT] = {0};
    VkPipelineLayout layout = VK_NULL_HANDLE;
    VkShaderModule vertex = VK_NULL_HANDLE, fragment = VK_NULL_HANDLE;
    VkPipeline pipeline = VK_NULL_HANDLE;
    VkCommandPool command_pool = VK_NULL_HANDLE;
-   VkFence fence = VK_NULL_HANDLE;
-   VkQueryPool queries = VK_NULL_HANDLE;
+   VkFence fences[MAX_INFLIGHT] = {0};
+   VkQueryPool queries[MAX_INFLIGHT] = {0};
+   VkCommandBuffer commands[MAX_INFLIGHT] = {0};
+   bool coherent[MAX_INFLIGHT] = {0};
+   unsigned slot_frame[MAX_INFLIGHT] = {0};
    VkPhysicalDevice *devices = NULL;
    VkQueueFamilyProperties *families = NULL;
    void *mapped = NULL;
+   unsigned mapped_slot = 0;
    int result = 1;
 
 #define DRAW_CHECK(call) do { \
@@ -56,10 +60,12 @@ run_draw(const struct config *c)
 } while (0)
 
    const uint64_t frames = (uint64_t)c->warmup + c->samples;
+   const unsigned depth = c->inflight;
    if (!c->layers || c->layers > UINT32_MAX / 3 || !c->draws ||
        !c->samples || c->samples > 256 || frames > UINT32_MAX ||
        !c->width || !c->height || c->width > SIZE_MAX / 4 / c->height ||
-       c->blend > 1) {
+       c->blend > 1 || !depth || depth > MAX_INFLIGHT ||
+       c->warmup < depth || c->samples < depth) {
       fprintf(stderr, "Invalid Vulkan draw benchmark dimensions\n");
       goto done;
    }
@@ -175,47 +181,49 @@ run_draw(const struct config *c)
       .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
-   DRAW_CHECK(vkCreateImage(device, &image_info, NULL, &image));
-   VkMemoryRequirements requirements;
-   vkGetImageMemoryRequirements(device, image, &requirements);
-   unsigned memory_type = draw_memory_type(&memory_properties,
-      requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-   if (memory_type == UINT32_MAX) {
-      fprintf(stderr, "No memory type for Vulkan render target\n");
-      goto done;
-   }
-   VkMemoryAllocateInfo allocation = {
-      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-      .allocationSize = requirements.size, .memoryTypeIndex = memory_type,
-   };
-   DRAW_CHECK(vkAllocateMemory(device, &allocation, NULL, &image_memory));
-   DRAW_CHECK(vkBindImageMemory(device, image, image_memory, 0));
-   VkImageViewCreateInfo view_info = {
-      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
-      .format = VK_FORMAT_R8G8B8A8_UNORM,
-      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-   };
-   DRAW_CHECK(vkCreateImageView(device, &view_info, NULL, &view));
    VkBufferCreateInfo buffer_info = {
       .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = readback_bytes,
       .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT,
       .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
    };
-   DRAW_CHECK(vkCreateBuffer(device, &buffer_info, NULL, &readback));
-   vkGetBufferMemoryRequirements(device, readback, &requirements);
-   memory_type = draw_memory_type(&memory_properties, requirements.memoryTypeBits,
-      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-   if (memory_type == UINT32_MAX) {
-      fprintf(stderr, "No host-visible memory type for Vulkan readback\n");
-      goto done;
+   for (unsigned slot = 0; slot < depth; ++slot) {
+      DRAW_CHECK(vkCreateImage(device, &image_info, NULL, &images[slot]));
+      VkMemoryRequirements requirements;
+      vkGetImageMemoryRequirements(device, images[slot], &requirements);
+      unsigned memory_type = draw_memory_type(&memory_properties,
+         requirements.memoryTypeBits, 0, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+      if (memory_type == UINT32_MAX) {
+         fprintf(stderr, "No memory type for Vulkan render target\n");
+         goto done;
+      }
+      VkMemoryAllocateInfo allocation = {
+         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+         .allocationSize = requirements.size, .memoryTypeIndex = memory_type,
+      };
+      DRAW_CHECK(vkAllocateMemory(device, &allocation, NULL, &image_memory[slot]));
+      DRAW_CHECK(vkBindImageMemory(device, images[slot], image_memory[slot], 0));
+      VkImageViewCreateInfo view_info = {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+         .image = images[slot], .viewType = VK_IMAGE_VIEW_TYPE_2D,
+         .format = VK_FORMAT_R8G8B8A8_UNORM,
+         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      };
+      DRAW_CHECK(vkCreateImageView(device, &view_info, NULL, &views[slot]));
+      DRAW_CHECK(vkCreateBuffer(device, &buffer_info, NULL, &readbacks[slot]));
+      vkGetBufferMemoryRequirements(device, readbacks[slot], &requirements);
+      memory_type = draw_memory_type(&memory_properties, requirements.memoryTypeBits,
+         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+      if (memory_type == UINT32_MAX) {
+         fprintf(stderr, "No host-visible memory type for Vulkan readback\n");
+         goto done;
+      }
+      coherent[slot] = (memory_properties.memoryTypes[memory_type].propertyFlags &
+                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+      allocation.allocationSize = requirements.size;
+      allocation.memoryTypeIndex = memory_type;
+      DRAW_CHECK(vkAllocateMemory(device, &allocation, NULL, &readback_memory[slot]));
+      DRAW_CHECK(vkBindBufferMemory(device, readbacks[slot], readback_memory[slot], 0));
    }
-   const bool coherent = (memory_properties.memoryTypes[memory_type].propertyFlags &
-                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
-   allocation.allocationSize = requirements.size;
-   allocation.memoryTypeIndex = memory_type;
-   DRAW_CHECK(vkAllocateMemory(device, &allocation, NULL, &readback_memory));
-   DRAW_CHECK(vkBindBufferMemory(device, readback, readback_memory, 0));
    VkAttachmentDescription attachment = {
       .format = VK_FORMAT_R8G8B8A8_UNORM, .samples = VK_SAMPLE_COUNT_1_BIT,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
@@ -245,10 +253,13 @@ run_draw(const struct config *c)
    DRAW_CHECK(vkCreateRenderPass(device, &pass_info, NULL, &render_pass));
    VkFramebufferCreateInfo framebuffer_info = {
       .sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO,
-      .renderPass = render_pass, .attachmentCount = 1, .pAttachments = &view,
+      .renderPass = render_pass, .attachmentCount = 1,
       .width = c->width, .height = c->height, .layers = 1,
    };
-   DRAW_CHECK(vkCreateFramebuffer(device, &framebuffer_info, NULL, &framebuffer));
+   for (unsigned slot = 0; slot < depth; ++slot) {
+      framebuffer_info.pAttachments = &views[slot];
+      DRAW_CHECK(vkCreateFramebuffer(device, &framebuffer_info, NULL, &framebuffers[slot]));
+   }
    VkPipelineLayoutCreateInfo layout_info = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
    };
@@ -326,18 +337,19 @@ run_draw(const struct config *c)
    VkCommandBufferAllocateInfo command_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
       .commandPool = command_pool, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-      .commandBufferCount = 1,
+      .commandBufferCount = depth,
    };
-   VkCommandBuffer command;
-   DRAW_CHECK(vkAllocateCommandBuffers(device, &command_info, &command));
+   DRAW_CHECK(vkAllocateCommandBuffers(device, &command_info, commands));
    VkFenceCreateInfo fence_info = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-   DRAW_CHECK(vkCreateFence(device, &fence_info, NULL, &fence));
    VkQueryPoolCreateInfo query_info = {
       .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
       .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = 2,
    };
-   if (c->timestamps)
-      DRAW_CHECK(vkCreateQueryPool(device, &query_info, NULL, &queries));
+   for (unsigned slot = 0; slot < depth; ++slot) {
+      DRAW_CHECK(vkCreateFence(device, &fence_info, NULL, &fences[slot]));
+      if (c->timestamps)
+         DRAW_CHECK(vkCreateQueryPool(device, &query_info, NULL, &queries[slot]));
+   }
    VkCommandBufferBeginInfo begin_info = {
       .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
       .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
@@ -345,9 +357,10 @@ run_draw(const struct config *c)
    VkClearValue clear = {.color = {.float32 = {0, 0, 0, 0}}};
    VkRenderPassBeginInfo pass_begin = {
       .sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO,
-      .renderPass = render_pass, .framebuffer = framebuffer, .renderArea = area,
+      .renderPass = render_pass, .renderArea = area,
       .clearValueCount = 1, .pClearValues = &clear,
    };
+   VkCommandBuffer command = commands[0];
    VkSubmitInfo submit = {
       .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
       .commandBufferCount = 1, .pCommandBuffers = &command,
@@ -357,56 +370,64 @@ run_draw(const struct config *c)
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT, .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .buffer = readback, .size = readback_bytes,
+      .size = readback_bytes,
    };
    for (unsigned frame = 0; frame < frames; ++frame) {
+      const struct batch_window window = batch_window(c, frame);
+      const unsigned slot = window.slot;
+      command = commands[slot];
+      pass_begin.framebuffer = framebuffers[slot];
+      host_barrier.buffer = readbacks[slot];
       const uint64_t start = now_ns();
       DRAW_CHECK(vkResetCommandBuffer(command, 0));
       DRAW_CHECK(vkBeginCommandBuffer(command, &begin_info));
-      if (queries) {
-         vkCmdResetQueryPool(command, queries, 0, 2);
-         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries, 0);
+      if (queries[slot]) {
+         vkCmdResetQueryPool(command, queries[slot], 0, 2);
+         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, queries[slot], 0);
       }
       vkCmdBeginRenderPass(command, &pass_begin, VK_SUBPASS_CONTENTS_INLINE);
       vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
       for (unsigned draw = 0; draw < c->draws; ++draw)
          vkCmdDraw(command, 3 * c->layers, 1, 0, 0);
       vkCmdEndRenderPass(command);
-      if (queries) {
-         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, 1);
-         vkCmdCopyQueryPoolResults(command, queries, 0, 2, readback, 0, sizeof(uint64_t),
+      if (queries[slot]) {
+         vkCmdWriteTimestamp(command, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries[slot], 1);
+         vkCmdCopyQueryPoolResults(command, queries[slot], 0, 2, readbacks[slot], 0, sizeof(uint64_t),
                                    VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
          vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                               0, 0, NULL, 1, &host_barrier, 0, NULL);
       }
       DRAW_CHECK(vkEndCommandBuffer(command));
       const uint64_t recorded = now_ns();
-      DRAW_CHECK(vkResetFences(device, 1, &fence));
-      DRAW_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
+      DRAW_CHECK(vkResetFences(device, 1, &fences[slot]));
+      DRAW_CHECK(vkQueueSubmit(queue, 1, &submit, fences[slot]));
+      slot_frame[slot] = frame;
       const uint64_t submitted = now_ns();
-      DRAW_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
-      const uint64_t finished = now_ns();
-      if (!queries) {
-         sample(c, frame, start, recorded, submitted, finished, 0);
-         continue;
+      if (window.wait_count)
+         DRAW_CHECK(vkWaitForFences(device, window.wait_count, &fences[window.wait_first],
+                                     VK_TRUE, UINT64_MAX));
+      const uint64_t finished = window.wait_count ? now_ns() : submitted;
+      sample(c, frame, start, recorded, submitted, finished, 0);
+      for (unsigned i = 0; c->timestamps && i < window.wait_count; ++i) {
+         const unsigned completed = window.wait_first + i;
+         mapped_slot = completed;
+         DRAW_CHECK(vkMapMemory(device, readback_memory[completed], 0, VK_WHOLE_SIZE, 0, &mapped));
+         if (!coherent[completed]) {
+            VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+               .memory = readback_memory[completed], .size = VK_WHOLE_SIZE};
+            DRAW_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range));
+         }
+         const uint64_t *ticks = mapped;
+         const uint64_t mask = timestamp_bits == 64 ? UINT64_MAX :
+                               (UINT64_C(1) << timestamp_bits) - 1;
+         const uint64_t gpu = (uint64_t)((double)((ticks[1] - ticks[0]) & mask) *
+                                         properties->limits.timestampPeriod + 0.5);
+         vkUnmapMemory(device, readback_memory[completed]);
+         mapped = NULL;
+         if (slot_frame[completed] >= c->warmup)
+            timings[slot_frame[completed] - c->warmup].gpu = gpu;
       }
-      DRAW_CHECK(vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-      if (!coherent) {
-         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-            .memory = readback_memory, .size = VK_WHOLE_SIZE};
-         DRAW_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range));
-      }
-      const uint64_t *ticks = mapped;
-      const uint64_t mask = timestamp_bits == 64 ? UINT64_MAX :
-                            (UINT64_C(1) << timestamp_bits) - 1;
-      const uint64_t gpu = (uint64_t)((double)((ticks[1] - ticks[0]) & mask) *
-                                      properties->limits.timestampPeriod + 0.5);
-      vkUnmapMemory(device, readback_memory);
-      mapped = NULL;
-      sample(c, frame, start, recorded, submitted, finished, gpu);
    }
-   DRAW_CHECK(vkResetCommandBuffer(command, 0));
-   DRAW_CHECK(vkBeginCommandBuffer(command, &begin_info));
    VkImageMemoryBarrier image_barrier = {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
       .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -415,47 +436,62 @@ run_draw(const struct config *c)
       .newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
       .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
       .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-      .image = image, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+      .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
    };
-   vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
    VkBufferImageCopy copy = {
       .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
       .imageExtent = {c->width, c->height, 1},
    };
-   vkCmdCopyImageToBuffer(command, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1, &copy);
-   vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
-                        0, 0, NULL, 1, &host_barrier, 0, NULL);
-   DRAW_CHECK(vkEndCommandBuffer(command));
-   DRAW_CHECK(vkResetFences(device, 1, &fence));
-   DRAW_CHECK(vkQueueSubmit(queue, 1, &submit, fence));
-   DRAW_CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX));
-   DRAW_CHECK(vkMapMemory(device, readback_memory, 0, VK_WHOLE_SIZE, 0, &mapped));
-   if (!coherent) {
-      VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
-         .memory = readback_memory, .size = VK_WHOLE_SIZE};
-      DRAW_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range));
+   for (unsigned slot = 0; slot < depth; ++slot) {
+      command = commands[slot];
+      host_barrier.buffer = readbacks[slot];
+      image_barrier.image = images[slot];
+      DRAW_CHECK(vkResetCommandBuffer(command, 0));
+      DRAW_CHECK(vkBeginCommandBuffer(command, &begin_info));
+      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &image_barrier);
+      vkCmdCopyImageToBuffer(command, images[slot], VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                             readbacks[slot], 1, &copy);
+      vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                           0, 0, NULL, 1, &host_barrier, 0, NULL);
+      DRAW_CHECK(vkEndCommandBuffer(command));
+      DRAW_CHECK(vkResetFences(device, 1, &fences[slot]));
+      DRAW_CHECK(vkQueueSubmit(queue, 1, &submit, fences[slot]));
+      DRAW_CHECK(vkWaitForFences(device, 1, &fences[slot], VK_TRUE, UINT64_MAX));
+      mapped_slot = slot;
+      DRAW_CHECK(vkMapMemory(device, readback_memory[slot], 0, VK_WHOLE_SIZE, 0, &mapped));
+      if (!coherent[slot]) {
+         VkMappedMemoryRange range = {.sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+            .memory = readback_memory[slot], .size = VK_WHOLE_SIZE};
+         DRAW_CHECK(vkInvalidateMappedMemoryRanges(device, 1, &range));
+      }
+      if (verify_draw(c, mapped, (size_t)c->width * 4, slot))
+         goto done;
+      vkUnmapMemory(device, readback_memory[slot]);
+      mapped = NULL;
    }
-   result = verify_draw(c, mapped, (size_t)c->width * 4);
+   result = 0;
 
 done:
    if (device) {
       vkDeviceWaitIdle(device);
-      if (mapped) vkUnmapMemory(device, readback_memory);
-      if (queries) vkDestroyQueryPool(device, queries, NULL);
-      if (fence) vkDestroyFence(device, fence, NULL);
+      if (mapped) vkUnmapMemory(device, readback_memory[mapped_slot]);
+      for (unsigned slot = 0; slot < MAX_INFLIGHT; ++slot) {
+         if (queries[slot]) vkDestroyQueryPool(device, queries[slot], NULL);
+         if (fences[slot]) vkDestroyFence(device, fences[slot], NULL);
+         if (framebuffers[slot]) vkDestroyFramebuffer(device, framebuffers[slot], NULL);
+         if (views[slot]) vkDestroyImageView(device, views[slot], NULL);
+         if (images[slot]) vkDestroyImage(device, images[slot], NULL);
+         if (image_memory[slot]) vkFreeMemory(device, image_memory[slot], NULL);
+         if (readbacks[slot]) vkDestroyBuffer(device, readbacks[slot], NULL);
+         if (readback_memory[slot]) vkFreeMemory(device, readback_memory[slot], NULL);
+      }
       if (command_pool) vkDestroyCommandPool(device, command_pool, NULL);
       if (pipeline) vkDestroyPipeline(device, pipeline, NULL);
       if (vertex) vkDestroyShaderModule(device, vertex, NULL);
       if (fragment) vkDestroyShaderModule(device, fragment, NULL);
       if (layout) vkDestroyPipelineLayout(device, layout, NULL);
-      if (framebuffer) vkDestroyFramebuffer(device, framebuffer, NULL);
       if (render_pass) vkDestroyRenderPass(device, render_pass, NULL);
-      if (view) vkDestroyImageView(device, view, NULL);
-      if (image) vkDestroyImage(device, image, NULL);
-      if (image_memory) vkFreeMemory(device, image_memory, NULL);
-      if (readback) vkDestroyBuffer(device, readback, NULL);
-      if (readback_memory) vkFreeMemory(device, readback_memory, NULL);
       vkDestroyDevice(device, NULL);
    }
    if (instance) vkDestroyInstance(instance, NULL);

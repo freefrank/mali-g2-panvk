@@ -27,6 +27,27 @@ class DrawSweep(unittest.TestCase):
                 (self.folder / (stem + ".log")).write_text(
                     "vkd3d_instance_init: vkd3d-proton - build: aa1122.\n")
 
+    def test_inflight_slots_and_drain(self):
+        path = self.folder / "0-0-dx0.txt"
+        single = path.read_text()
+        for p in self.folder.glob("*.txt"):
+            p.write_text(p.read_text().replace("samples=2 warmup=3", "samples=3 warmup=3 inflight=2")
+                         .replace("hash=408e46ce", "hash=408e46ce slot=0\nverified pixels=2415 hash=408e46ce slot=1")
+                         .replace("200 300 200", "200 0 200") + "ns 2 20 30 1500 400\n")
+        result = report(self.folder, 0, True)
+        self.assertEqual(result["inflight"], 2)
+        pair = result["runs"]["dx0"]
+        self.assertEqual(pair["fill_submit"], [0.3, 0.3])
+        self.assertEqual(pair["steady_mean"], [1, 1])
+        self.assertEqual(pair["drain_wait"], [1.5, 1.5])
+        valid = path.read_text()
+        for bad in (single, valid.replace("slot=1", "slot=0"), valid.replace("ce slot=1", "cd slot=1"),
+                    valid.replace("200 0 200", "200 1 200"), valid.replace("inflight=2", "inflight=5")):
+            with self.subTest(bad=bad):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    report(self.folder, 0, True)
+
     def test_order_and_units(self):
         result = report(self.folder, 0, True)
         self.assertNotIn("timestamps", result)

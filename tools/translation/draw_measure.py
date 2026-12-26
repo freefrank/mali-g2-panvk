@@ -26,18 +26,28 @@ def parse(path, key, wait_diag=False):
     api = "d3d12" if key.startswith("dx") else "vulkan"
     header = re.fullmatch(
         rf"draw api={api} abi=([\w-]+) blend=(over|off) size=(\d+)x(\d+) "
-        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)( timestamps=0)?",
+        r"layers=(\d+) draws=(\d+) samples=(\d+) warmup=(\d+)( timestamps=0)?(?: inflight=([2-4]))?",
         lines[0] if lines else "")
     if not header or len(lines) < 5:
         raise ValueError(f"invalid draw header in {path}")
     abi, blend = header.groups()[:2]
     width, height, layers, draws, count, warmup = map(int, header.groups()[2:8])
     no_timestamps = header[9] is not None
+    depth = int(header[10] or 1)
+    if count < depth or warmup < depth or len(lines) != 3 + depth + count:
+        raise ValueError(f"invalid slot or sample count in {path}")
     adapter = re.fullmatch(r"adapter=([0-9a-f]{16}|[0-9a-f]{32})", lines[1])
-    verified = re.fullmatch(rf"verified pixels={width * height} hash=([0-9a-f]{{8}})", lines[2])
-    cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[3])
-    if (not adapter or not int(adapter[1], 16) or not verified or not cpu or
-            len(lines) != count + 4 or not min(width, height, layers, draws, count, warmup)):
+    digest = None
+    for slot in range(depth):
+        suffix = f" slot={slot}" if depth > 1 else ""
+        verified = re.fullmatch(rf"verified pixels={width * height} hash=([0-9a-f]{{8}}){suffix}",
+                                lines[2 + slot])
+        if not verified or (digest is not None and verified[1] != digest):
+            raise ValueError(f"missing or inconsistent pixels for slot {slot} in {path}")
+        digest = verified[1]
+    cpu = re.fullmatch(r"process_ns=(\d+) caller_ns=(\d+) elapsed_ns=(\d+)", lines[2 + depth])
+    if (not adapter or not int(adapter[1], 16) or not cpu or
+            not min(width, height, layers, draws, count, warmup)):
         raise ValueError(f"missing identity, pixels or measurements in {path}")
     rows = []
     diagnostics = []
@@ -47,11 +57,13 @@ def parse(path, key, wait_diag=False):
         if len(diagnostics) != count:
             raise ValueError(f"missing or extra draw_wait rows for {path}")
     execute, signal = [], []
-    for i, line in enumerate(lines[4:]):
+    for i, line in enumerate(lines[3 + depth:]):
         match = re.fullmatch(rf"ns {i} (\d+) (\d+) (\d+) (\d+)", line)
         if not match:
             raise ValueError(f"invalid timing row {i} in {path}")
         record, submit, wait, gpu = map(int, match.groups())
+        if i < depth - 1 and wait:
+            raise ValueError(f"unexpected wait during pipeline fill in {path} row {i}")
         if no_timestamps and gpu:
             raise ValueError(f"nonzero GPU time with timestamps disabled in {path} row {i}")
         if diagnostics:
@@ -65,12 +77,18 @@ def parse(path, key, wait_diag=False):
     elapsed = int(cpu[3])
     if min(row[3] for row in rows) == 0 or sum(row[3] for row in rows) > elapsed:
         raise ValueError(f"invalid elapsed interval in {path}")
-    identity = dict(abi=abi, adapter=adapter[1], hash=verified[1], blend=blend,
+    identity = dict(abi=abi, adapter=adapter[1], hash=digest, blend=blend,
                     width=width, height=height, layers=layers, draws=draws,
                     samples=count, warmup=warmup)
     if no_timestamps:
         identity["timestamps"] = 0
     stats = dict(elapsed_mean=elapsed / count / 1000)
+    if depth > 1:
+        identity["inflight"] = depth
+        steady = rows[depth - 1:-1]
+        stats.update(fill_submit=sum(r[0] for r in rows[:depth - 1]) / 1000,
+                     steady_mean=sum(r[3] for r in steady) / len(steady) / 1000 if steady else None,
+                     drain_wait=rows[-1][1] / 1000)
     for name, values in zip(("record_submit", "wait", "gpu", "batch"), zip(*rows)):
         stats[name] = None if name == "gpu" and not min(values) else median(values) / 1000
     if diagnostics:
@@ -94,7 +112,7 @@ def report(folder, index, require_vkd3d, batch_split=False, wait_diag=False):
     for stem, key in sweep(index):
         case, stats = parse(folder / (stem + ".txt"), key, wait_diag)
         if identity is not None and identity != case:
-            raise ValueError(f"mismatched ABI, device, workload, timestamps or output in {stem}")
+            raise ValueError(f"mismatched ABI, device, workload, timestamps, depth or output in {stem}")
         identity = case
         if require_vkd3d and key.startswith("dx"):
             version = vkd3d_build(folder / (stem + ".log"))
@@ -121,6 +139,8 @@ def main():
     p.add_argument("--prefix", default="", help="loader and arguments, shared by both APIs")
     p.add_argument("--index", type=int, default=0, help="case number when reading saved output")
     p.add_argument("--require-vkd3d", action="store_true")
+    p.add_argument("--inflight", type=int, choices=range(1, 5),
+                   help="batches in flight, or expected depth when reading")
     p.add_argument("--batch-split", action="store_true",
                    help="vary PANVK_G2_BATCH_SPLIT with alpha-one enabled, or label old logs this way")
     p.add_argument("--wait-diag", action="store_true",
@@ -135,6 +155,8 @@ def main():
     else:
         if not args.draw or args.index:
             p.error("new sweeps need --draw and use case index 0")
+        if int(args.draw[5]) < (args.inflight or 1):
+            p.error("samples must cover every in-flight slot")
         suffix = {"wine": ".exe", "linux-arm64": "-arm64", "linux-host": "-host"}[args.target]
         args.out.mkdir()
         (args.out / "draw_mode.json").write_text(json.dumps(
@@ -149,6 +171,8 @@ def main():
                 command = [*shlex.split(args.prefix), str(exe), *args.draw]
                 if args.no_timestamps:
                     command.append("--no-timestamps")
+                if args.inflight:
+                    command.append(f"--inflight={args.inflight}")
                 with (args.out / (stem + ".txt")).open("xb") as stdout, \
                      (args.out / (stem + ".log")).open("xb") as stderr:
                     start = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
@@ -157,6 +181,8 @@ def main():
                     end = time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW)
                 print(stem, start, end, file=times, flush=True)
     result = report(args.out, args.index, args.require_vkd3d, args.batch_split, args.wait_diag)
+    if (args.target != "read" or args.inflight) and result.get("inflight", 1) != (args.inflight or 1):
+        raise ValueError("unexpected client in-flight depth")
     if args.target != "read":
         workload = [result[k] for k in ("width", "height", "layers", "draws", "samples")]
         if (result["abi"] != args.target or result["blend"] != args.draw[0] or
