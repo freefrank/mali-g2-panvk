@@ -195,6 +195,7 @@ struct pan_kmod_kbase_cs_call {
    /* Drop what the GPU caches hold first: an earlier submission still runs, so the flush at its
     * end is yet to come, and the host may have written since. */
    bool flush;
+   bool signal_before;
 };
 
 /* Writes the calls into the rings in order, then a completion signal on every queue that has a

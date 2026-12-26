@@ -3345,6 +3345,56 @@ kbase_csf_emit(struct kbase_csf_ring *r, uint64_t ins)
    r->insert += 8;
 }
 
+static bool
+kbase_csf_signal_queues(struct pan_kmod_kbase_csf_group *g, uint32_t mask, uint32_t slot,
+                        uint64_t *target)
+{
+   const unsigned K = g->kdev->csif.cs_reg_count - 4;
+   const uint64_t A = (uint64_t)K, V = (uint64_t)K + 2;
+
+   u_foreach_bit(q, mask) {
+      struct kbase_csf_ring *r = &g->ring[q];
+      /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
+       * before it never lands and the submission would never complete (measured: CS_EXTRACT at
+       * CS_INSERT, the seqno one short). The barrier goes before the signal. */
+      if (!kbase_csf_ring_reserve(g, r, (16 + (slot ? 8 : 0)) * 8))
+         return false;
+      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
+      {
+         const int64_t fm = debug_get_option_kbase_flush_mode();
+         const uint64_t mode = fm == 1 ? ((1u << 4) | 1u)
+                             : fm == 2 ? ((3u << 4) | 3u)
+                                       : ((2u << 8) | (3u << 4) | 3u);
+         kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
+                                  (V << 40) | (0xffffull << 16) | mode));
+      }
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
+      if (unlikely(slot)) {
+         const unsigned at = KBASE_CSF_STAMP(slot, q, true);
+
+         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + at * 8)));
+         kbase_csf_emit(r, cs_ins(CS_OP_STORE_STATE, A << 40));
+      }
+      kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
+      kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
+      kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
+      kbase_csf_emit(r, cs_ins(CS_OP_SYNC_ADD64, (A << 40) | (V << 32) | 1u)); /* propagate */
+      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0));
+      /* Up to the next cache line with NOPs, as panthor pads its jobs: the command frontend's
+       * prefetcher reads whole 64-byte lines, and the part of a line written after it read the
+       * line is never seen. Measured on the Mali-G720: a submission whose first instructions
+       * shared a line with the previous one's end ran without its CALLs (the subqueue sync
+       * objects skipped the frame), and the next one then waited forever for it. */
+      while (r->insert % 64)
+         kbase_csf_emit(r, 0);
+      r->signals++;
+      if (target)
+         target[q] = r->signals;
+   }
+
+   return true;
+}
+
 uint64_t
 pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
                           const struct pan_kmod_kbase_cs_call *calls, unsigned nr_calls,
@@ -3410,13 +3460,14 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
    /* The rings are only written from here, one submission at a time per group: the caller
     * (a vk_queue) serialises submissions. */
    for (unsigned i = 0; i < nr_calls; i++) {
+      if (calls[i].signal_before && !kbase_csf_signal_queues(g, mask, 0, NULL))
+         return 0;
       if (!calls[i].size)
          continue;
       struct kbase_csf_ring *r = &g->ring[calls[i].queue];
       if (!kbase_csf_ring_reserve(g, r, (3 * PAN_KMOD_KBASE_CSF_MAX_QUEUES + 8) * 8))
          return 0;
       u_foreach_bit(w, calls[i].wait_queues & BITFIELD_MASK(g->nr_queues)) {
-         /* signals only moves once every call is written. */
          if (!g->ring[w].signals)
             continue;
          kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + w * 64)));
@@ -3444,43 +3495,8 @@ pan_kmod_kbase_csf_submit(struct pan_kmod_kbase_csf_group *g,
 
    struct kbase_csf_sub sub = {.mask = mask, .fence_fd = -1, .done = done, .data = data,
                                .stamped = stamped, .slot = slot};
-   u_foreach_bit(q, mask) {
-      struct kbase_csf_ring *r = &g->ring[q];
-      /* After a fault the firmware skips everything up to the next ERROR_BARRIER, so a signal
-       * before it never lands and the submission would never complete (measured: CS_EXTRACT at
-       * CS_INSERT, the seqno one short). The barrier goes before the signal. */
-      if (!kbase_csf_ring_reserve(g, r, (16 + (slot ? 8 : 0)) * 8))
-         return 0;
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE32, V << 48));
-      {
-         const int64_t fm = debug_get_option_kbase_flush_mode();
-         const uint64_t mode = fm == 1 ? ((1u << 4) | 1u)
-                             : fm == 2 ? ((3u << 4) | 3u)
-                                       : ((2u << 8) | (3u << 4) | 3u);
-         kbase_csf_emit(r, cs_ins(CS_OP_FLUSH_CACHE2,
-                                  (V << 40) | (0xffffull << 16) | mode));
-      }
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0xffffull << 16));
-      if (unlikely(slot)) {
-         const unsigned at = KBASE_CSF_STAMP(slot, q, true);
-
-         kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + at * 8)));
-         kbase_csf_emit(r, cs_ins(CS_OP_STORE_STATE, A << 40));
-      }
-      kbase_csf_emit(r, cs_ins(CS_OP_ERROR_BARRIER, 0));
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (A << 48) | (g->seq_va + q * 64)));
-      kbase_csf_emit(r, cs_ins(CS_OP_MOVE48, (V << 48) | 1));
-      kbase_csf_emit(r, cs_ins(CS_OP_SYNC_ADD64, (A << 40) | (V << 32) | 1u)); /* propagate */
-      kbase_csf_emit(r, cs_ins(CS_OP_WAIT, 0));
-      /* Up to the next cache line with NOPs, as panthor pads its jobs: the command frontend's
-       * prefetcher reads whole 64-byte lines, and the part of a line written after it read the
-       * line is never seen. Measured on the Mali-G720: a submission whose first instructions
-       * shared a line with the previous one's end ran without its CALLs (the subqueue sync
-       * objects skipped the frame), and the next one then waited forever for it. */
-      while (r->insert % 64)
-         kbase_csf_emit(r, 0);
-      sub.target[q] = ++r->signals;
-   }
+   if (!kbase_csf_signal_queues(g, mask, slot, sub.target))
+      return 0;
 
    pthread_mutex_lock(&c->lock);
    sub.seq = g->next_seq++;

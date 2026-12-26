@@ -1896,6 +1896,8 @@ struct g2_carry {
    uint64_t report_ns;
 };
 
+DEBUG_GET_ONCE_BOOL_OPTION(g2_batch_split, "PANVK_G2_BATCH_SPLIT", false)
+
 enum g2_carry_stat {
    G2_CARRY_CMDBUF,
    G2_CARRY_IDLE,
@@ -2169,6 +2171,7 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
 #if PAN_ARCH == 15
       uint32_t vt_waits = 0;
       bool vt_flush = false;
+      bool signal_before = false;
 
       if (carry) {
          /* Without vertex/tiler work there is nothing to hold back, nor to wait on its behalf. */
@@ -2177,8 +2180,13 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
          bool split = false;
          for (uint32_t k = 0; k < 2; k++)
             split |= carry->q[k].here && (vt_waits & BITFIELD_BIT(PANVK_SUBQUEUE_FRAGMENT + k));
-         if (split) {
-            /* Queues signal at the end of a submission only: what comes before goes first. */
+         if (split && !utrace && vk_submit->command_buffer_count <= 4 &&
+             debug_get_option_g2_batch_split()) {
+            signal_before = true;
+            if (panvk_g2_diagnostics)
+               panvk_g2_trace("batch_split cb=%u/%u waits=%u", i,
+                              vk_submit->command_buffer_count, vt_waits);
+         } else if (split) {
             pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
             const uint64_t seq =
                pan_kmod_kbase_csf_submit(queue->kbase_group, calls, nr_calls,
@@ -2207,12 +2215,16 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
             .size = cs_root_chunk_size(b),
             .addr = cs_root_chunk_gpu_addr(b),
 #if PAN_ARCH == 15
+            .signal_before = signal_before,
             .wait_queues = j == PANVK_SUBQUEUE_VERTEX_TILER ? vt_waits : 0,
             /* Bit 9 (pricing only, unsafe): no flush ahead of the vertex/tiler work. */
             .flush = j == PANVK_SUBQUEUE_VERTEX_TILER && vt_flush &&
                      !(panvk_per_arch(g2_vt_track)() & 512),
 #endif
          };
+#if PAN_ARCH == 15
+         signal_before = false;
+#endif
       }
 
       for (uint32_t j = 0; utrace && j < PANVK_SUBQUEUE_COUNT; j++) {
