@@ -739,6 +739,22 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 
 ## 离线分析
 
+### 片元全屏回放（2.72 §147）
+
+在空目录中准备本地捕获的 `clearing_tree_canopy-a.spv` 和 `clearing_tree_trunk-a.spv`，分别命名为 `canopy.fs` 和 `trunk.fs`。设 `REPO`、`FSRUN`、`DRIVER` 为仓库、[vulkan_fsrun](../vulkan_fsrun.c) 和驱动库的绝对路径。[生成脚本](../fixtures/fsrun_surface.py) 用 glslangValidator 和 spirv-val 编译、验证两套[顶点输出](../fixtures/fsrun_surface.vert)。把生成的文件与两个片元模块放在同一工作目录。
+
+```sh
+python3 "$REPO/tools/fixtures/fsrun_surface.py"
+for i in canopy trunk; do
+  FSRUN_VERTEX_COMPONENTS=4,4 FSRUN_VERTEX_FILE=args.bin FSRUN_VS="$i.vert.spv" \
+  FSRUN_ROBUST=1 FSRUN_CCLEAR=1 FSRUN_TEX_SIZE=256x256 \
+  FSRUN_UBO_s1b0=frame.bin FSRUN_UBO_s0b9=zero.bin FSRUN_DUMP="$PWD/$i.raw" \
+  "$FSRUN" "$DRIVER" "$i.fs" 256 256 1 101
+done
+```
+
+每档单独保存并比较完整 R32G32_UINT 回读（524288 字节），检查不同像素值的数量，排除仅清屏。计时去掉 `FSRUN_DUMP`、`FSRUN_CCLEAR`，设 `FSRUN_PASSES=4`，末四个参数改为 `1024 512 10 101`。顶点属性、纹理和常量均为合成输入，耗时只用于同一片元模块的对照。
+
 ### 顶点阶段按索引读取 UBO
 
 exp482a 起分别设置 `PAN_G2_UBO_PUSH=23`（默认）和 `PAN_G2_UBO_PUSH=87`（开启位 6）运行下列对照。两档都用同一个驱动文件。
