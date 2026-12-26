@@ -224,6 +224,7 @@ struct spill_ctx {
     */
    dist_t cmp_dist_min_remat_dst;
    bool prefer_backed;
+   bool spill_header_phi;
 };
 
 static inline struct spill_block *
@@ -1157,6 +1158,39 @@ validate_next_use_info(UNUSED bi_context *ctx,
 #endif
 }
 
+static bool
+g2_spill_header_phi(struct spill_ctx *ctx, unsigned v)
+{
+   if (!ctx->spill_header_phi || node_size(ctx, v) != 1 ||
+       ctx->ssa_def_blocks[v] != ctx->block ||
+       ctx->ssa_defs[v]->op != BI_OPCODE_PHI ||
+       BITSET_TEST(ctx->spill_map_store, v))
+      return false;
+
+   struct spill_block *sb = spill_block(ctx, ctx->block);
+   dist_t first = search_next_uses(&sb->next_use_in, v);
+   if (first <= ctx->ip || first == DIST_INFINITY)
+      return false;
+
+   bi_foreach_predecessor(ctx->block, pred) {
+      if (bi_num_successors(*pred) != 1)
+         return false;
+   }
+
+   for (unsigned i = 0; i < sb->nW_entry; ++i) {
+      if (sb->W_entry[i] != v)
+         continue;
+
+      bi_instr *phi = ctx->ssa_defs[v];
+      phi->dest[0] = bi_index_as_mem(phi->dest[0], ctx);
+      sb->W_entry[i] = sb->W_entry[--sb->nW_entry];
+      BITSET_SET(ctx->spill_map_store, v);
+      return true;
+   }
+
+   return false;
+}
+
 /*
  * Limit the register file W to maximum size m by evicting registers.
  */
@@ -1222,10 +1256,12 @@ limit(struct spill_ctx *ctx, bi_instr *I, unsigned m)
           * another use
           */
          if (!BITSET_TEST(ctx->S, v) && candidates[i].dist < DIST_INFINITY) {
-            bi_cursor c =
-               choose_spill_position(ctx, v, bi_before_instr(I), ctx->block);
-            bi_builder b = bi_init_builder(ctx->shader, c);
-            insert_spill(&b, ctx, v);
+            if (!g2_spill_header_phi(ctx, v)) {
+               bi_cursor c =
+                  choose_spill_position(ctx, v, bi_before_instr(I), ctx->block);
+               bi_builder b = bi_init_builder(ctx->shader, c);
+               insert_spill(&b, ctx, v);
+            }
             BITSET_SET(ctx->S, v);
          }
 
@@ -1505,8 +1541,8 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
    bi_instr **remat = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
    uint32_t *sizes = rzalloc_array(memctx, uint32_t, ctx->ssa_alloc);
 
-   const bool prefer_backed = ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
-                              !ctx->nir->info.internal && (pan_g2_spill() & BITFIELD_BIT(8));
+   const unsigned fs_spill = ctx->arch == 15 && ctx->stage == MESA_SHADER_FRAGMENT &&
+                             !ctx->nir->info.internal ? pan_g2_spill() : 0;
    const bool uniform_convert = ctx->arch == 15 && ctx->stage == MESA_SHADER_COMPUTE &&
                                 (pan_g2_spill() & BITFIELD_BIT(7));
    /* now record instructions that can be easily re-materialized */
@@ -1575,7 +1611,8 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
          .cmp_dist_min_remat_dst = 0,
-         .prefer_backed = prefer_backed,
+         .prefer_backed = fs_spill & BITFIELD_BIT(8),
+         .spill_header_phi = block->loop_header && (fs_spill & BITFIELD_BIT(9)),
       };
 
       compute_w_entry(&sctx);
