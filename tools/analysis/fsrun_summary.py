@@ -123,7 +123,7 @@ def window_clocks(samples):
         times.append(row[0])
         previous_end = row[4]
 
-    def average(run):
+    def average(run, *, steady=False):
         start, end = run["start"], run["end"]
         lo = bisect_right(times, start) - 1
         hi = bisect_left(times, end)
@@ -134,6 +134,8 @@ def window_clocks(samples):
             row = samples[i]
             if (times[i+1] - row[0] > 5_000_000 or row[4] - row[0] > 800_000
                     or not all(row[1:4])):
+                return None
+            if steady and any(row[j] != samples[lo][j] for j in (1, 2, 3)):
                 return None
             duration = min(end, times[i+1]) - max(start, row[0])
             for j in range(3):
@@ -167,6 +169,7 @@ def paired_metrics(runs, baseline, graphics, clocks=None):
                    metrics=metric_changes(pairs, graphics))
         if average:
             matched = []
+            steady = []
             missing = 0
             for first, a, b in pairs:
                 x, y = average(a), average(b)
@@ -174,9 +177,13 @@ def paired_metrics(runs, baseline, graphics, clocks=None):
                     missing += 1
                 elif all(abs(u - v) <= 0.05 * max(u, v) for u, v in zip(x, y)):
                     matched.append((first, a, b))
+                    if (x == y and average(a, steady=True) is not None
+                            and average(b, steady=True) is not None):
+                        steady.append((first, a, b))
             row["clock_matched"] = dict(pairs=len(matched), incomplete=missing,
                                         outside_band=len(pairs) - missing - len(matched),
                                         metrics=metric_changes(matched, graphics))
+            row["clock_steady"] = dict(pairs=len(steady), metrics=metric_changes(steady, graphics))
         if not graphics:
             row["no_fragment_pairs"] = len(quiet)
             if 0 < len(quiet) < len(pairs):
@@ -297,7 +304,8 @@ def main():
     parser.add_argument("--window-totals", action="store_true",
                         help="include 512 raw counter totals for each retained window in compact JSON")
     parser.add_argument("--clocks", type=Path,
-                        help="also summarize pairs within 5%% on all three clock domains "
+                        help="also summarize pairs within 5%% and the subset with identical, "
+                             "steady readings on all three clock domains "
                              "using JSON rows [start_ns, core, top, ddr, end_ns]")
     args = parser.parse_args()
     if args.skip < 0:

@@ -46,6 +46,24 @@ class FsrunSummaryTest(unittest.TestCase):
         subset = report["clock_matched"]
         self.assertEqual((subset["pairs"], subset["incomplete"], subset["outside_band"]), (1, 1, 1))
         self.assertEqual(subset["metrics"]["submit_us"]["median_pct"], 20)
+        self.assertEqual(report["clock_steady"], dict(pairs=0, metrics={}))
+
+    def test_steady_clocks_reject_equal_averages_with_transitions(self):
+        lines, rows, clocks = [], [], []
+        for i, mode in enumerate(("ref", "opt", "opt", "ref")):
+            t = i * 10
+            lines.extend(log(mode, t, t+10, us=8 if i == 2 else 10).splitlines())
+            rows.append(sample(t, 10))
+            for j, x in enumerate(range(t, t+10, 2)):
+                core = (90, 110, 100, 100, 100)[j] if not i else 100
+                clocks.append([x, core, 100, 100, x])
+        clocks.append([40, 100, 100, 100, 40])
+        report = summarize(lines, io.BytesIO(b"".join(rows)), paired_baseline="ref",
+                           metrics=True, clocks=clocks)["paired_metrics"][0]
+        self.assertEqual(report["clock_matched"]["pairs"], 2)
+        steady = report["clock_steady"]
+        self.assertEqual(steady["pairs"], 1)
+        self.assertEqual(steady["metrics"]["submit_us"]["by_first"], {"opt": -20})
 
     def test_graphics_traffic_and_normalized_pairs(self):
         rows, lines = [], []

@@ -1,11 +1,13 @@
 /* GPU counters sampled every few hundred microseconds, to see which part of a frame they belong to.
- * usage (root): counter_timeline <period us, 100 and up> <milliseconds> > out.bin
+ * usage: counter_timeline <period us, 100 and up> <milliseconds> > out.bin
+ * SIGINT or SIGTERM ends capture early and exports completed samples.
  * out.bin: records of 2 + 4 * 128 little-endian u64: start and end (CLOCK_MONOTONIC_RAW, ns), then the counters of
  * the front end, tiler, L2 (summed over the slices) and shader core (summed over the cores) blocks.
  * Read it with tools/analysis/cnttl.py. */
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -28,8 +30,19 @@ struct block_meta { uint8_t type, idx, set, pad; uint32_t state, offset, pad2; }
 
 #define DIE(...) do { fprintf(stderr, __VA_ARGS__); fprintf(stderr, ": %s\n", strerror(errno)); return 1; } while (0)
 
+static volatile sig_atomic_t stop_requested;
+
+static void request_stop(int sig)
+{
+   (void)sig;
+   stop_requested = 1;
+}
+
 int main(int argc, char **argv)
 {
+   struct sigaction action = {.sa_handler = request_stop, .sa_flags = SA_RESTART};
+   sigemptyset(&action.sa_mask);
+   if (sigaction(SIGINT, &action, NULL) || sigaction(SIGTERM, &action, NULL)) DIE("sigaction");
    uint64_t period = (argc > 1 ? strtoull(argv[1], 0, 0) : 200) * 1000, ms = argc > 2 ? strtoull(argv[2], 0, 0) : 500;
    int fd = open("/dev/mali0", O_RDWR | O_CLOEXEC);
    if (fd < 0) DIE("mali0");
@@ -56,11 +69,16 @@ int main(int argc, char **argv)
 
    size_t rec = 2 + 4 * 128, cap = ms * 1000000 / period + 16, n = 0;
    uint64_t *out = calloc(cap * rec, 8), t0 = 0, lost = 0, last = 0;
-   while (n < cap) {
+   while (n < cap && !stop_requested) {
       struct pollfd p = {.fd = r, .events = POLLIN};
-      if (poll(&p, 1, 1000) <= 0) DIE("poll after %zu samples", n);
+      int ready = poll(&p, 1, 1000);
+      if (ready < 0 && errno == EINTR) continue;
+      if (ready <= 0) DIE("poll after %zu samples", n);
       struct access a;
-      if (ioctl(r, _IOR(0xBF, 1, struct access), &a)) { if (errno == EAGAIN) continue; DIE("get"); }
+      if (ioctl(r, _IOR(0xBF, 1, struct access), &a)) {
+         if (errno == EAGAIN || errno == EINTR) continue;
+         DIE("get");
+      }
       uint64_t *o = out + n * rec;
       memset(o, 0, rec * 8);
       for (uint8_t *m = map + a.offset; *(uint16_t *)m; m += msize) {
@@ -77,14 +95,15 @@ int main(int argc, char **argv)
             for (int i = 0; i < 128; i++) o[2 + b->type * 128 + i] += val[i];
          }
       }
-      if (ioctl(r, _IOW(0xBF, 0x10, struct access), &a)) DIE("put");
+      while (ioctl(r, _IOW(0xBF, 0x10, struct access), &a))
+         if (errno != EINTR) DIE("put");
       if (!t0) t0 = o[0];
       n++;
       if (o[1] - t0 > ms * 1000000) break;
    }
    c.cmd = 2;
    ioctl(r, _IOW(0xBF, 0, struct cmd), &c);
-   fwrite(out, rec * 8, n, stdout);
+   if (fwrite(out, rec * 8, n, stdout) != n || fflush(stdout)) DIE("write");
    fprintf(stderr, "%zu samples, %llu lost, metadata item %u bytes\n", n, (unsigned long long)lost, msize);
-   return 0;
+   return n ? 0 : 1;
 }
