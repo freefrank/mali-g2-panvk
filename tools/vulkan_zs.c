@@ -5,8 +5,11 @@
  * 8 increment stencil on stencil failure, 16 enable zero depth bias, 32 occlusion query,
  * 64 increment stencil on pass, 128 disable depth testing, 256 SSBO atomic before discard,
  * 512 depth clamp to [0.25,0.75], 1024 clamp to [0,0.5], 2048 clamp to [0.5,1].
+ * 4096 stencil EQUAL against the original 0x20, no stencil writes (4224 disables depth).
  * Clamp cases use a depth offset of 0.5 to cross the viewport bounds. Flags may be combined.
  * Defaults sweep every layout and compare with separate and combined cases, twice.
+ * ZS_TIMING=1 measures the second pass at 1280x736. Select one layout, compare and flag
+ * combination without SSBO writes (their shader uses a fixed 64-pixel stride).
  * The host predicts color, depth, stencil, occlusion, and per-pixel atomic results. Run with
  * PANVK_G2_ZS_EXP=0 and 1. Mode 2 is an unsafe negative control and should fail.
  */
@@ -20,8 +23,7 @@
 #include <string.h>
 #include "zs_spv.h"
 
-#define W 64
-#define H 48
+static unsigned W = 64, H = 48;
 #define PIXELS (W * H)
 #define CHECK(call) do { VkResult r_ = (call); if (r_ != VK_SUCCESS) { \
    fprintf(stderr, "%s:%d: %s: %d\n", __FILE__, __LINE__, #call, r_); exit(1); } } while (0)
@@ -34,7 +36,8 @@
    F(vkBeginCommandBuffer) F(vkEndCommandBuffer) F(vkCmdPipelineBarrier) F(vkCmdBeginRenderPass) \
    F(vkCmdEndRenderPass) F(vkCmdBindPipeline) F(vkCmdPushConstants) F(vkCmdDraw) \
    F(vkCmdCopyImageToBuffer) F(vkCreateFence) F(vkResetFences) F(vkQueueSubmit) F(vkWaitForFences) \
-   F(vkCreateQueryPool) F(vkCmdResetQueryPool) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkGetQueryPoolResults)
+   F(vkCreateQueryPool) F(vkCmdResetQueryPool) F(vkCmdBeginQuery) F(vkCmdEndQuery) F(vkGetQueryPoolResults) \
+   F(vkCmdWriteTimestamp)
 /* The SSBO is also present in the layout used by shaders without side effects. */
 #define DESCRIPTOR_FUNCS(F) \
    F(vkCreateDescriptorSetLayout) F(vkCreateDescriptorPool) F(vkAllocateDescriptorSets) \
@@ -113,12 +116,13 @@ pipeline(unsigned shader, VkCompareOp op, unsigned flags)
    VkStencilOpState stencil = {.failOp = flags & 8 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
       .passOp = flags & 64 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
       .depthFailOp = flags & 4 ? VK_STENCIL_OP_INCREMENT_AND_CLAMP : VK_STENCIL_OP_KEEP,
-      .compareOp = flags & 8 ? VK_COMPARE_OP_NEVER : VK_COMPARE_OP_ALWAYS,
-      .compareMask = 255, .writeMask = 255, .reference = 0};
+      .compareOp = flags & 4096 ? VK_COMPARE_OP_EQUAL :
+                   flags & 8 ? VK_COMPARE_OP_NEVER : VK_COMPARE_OP_ALWAYS,
+      .compareMask = 255, .writeMask = 255, .reference = flags & 4096 ? 0x20 : 0};
    VkPipelineDepthStencilStateCreateInfo depth = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
       .depthTestEnable = !(flags & 128), .depthWriteEnable = !(flags & 1), .depthCompareOp = op,
-      .stencilTestEnable = (flags & 76) != 0, .front = stencil, .back = stencil};
+      .stencilTestEnable = (flags & (76 | 4096)) != 0, .front = stencil, .back = stencil};
    VkPipelineColorBlendAttachmentState ba = {.colorWriteMask = VK_COLOR_COMPONENT_R_BIT};
    VkPipelineColorBlendStateCreateInfo blend = {
       .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -142,10 +146,17 @@ main(int argc, char **argv)
    const int only_compare = argc > 3 ? atoi(argv[3]) : -1;
    const int only_flags = argc > 4 ? atoi(argv[4]) : -1;
    const int iterations = argc > 5 ? atoi(argv[5]) : 2;
-   const unsigned flags_list[] = {0, 1, 2, 4, 8, 16, 32, 64, 128, 6, 10, 66,
+   const unsigned flags_list[] = {0, 1, 2, 4, 8, 16, 32, 64, 128, 192, 194, 6, 10, 66,
       256, 258, 260, 264, 288, 320, 512, 1024, 2048, 514, 1026, 2050, 768, 1280, 2304};
    if (only_layout < -1 || only_layout > 3 || only_compare < -1 || only_compare > 7 ||
-       only_flags < -1 || only_flags > 4095 || iterations < 1 || iterations > 100) return 2;
+       only_flags < -1 || only_flags > 8191 || iterations < 1 || iterations > 100 ||
+       (only_flags >= 0 && (only_flags & 4096) && (only_flags & 76))) return 2;
+   const int timing = getenv("ZS_TIMING") && !strcmp(getenv("ZS_TIMING"), "1");
+   if (timing) {
+      if (only_layout < 0 || only_compare < 0 || only_flags < 0 || (only_flags & 256)) return 2;
+      W = 1280;
+      H = 736;
+   }
 
    void *library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
    if (!library) { fprintf(stderr, "%s\n", dlerror()); return 1; }
@@ -202,8 +213,13 @@ main(int argc, char **argv)
    vkGetPhysicalDeviceQueueFamilyProperties(physical, &queue_count, families);
    uint32_t family = 0;
    while (family < queue_count && !(families[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) family++;
+   const uint32_t bits = family < queue_count ? families[family].timestampValidBits : 0;
    free(families);
    if (family == queue_count) return 1;
+   if (timing && !bits) {
+      fprintf(stderr, "Graphics timestamps unsupported\n");
+      return 1;
+   }
    float priority = 1;
    VkDeviceQueueCreateInfo qi = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
       .queueFamilyIndex = family, .queueCount = 1, .pQueuePriorities = &priority};
@@ -336,6 +352,12 @@ main(int argc, char **argv)
       .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = 1};
    VkQueryPool query_pool;
    CHECK(vkCreateQueryPool(device, &qci, NULL, &query_pool));
+   VkQueryPool timestamps = VK_NULL_HANDLE;
+   if (timing) {
+      qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+      qci.queryCount = 2;
+      CHECK(vkCreateQueryPool(device, &qci, NULL, &timestamps));
+   }
    unsigned cases = 0, failed = 0, skipped = 0;
    uint64_t mismatches = 0;
    for (int depth_layout = 0; depth_layout < 4; depth_layout++) {
@@ -360,6 +382,7 @@ main(int argc, char **argv)
                VkCommandBufferBeginInfo begin = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
                CHECK(vkBeginCommandBuffer(cmd, &begin));
                vkCmdResetQueryPool(cmd, query_pool, 0, 1);
+               if (timing) vkCmdResetQueryPool(cmd, timestamps, 0, 2);
                VkImageMemoryBarrier images_to_att[2];
                for (unsigned i = 0; i < 2; i++)
                   images_to_att[i] = (VkImageMemoryBarrier){.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -384,6 +407,7 @@ main(int argc, char **argv)
                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
                                     0, 1, &barrier, 0, NULL, 0, NULL);
                rbi.renderPass = passes[1];
+               if (timing) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 0);
                vkCmdBeginRenderPass(cmd, &rbi, VK_SUBPASS_CONTENTS_INLINE);
                vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, test);
                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &descriptor, 0, NULL);
@@ -392,6 +416,7 @@ main(int argc, char **argv)
                vkCmdDraw(cmd, 3, 1, 0, 0);
                if (flags & 32) vkCmdEndQuery(cmd, query_pool, 0);
                vkCmdEndRenderPass(cmd);
+               if (timing) vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, timestamps, 1);
                barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
                vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                                     0, 1, &barrier, 0, NULL, 0, NULL);
@@ -413,6 +438,13 @@ main(int argc, char **argv)
                   .commandBufferCount = 1, .pCommandBuffers = &cmd};
                CHECK(vkQueueSubmit(queue, 1, &si, fence));
                CHECK(vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_C(30000000000)));
+               if (timing) {
+                  uint64_t ticks[2];
+                  CHECK(vkGetQueryPoolResults(device, timestamps, 0, 2, sizeof(ticks), ticks,
+                     sizeof(ticks[0]), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
+                  uint64_t delta = (ticks[1] - ticks[0]) & (UINT64_MAX >> (64 - bits));
+                  printf("ZS_TIME iter=%d gpu_us=%.3f\n", iter, delta * (double)props.limits.timestampPeriod / 1000);
+               }
                uint64_t bad = 0, passed = 0;
                for (unsigned y = 0; y < H; y++) {
                   for (unsigned x = 0; x < W; x++) {

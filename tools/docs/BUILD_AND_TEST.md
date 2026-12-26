@@ -637,6 +637,13 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 - 屏障和地址追踪（`PANVK_G2_VT_TRACK`、`BARRIER_*`）：[chain390.sh](../device/chains/chain390.sh) `<标签> "<值>..."` 跑 `vulkan_vtdep`（`tools/vtdep-build.sh`），每个值单跑一次、8 个进程同时跑一次；`<值>/1`、`<值>/2` 把每帧切成更多命令缓冲。全部要 0 错，负对照 `skip6` 必须出错。`VTDEP_PUSH=1` 改用 push 描述符绑定（Eden 的绑法）。`VTDEP_EVENT=5` / `6` 用源和目的都是全部阶段的 SetEvent + WaitEvents 代替屏障（Eden `WaitForIdle` 的做法，新旧两种接口）。`mrg-full` 先用六组不相干的拷贝和 pass 把令牌占满，再改写前一个 pass 还在读的内存。编译要在装了 NDK 的 WSL 发行版 `Ubuntu-26.04` 里跑；编完 `tools/vtdep_spv.h` 只是重新生成，不用提交。写入方有计算、片元、拷贝、经图像的拷贝和 `vkCmdFillBuffer`（fill 只配读第 8 个字的读取方）（2.70 §47、§48）。
 - 提交顺序和 multiview：`vulkan_order <驱动> [order|view|all|lost] [次数]`（`tools/order-build.sh`），结尾要是 `ORDER_RESULT PASS`。改动提交、fence 或顶点输入寄存器后跑；`lost` 要带 `PANVK_G2_DIAGNOSTICS=1 KBASE_CSF_TEST_LOST=20`（2.69 §137）。
 - 屏障和写回相关的开关：在 8 个进程的负载下跑 `vulkan_unatt` 各模式，单跑回归看不出问题。
+- **分平面深度和模板（2.72 §145）**。在仓库根目录用 `sh tools/zs-build.sh` 生成 `tools/build/bin/vulkan_zs`。设备端运行 `./vulkan_zs "$DRIVER" -1 -1 -1 2`，默认 64×48，遍历 4 种布局、8 种比较、29 组 flags，各跑两次。新增 192（关闭深度测试，通过时递增模板）和 194（另加 discard）。实机 `PANVK_G2_PASS_MERGE=0/1` 与 `PANVK_G2_UNUSED_ATT=3/35` 四种组合各 1856 例零错误。
+
+  ```sh
+  ZS_TIMING=1 PANVK_G2_PASS_MERGE=0 PANVK_G2_UNUSED_ATT=35 ./vulkan_zs "$DRIVER" 0 1 192 16
+  ```
+
+  对照组用 `PANVK_G2_UNUSED_ATT=3`，另将 192 分别换成 1（深度只读）、0（深度可写）、64（深度与模板都用）、4224（只做模板 EQUAL，保留原值）。4096 表示模板等于初始值 0x20 时通过，不能与 4、8、64 组合。计时模式要求指定单一布局、比较和 flags，因 SSBO 着色器行距固定为 64 像素，flags 不能含 256。在 1280×736 下用第二个 pass 前后的 `BOTTOM_OF_PIPE` 时间戳输出 `ZS_TIME` 的 `gpu_us`，仍逐像素核对。追踪中 `endpass` 的 `zsusemask` 表示使用情况，`zsskipstore`、`zsskipload` 分别表示拟跳过的写回和预载（深度 2、模板 4）。合并等后续处理会影响实际发出的命令，单看候选掩码不能确认已跳过。
 - 单个 shader：`vulkan_fsrun <驱动> <spv> <宽> <高> <帧数> [格式]`，`FSRUN_PASSES`、`FSRUN_DUMP` 等见源码开头。数值检查的例子：`fixtures/fsrun_logexp.frag` 加 `fsrun_logexp.py`。原厂驱动不要跑用到 set 1 资源的 TOTK shader（GPU 缺页）。
 - **复用进程做配对测试（2.72 §90）**。在 POSIX 环境用 [fsrun_pair.py](../analysis/fsrun_pair.py) 分别启动 `old.so` 和 `new.so`。先启动 `counter_timeline`，让 `perf.bin` 覆盖所有计时窗口，采样结束后再汇总。片元示例用 §88 的 `p3-15.spv`。
 
