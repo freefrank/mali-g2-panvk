@@ -476,6 +476,8 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    加 `--paired-baseline 0` 时，同一用例按时间顺序每两次配成一对，基线和实验档可正反交替，不同用例可选不同实验档。只在计数器尾部未覆盖时剔除整对，仍核对输出哈希、采样连续性及同用例的 `frames`、`passes`。`pairs` 列出剔除对数 `dropped_pairs`、逐对提交加等待差 `delta_us`（实验档减基线）及差值的中位数 `median_delta_us`。
 
+   如果计数器提前结束，导致某个 `case@N` 完全没有可用配对，默认报错。用原始日志复算时，可在 `--paired-baseline 0` 后加 `--allow-empty-sessions`（2.72 §159）。同一用例的其他编号会话须至少保留一对，且各会话的实验档、输出哈希、帧数和 pass 数必须一致。先看 `dropped_sessions` 中的会话名、剔除对数和原因。缺失会话仍列在 `pairs` 中，两个中位数均为 `null`，不参与汇总。
+
 3. **把计算派发与离线编译结果对上。** 从抓帧的 `vkCreateDevice` 调用查 `VkDeviceCreateInfo.pEnabledFeatures.robustBufferAccess`，或沿 `pNext` 查 `VkPhysicalDeviceFeatures2.features.robustBufferAccess`。按实际启用值设置 [vulkan_csbench](../vulkan_csbench.c) 的 `CSB_ROBUST`。Tiny Glade 为 1。用 `CSB_STATS=1` 通过 `VK_KHR_pipeline_executable_properties` 读取最终管线统计。这两个选项默认都关。
 
    在 WSL 中将 `LIB`、`CSBENCH` 和 `SPV_DIR` 分别设为 Linux arm64 驱动库、同架构的 `vulkan_csbench` 和计算着色器目录的绝对路径。下面对照 2.72 §26 的首末两组。每个进程把标准输出和错误合并到独立的 `*.txt`，两组各用一个新目录。基线的开关要能复现采集时的机器码。exp477b 起 Linux 版默认按使用次数选择 v15 计算着色器的 FAU 常量。复测旧版时固定 `PAN_G2_BDA_PUSH=5`。单独测位 7 时对照 5 和 133，保持 `PAN_G2_ISEL` 位 11 关闭，否则两档都会按次数选择（2.72 §72）。
@@ -938,7 +940,7 @@ python3 -B tools/analysis/check_dispatch.py /root/mali-g2-project/driver/build-h
 
 贴花回放用 `FSRUN_VS=vary16.spv FSRUN_CCLEAR=1` 和同组 `FSRUN_UBO_b1`、`FSRUN_UBO_b3`、`FSRUN_UBO_b4`，分别设 `FSRUN_RT=0` 和 1，运行 `vulkan_fsrun "$DRIVER" real.spv 192 192 1 97 97`，再换 `decal2.spv`。每次另设独立的 `FSRUN_DUMP` 文件。计时仅用 `real.spv`，7 帧、`FSRUN_PASSES=5`，每组常量用 `--pairs 10 --sessions 2`，按双附件汇总。原始输入绑定见本地 `tools/work/tg/results518/worker.sh`。
 
-**循环入口 phi 回放（2.72 §128）。** 用 `python3 tools/fixtures/fsrun_header_phi.py "$DIR"` 生成四档 UBO。`SPV` 指向本地捕获的 `4-150da408.spv`，按[脚本](../fixtures/fsrun_header_phi.py)头部 SHA256 核对。进入 `$DIR`，用 `n=0`、`1`、`4`、`8` 分别运行，`mask` 为 Android 257 / 769 或 Linux 259 / 771。
+**循环入口 phi 回放（2.72 §128）。** 用 `python3 tools/fixtures/fsrun_header_phi.py "$DIR"` 生成四档 UBO。`SPV` 指向本地捕获的 `4-150da408.spv`，按[脚本](../fixtures/fsrun_header_phi.py)头部 SHA256 核对。进入 `$DIR`，用 `n=0`、`1`、`4`、`8` 分别运行。仅切换 `PAN_G2_SPILL` 位 9 时，`mask` 为 Android 273 / 785 或 Linux 275 / 787。复现 §128 时用 Android 257 / 769 或 Linux 259 / 771。
 
 ```sh
 FSRUN_UBO_b1=coeff.bin FSRUN_UBO_b3=params.bin FSRUN_UBO_b4="entries$n.bin" \
@@ -1237,13 +1239,17 @@ for n in 64 80 96; do
 done
 ```
 
-普通用户解压到可写、可执行的目录，进入该目录，确认 `vulkan_csrun` 有执行权限，运行 `sh spill_keep_check.sh /绝对路径/Android驱动.so --half`。脚本拒绝 root，以 `PAN_G2_SPILL` 1、5、13、17 各跑每种用例 3 次。校验哈希与重复结果，成功时显示 `All configurations match the reference`。省略 `--half` 时仅测 1、5 的普通分支。手动导出时分目录保存两组结果，给下方 CPU 检查命令分别加 `--branch` 和 `--half`。Linux 重场景对照用 3、7、15、19、51。
+普通用户解压到可写、可执行的目录，进入该目录，确认 `vulkan_csrun` 有执行权限，运行 `sh spill_keep_check.sh /绝对路径/Android驱动.so --half`。脚本拒绝 root，以 `PAN_G2_SPILL` 1、5、13、17 各跑每种用例 3 次。校验哈希与重复结果，成功时显示 `All configurations match the reference`。省略 `--half` 时仅测 1、5 的普通分支。手动导出时分目录保存两组结果，给下方 CPU 检查命令分别加 `--branch` 和 `--half`。复现早期 Linux 重场景对照用 3、7、15、19、51。
 
-单测交错 TLS 读回合并（2.72 §50、§51），在同一重视角只切换 `PAN_G2_SPILL`，Linux 用 3/67，Android 用 1/65。compute464b 中的减法用例只测 65 的输出，quick462 不覆盖此项。离线用 [tls_verify.py](../analysis/tls_verify.py) 的 `expanded_accesses` 按字比较读写方向和地址顺序，再用 `check_widths` 和 `check_waits` 检查两份机器码。合并会改变目标寄存器，默认的双文件比较还要求寄存器相同。
+**跨基本块保留溢出值（2.72 §159）。** exp546a 起 Android 和 Linux 默认开启 `PAN_G2_SPILL` 位 4。仅切换此位，Android 对照 769 / 785，Linux 对照 771 / 787。先在同一平台逐字节核对两档输出，再去掉导出选项交替计时。位 4 优先于位 2、3，单测后两位时先回退到 769 或 771。位 2 和位 4 均跳过内部计算程序。
 
-单测溢出槽压紧时，固定其他开关，Linux 对比 `PAN_G2_SPILL` 19/51，Android 对比 17/49。运行 `python tools/analysis/tls_verify.py base.bin candidate.bin --compacted-size BYTES`，用候选着色器每线程的 TLS 字节数替换 `BYTES`（可为 0）。此模式只允许直接标量 TLS 偏移变化，检查槽映射、边界和等待。
+单测交错 TLS 读回合并（2.72 §50、§51），在同一重视角只切换 `PAN_G2_SPILL`，Linux 用 787/851，Android 用 785/849。复现早期对照用 Linux 3/67、Android 1/65。compute464b 中的减法用例只测 65 的输出，quick462 不覆盖此项。离线用 [tls_verify.py](../analysis/tls_verify.py) 的 `expanded_accesses` 按字比较读写方向和地址顺序，再用 `check_widths` 和 `check_waits` 检查两份机器码。合并会改变目标寄存器，默认的双文件比较还要求寄存器相同。
+
+单测溢出槽压紧时，固定其他开关，Linux 对比 `PAN_G2_SPILL` 787/819，Android 对比 785/817。复现早期对照用 Linux 19/51、Android 17/49。运行 `python tools/analysis/tls_verify.py base.bin candidate.bin --compacted-size BYTES`，用候选着色器每线程的 TLS 字节数替换 `BYTES`（可为 0）。此模式只允许直接标量 TLS 偏移变化，检查槽映射、边界和等待。
 
 在 v15 上对比同一管线的四种编译设置。Linux 版分别用 `PAN_G2_ISEL=12288255` 和 `29065471`，与 `PAN_G2_LATENCY=96` 和 `224` 交叉。保留最终选用的代码。用 `python tools/analysis/tls_verify.py base.bin candidate.bin` 比较 `PANVK_G2_DUMP_BIN` 的两份文件，`replay_nir` 的无头二进制加 `--raw`。不传路径会运行正反例。工具比较直接 TLS 地址、每个字对应的物理寄存器和先后次序，检查宽访问的偶数起始寄存器、16 字节边界与入口可达路径上的等待。查看 `unknown` 和 `reachable` 判断解码及路径覆盖。多入口、间接地址和分歧执行仍要用设备检查。溢出统计在寄存器分配时计算，后续合并的实际消息数看最终机器码。
+
+用 `python tools/analysis/tls_verify.py --scan-reverse base.bin` 筛选反序寄存器对（2.72 §159）。只传一份机器码，`replay_nir` 输出加 `--raw`。`reverse_tls_candidates` 列出 8 字节对齐的直接 TLS 槽，要求恰有一对标量写、至少一对标量读，每对指令相邻，低地址对应奇数寄存器，高地址对应前一个偶数寄存器。遇到未知指令或不足一字的直接 TLS 访问时跳过整个程序。候选仅说明指令形状匹配，仍须另查间接别名、寄存器冲突和改写前后的输出。
 
 用 [spill_pressure.comp](../shaders/spill_pressure.comp) 跨工作组屏障保留一组中间值。必须展开循环，未展开时主要测到动态数组寻址。以下示例用主机 Vulkan 库建立参考值，`CSRUN` 指向编好的 [vulkan_csrun](../vulkan_csrun.c)，`DRIVER` 指向 ICD 的共享库。
 
