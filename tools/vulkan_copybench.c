@@ -10,6 +10,7 @@
  * Copies the dst_w x dst_h region at (0,0) of the source; the source holds noise uploaded once.
  * Output: COPYBENCH ... per_copy_us=<median over frames>
  */
+#define _POSIX_C_SOURCE 200809L
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 #include <hardware/hwvulkan.h>
@@ -18,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define CHECK(call) do { VkResult r = (call); if (r != VK_SUCCESS) { \
    fprintf(stderr, "%s failed: %d\n", #call, r); return 1; } } while (0)
@@ -58,6 +60,11 @@ main(int argc, char **argv)
       VK_FORMAT_R16G16B16A16_SFLOAT;
    int barrier = getenv("COPYBENCH_BARRIER") ? atoi(getenv("COPYBENCH_BARRIER")) : 1;
    int pattern = getenv("COPYBENCH_PATTERN") ? atoi(getenv("COPYBENCH_PATTERN")) : 0;
+   const char *layout = getenv("COPYBENCH_LAYOUT");
+   if (layout && strcmp(layout, "tiled") && strcmp(layout, "linear")) {
+      fprintf(stderr, "COPYBENCH_LAYOUT must be tiled or linear\n");
+      return 2;
+   }
    uint32_t bpp = format == VK_FORMAT_R16G16B16A16_SFLOAT ? 8 :
       format == VK_FORMAT_R32G32B32A32_SFLOAT ? 16 : 4;
    if (!sw || !sh || dw > sw || dh > sh || !dw || !dh || !copies || copies > 64 || !frames ||
@@ -135,6 +142,11 @@ main(int argc, char **argv)
          .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                   VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
          .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED};
+      if (layout) {
+         ii.tiling = !strcmp(layout, "linear") ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
+         ii.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                    VK_IMAGE_USAGE_STORAGE_BIT;
+      }
       CHECK(vkCreateImage(device, &ii, NULL, &images[i]));
       VkMemoryRequirements req;
       vkGetImageMemoryRequirements(device, images[i], &req);
@@ -226,6 +238,8 @@ main(int argc, char **argv)
       .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
       .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT};
    double samples[100];
+   struct timespec start, end;
+   if (layout) clock_gettime(CLOCK_MONOTONIC_RAW, &start);
    for (uint32_t f = 0; f < frames; f++) {
       CHECK(vkResetCommandBuffer(cmd, 0));
       CHECK(vkBeginCommandBuffer(cmd, &cbi));
@@ -247,6 +261,7 @@ main(int argc, char **argv)
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT));
       samples[f] = (double)(ts[1] - ts[0]) * props.limits.timestampPeriod / 1000.0 / copies;
    }
+   if (layout) clock_gettime(CLOCK_MONOTONIC_RAW, &end);
    long bad = -1;
    if (getenv("COPYBENCH_VERIFY") && atoi(getenv("COPYBENCH_VERIFY"))) {
       VkDeviceSize rb_size = ((VkDeviceSize)sw * sh + (VkDeviceSize)dw * dh) * bpp;
@@ -303,7 +318,10 @@ main(int argc, char **argv)
           "pattern=%d per_copy_us=%.1f min_us=%.1f gpix_s=%.2f bad_rows=%ld\n",
           sw, sh, dw, dh, format, copies, frames, barrier, pattern, samples[frames / 2], samples[0],
           mpix / samples[frames / 2] * 1e3, bad);
+   if (layout)
+      printf("COPYWINDOW layout=%s start_raw_ns=%lld end_raw_ns=%lld\n", layout,
+             start.tv_sec * 1000000000LL + start.tv_nsec, end.tv_sec * 1000000000LL + end.tv_nsec);
    vkDestroyDevice(device, NULL);
    vkDestroyInstance(instance, NULL);
-   return 0;
+   return bad > 0;
 }

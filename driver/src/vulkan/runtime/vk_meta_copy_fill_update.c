@@ -110,6 +110,15 @@ struct vk_meta_copy_buffer_info {
    uint32_t size;
 };
 
+/* Workgroup size should be selected based on the image tile size. This
+ * means we can issue threads outside the image area we want to copy
+ * from/to. This field encodes the copy IDs that should be skipped, and
+ * also serve as an adjustment for the buffer/image coordinates. */
+struct vk_meta_copy_id_range {
+   uint32_t start[3];
+   uint32_t extent[3];
+};
+
 struct vk_meta_copy_buffer_image_info {
    struct {
       uint64_t addr;
@@ -123,15 +132,7 @@ struct vk_meta_copy_buffer_image_info {
       } offset;
    } img;
 
-   /* Workgroup size should be selected based on the image tile size. This
-    * means we can issue threads outside the image area we want to copy
-    * from/to. This field encodes the copy IDs that should be skipped, and
-    * also serve as an adjustment for the buffer/image coordinates. */
-   struct {
-      struct {
-         uint32_t x, y, z;
-      } start, end;
-   } copy_id_range;
+   struct vk_meta_copy_id_range copy_id_range;
 };
 
 struct vk_meta_copy_image_fs_info {
@@ -147,15 +148,7 @@ struct vk_meta_copy_image_cs_info {
       } offset;
    } src_img, dst_img;
 
-   /* Workgroup size should be selected based on the image tile size. This
-    * means we can issue threads outside the image area we want to copy
-    * from/to. This field encodes the copy IDs that should be skipped, and
-    * also serve as an adjustment for the buffer/image coordinates. */
-   struct {
-      struct {
-         uint32_t x, y, z;
-      } start, end;
-   } copy_id_range;
+   struct vk_meta_copy_id_range copy_id_range;
 };
 
 static VkOffset3D
@@ -1022,6 +1015,45 @@ write_img(nir_builder *b, const struct vk_meta_copy_image_view *view,
       .src_type = nir_get_nir_type_for_glsl_base_type(base_type));
 }
 
+static void
+init_copy_id_range(struct vk_meta_copy_id_range *range,
+                   VkOffset3D offset, VkExtent3D extent,
+                   const uint32_t wg_size[3], uint32_t wg_count[3])
+{
+   const uint32_t origin[] = {offset.x, offset.y, offset.z};
+   const uint32_t size[] = {extent.width, extent.height, extent.depth};
+
+   for (unsigned i = 0; i < 3; i++) {
+      range->start[i] = origin[i] % wg_size[i];
+      range->extent[i] = size[i];
+      wg_count[i] = DIV_ROUND_UP(range->start[i] + size[i], wg_size[i]);
+   }
+}
+
+static nir_def *
+build_copy_id(nir_builder *b, unsigned range_offset, nir_def **in_bounds)
+{
+   nir_def *id = nir_load_global_invocation_id(b, 32);
+   nir_def *coords[3];
+   *in_bounds = nir_imm_true(b);
+
+   for (unsigned i = 0; i < 3; i++) {
+      coords[i] = nir_channel(b, id, i);
+      if (b->shader->info.workgroup_size[i] == 1)
+         continue;
+
+      unsigned offset = range_offset + i * sizeof(uint32_t);
+      nir_def *start = nir_load_push_constant(
+         b, 1, 32, nir_imm_int(b, offset + offsetof(struct vk_meta_copy_id_range, start)));
+      nir_def *extent = nir_load_push_constant(
+         b, 1, 32, nir_imm_int(b, offset + offsetof(struct vk_meta_copy_id_range, extent)));
+      coords[i] = nir_isub(b, coords[i], start);
+      *in_bounds = nir_iand(b, *in_bounds, nir_ult(b, coords[i], extent));
+   }
+
+   return nir_vec(b, coords, 3);
+}
+
 static nir_shader *
 build_image_to_buffer_shader(const struct vk_meta_device *meta,
                              const void *key_data)
@@ -1040,28 +1072,10 @@ build_image_to_buffer_shader(const struct vk_meta_device *meta,
       copy_img_buf_format_for_aspect(&key->img.view, key->img.aspect);
    enum pipe_format buf_pfmt = vk_format_to_pipe_format(buf_fmt);
 
-   nir_def *copy_id = nir_load_global_invocation_id(b, 32);
-   nir_def *copy_id_start =
-      nir_vec3(b,
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.x),
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.y),
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.z));
-   nir_def *copy_id_end = nir_vec3(b,
-      load_info(b, struct vk_meta_copy_buffer_image_info, copy_id_range.end.x),
-      load_info(b, struct vk_meta_copy_buffer_image_info, copy_id_range.end.y),
-      load_info(b, struct vk_meta_copy_buffer_image_info,
-                copy_id_range.end.z));
-
-   nir_def *in_bounds =
-      nir_iand(b, nir_ball(b, nir_uge(b, copy_id, copy_id_start)),
-               nir_ball(b, nir_ult(b, copy_id, copy_id_end)));
-
+   nir_def *in_bounds;
+   nir_def *copy_id = build_copy_id(
+      b, offsetof(struct vk_meta_copy_buffer_image_info, copy_id_range), &in_bounds);
    nir_push_if(b, in_bounds);
-
-   copy_id = nir_isub(b, copy_id, copy_id_start);
 
    nir_def *img_offs = nir_vec3(b,
       load_info(b, struct vk_meta_copy_buffer_image_info, img.offset.x),
@@ -1228,30 +1242,10 @@ build_buffer_to_image_cs(const struct vk_meta_device *meta,
    nir_deref_instr *image_deref =
       img_deref(b, &key->img.view, key->img.aspect, VK_SAMPLE_COUNT_1_BIT, 0);
 
-   nir_def *copy_id = nir_load_global_invocation_id(b, 32);
-   nir_def *copy_id_start =
-      nir_vec3(b,
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.x),
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.y),
-               load_info(b, struct vk_meta_copy_buffer_image_info,
-                         copy_id_range.start.z));
-   nir_def *copy_id_end = nir_vec3(b,
-      load_info(b, struct vk_meta_copy_buffer_image_info, copy_id_range.end.x),
-      load_info(b, struct vk_meta_copy_buffer_image_info, copy_id_range.end.y),
-      load_info(b, struct vk_meta_copy_buffer_image_info,
-                copy_id_range.end.z));
-
-   nir_def *in_bounds =
-      nir_iand(b, nir_ball(b, nir_uge(b, copy_id, copy_id_start)),
-               nir_ball(b, nir_ult(b, copy_id, copy_id_end)));
-
+   nir_def *in_bounds;
+   nir_def *copy_id = build_copy_id(
+      b, offsetof(struct vk_meta_copy_buffer_image_info, copy_id_range), &in_bounds);
    nir_push_if(b, in_bounds);
-
-   /* Adjust the copy ID such that we can directly deduce the image coords and
-    * buffer offset from it. */
-   copy_id = nir_isub(b, copy_id, copy_id_start);
 
    nir_def *img_offs = nir_vec3(b,
       load_info(b, struct vk_meta_copy_buffer_image_info, img.offset.x),
@@ -1382,15 +1376,8 @@ copy_buffer_image_prepare_compute_push_const(
       },
    };
 
-   info.copy_id_range.start.x = img_offs.x % key->wg_size[0];
-   info.copy_id_range.start.y = img_offs.y % key->wg_size[1];
-   info.copy_id_range.start.z = img_offs.z % key->wg_size[2];
-   info.copy_id_range.end.x = info.copy_id_range.start.x + img_extent.width;
-   info.copy_id_range.end.y = info.copy_id_range.start.y + img_extent.height;
-   info.copy_id_range.end.z = info.copy_id_range.start.z + img_extent.depth;
-   wg_count[0] = DIV_ROUND_UP(info.copy_id_range.end.x, key->wg_size[0]);
-   wg_count[1] = DIV_ROUND_UP(info.copy_id_range.end.y, key->wg_size[1]);
-   wg_count[2] = DIV_ROUND_UP(info.copy_id_range.end.z, key->wg_size[2]);
+   init_copy_id_range(&info.copy_id_range, img_offs, img_extent,
+                      key->wg_size, wg_count);
 
    disp->CmdPushConstants(vk_command_buffer_to_handle(cmd), pipeline_layout,
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(info), &info);
@@ -1929,20 +1916,9 @@ build_copy_image_cs(const struct vk_meta_device *meta, const void *key_data)
    b->shader->info.workgroup_size[1] = key->wg_size[1];
    b->shader->info.workgroup_size[2] = key->wg_size[2];
 
-   nir_def *copy_id = nir_load_global_invocation_id(b, 32);
-   nir_def *copy_id_start = nir_vec3(b,
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.start.x),
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.start.y),
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.start.z));
-   nir_def *copy_id_end = nir_vec3(b,
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.end.x),
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.end.y),
-      load_info(b, struct vk_meta_copy_image_cs_info, copy_id_range.end.z));
-
-   nir_def *in_bounds =
-      nir_iand(b, nir_ball(b, nir_uge(b, copy_id, copy_id_start)),
-               nir_ball(b, nir_ult(b, copy_id, copy_id_end)));
-
+   nir_def *in_bounds;
+   nir_def *copy_id = build_copy_id(
+      b, offsetof(struct vk_meta_copy_image_cs_info, copy_id_range), &in_bounds);
    nir_push_if(b, in_bounds);
 
    nir_def *src_offset = nir_vec3(b,
@@ -2139,33 +2115,17 @@ copy_image_prepare_compute_push_const(
       base_layer_as_offset(key->dst.view.type, region->dstOffset,
                            region->dstSubresource.baseArrayLayer);
 
-   struct vk_meta_copy_image_cs_info info = {0};
+   struct vk_meta_copy_image_cs_info info = {
+      .src_img.offset = {src_offs.x, src_offs.y, src_offs.z},
+      .dst_img.offset = {dst_offs.x, dst_offs.y, dst_offs.z},
+   };
 
    /* We can't necessarily optimize the read+write path, so align things
     * on the biggest tile size. */
-   if (align_policy == VK_META_COPY_IMAGE_ALIGN_ON_SRC_TILE) {
-      info.copy_id_range.start.x = src_offs.x % key->wg_size[0];
-      info.copy_id_range.start.y = src_offs.y % key->wg_size[1];
-      info.copy_id_range.start.z = src_offs.z % key->wg_size[2];
-   } else {
-      info.copy_id_range.start.x = dst_offs.x % key->wg_size[0];
-      info.copy_id_range.start.y = dst_offs.y % key->wg_size[1];
-      info.copy_id_range.start.z = dst_offs.z % key->wg_size[2];
-   }
-
-   info.copy_id_range.end.x = info.copy_id_range.start.x + src_extent.width;
-   info.copy_id_range.end.y = info.copy_id_range.start.y + src_extent.height;
-   info.copy_id_range.end.z = info.copy_id_range.start.z + src_extent.depth;
-
-   info.src_img.offset.x = src_offs.x - info.copy_id_range.start.x;
-   info.src_img.offset.y = src_offs.y - info.copy_id_range.start.y;
-   info.src_img.offset.z = src_offs.z - info.copy_id_range.start.z;
-   info.dst_img.offset.x = dst_offs.x - info.copy_id_range.start.x;
-   info.dst_img.offset.y = dst_offs.y - info.copy_id_range.start.y;
-   info.dst_img.offset.z = dst_offs.z - info.copy_id_range.start.z;
-   wg_count[0] = DIV_ROUND_UP(info.copy_id_range.end.x, key->wg_size[0]);
-   wg_count[1] = DIV_ROUND_UP(info.copy_id_range.end.y, key->wg_size[1]);
-   wg_count[2] = DIV_ROUND_UP(info.copy_id_range.end.z, key->wg_size[2]);
+   VkOffset3D origin = align_policy == VK_META_COPY_IMAGE_ALIGN_ON_SRC_TILE
+                          ? src_offs : dst_offs;
+   init_copy_id_range(&info.copy_id_range, origin, src_extent,
+                      key->wg_size, wg_count);
 
    disp->CmdPushConstants(vk_command_buffer_to_handle(cmd), pipeline_layout,
                           VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(info), &info);
