@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from measure import main, parse, summarize
+from measure import main, panvk_stats, parse, summarize
 import record
 
 
@@ -19,6 +19,34 @@ def probe(api, *, abi="linux-arm64", digest="12345678", gpu=6000):
 
 
 class MeasureTests(unittest.TestCase):
+    @staticmethod
+    def panvk_trace():
+        prefix = "PANVK_G2_V1 pid=123 tid=234 t=11.123456 "
+        rows = [
+            "submitstat final interval_ns=200000000 submissions=133 signalling=133 "
+            "waits=100 hops=98 evts=0 csfwaits=3 pollhits=0",
+            "submitstat per_s=665.0 signalling_per_s=665.0",
+            "latstat per_s waits=500 wait_ms=0.43 hops=490 hop_us=18 max_hop_us=32 "
+            "evts=0 evt_us=0 max_evt_us=0 csfwaits=15 csfwait_ms=0.98 pollhits=0 inflight_limit=2"]
+        return "".join(prefix + line + "\n" for line in rows)
+
+    def test_panvk_stats(self):
+        text = self.panvk_trace()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "probe.trace"
+            path.write_text(text)
+            stats = panvk_stats(path)
+            self.assertEqual(stats["hops"], 98)
+            self.assertEqual(stats["hop_us"], 18)
+            self.assertIsNone(stats["evt_us"])
+            for bad in ("", text + text, text.replace("pid=123", "pid=42", 1),
+                        text.replace("waits=500", "waits=100"), text.replace("hop_us=18", "hop_us=nan"),
+                        text.replace("interval_ns=200000000", "interval_ns=0"),
+                        text.replace("submitstat final", "submitstat"), text.split("latstat")[0]):
+                path.write_text(bad)
+                with self.assertRaises(ValueError):
+                    panvk_stats(path)
+
     def test_inflight_accounts_for_drain(self):
         def queued(api, depth=3):
             return probe(api, gpu=0).replace("warmup=3", f"warmup=3 inflight={depth}").replace(
@@ -45,6 +73,12 @@ class MeasureTests(unittest.TestCase):
 
         def launch(cmd, *, stdout, stderr, env, **kwargs):
             _, exe, mode, groups, dispatches, _, _ = cmd
+            if env and "PANVK_G2_TRACE_FILE" in env:
+                trace = Path(env["PANVK_G2_TRACE_FILE"])
+                self.assertEqual(trace, Path(stdout.name).with_suffix(".trace").absolute())
+                self.assertEqual(trace.read_bytes(), b"")
+                self.assertEqual(env["PANVK_G2_DIAGNOSTICS"], "1")
+                trace.write_text(self.panvk_trace())
             dx = Path(exe).name == "dx.exe"
             if dx:
                 self.assertEqual(env["VKD3D_DEBUG"], "info")
@@ -65,6 +99,13 @@ class MeasureTests(unittest.TestCase):
             result = invoke("wine", path, "--prefix", "wine", "--workload", "shared", "--samples", 2)
             self.assertEqual(result["vkd3d_proton"], "16ff748+ (v3.2+)")
             self.assertEqual(invoke("read", path), result)
+            self.assertNotIn("panvk_stats", result)
+            stats_path = Path(tmp) / "stats"
+            stats = invoke("wine", stats_path, "--prefix", "wine", "--workload", "shared",
+                           "--samples", 2, "--panvk-stats")
+            self.assertEqual(len(stats["panvk_stats"]), 8)
+            self.assertEqual(invoke("read", stats_path, "--panvk-stats"), stats)
+            self.assertEqual(invoke("read", stats_path), result)
             last = path / "shared-split-256-2-dx.log"
             other = marker.replace(b"16ff748", b"1234567")
             for bad in (b"Wine builtin d3d12", other, marker + other):

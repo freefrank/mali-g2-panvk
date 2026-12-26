@@ -1602,42 +1602,74 @@ g2_now_ns(void)
 
 static void
 g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64_t extwait_ns,
-                bool signals)
+                bool signals, bool final)
 {
    static uint64_t last_exit, last_report, n, sig, inside, blocked, between, max_between, max_inside;
-   static uint64_t extwait, extwaits, max_extwait;
+   static uint64_t extwait, extwaits, max_extwait, interval_start;
    static simple_mtx_t lock = SIMPLE_MTX_INITIALIZER;
    simple_mtx_lock(&lock);
-   if (last_exit) {
-      const uint64_t gap = enter_ns - last_exit;
-      between += gap;
-      max_between = MAX2(max_between, gap);
+   if (!final) {
+      if (!interval_start)
+         interval_start = enter_ns;
+      if (last_exit) {
+         const uint64_t gap = enter_ns - last_exit;
+         between += gap;
+         max_between = MAX2(max_between, gap);
+      }
+      n++;
+      sig += signals;
+      inside += exit_ns - enter_ns;
+      max_inside = MAX2(max_inside, exit_ns - enter_ns);
+      blocked += blocked_ns;
+      extwait += extwait_ns;
+      extwaits += extwait_ns != 0;
+      max_extwait = MAX2(max_extwait, extwait_ns);
+      last_exit = exit_ns;
+      if (!last_report)
+         last_report = exit_ns;
    }
-   n++;
-   sig += signals;
-   inside += exit_ns - enter_ns;
-   max_inside = MAX2(max_inside, exit_ns - enter_ns);
-   blocked += blocked_ns;
-   extwait += extwait_ns;
-   extwaits += extwait_ns != 0;
-   max_extwait = MAX2(max_extwait, extwait_ns);
-   last_exit = exit_ns;
-   if (!last_report)
-      last_report = exit_ns;
-   if (exit_ns - last_report >= 5000000000ull) {
-      const double secs = (double)(exit_ns - last_report) / 1e9;
+   if (last_report && (final || exit_ns - last_report >= 5000000000ull)) {
+      unsigned long rec[PANVK_G2_REC_COUNT];
+      uint64_t lat[PAN_KMOD_KBASE_LAT_COUNT];
+      if (final) {
+         bool nonempty = n != 0;
+         for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++) {
+            rec[i] = __atomic_exchange_n(&panvk_g2_rec_stats[i], 0, __ATOMIC_RELAXED);
+            nonempty |= rec[i] != 0;
+         }
+         pan_kmod_kbase_lat_stats(lat);
+         for (unsigned i = 0; i < PAN_KMOD_KBASE_LAT_COUNT; i++)
+            nonempty |= lat[i] != 0;
+         if (!nonempty) {
+            last_exit = last_report = interval_start = 0;
+            simple_mtx_unlock(&lock);
+            return;
+         }
+      }
+      const uint64_t interval_ns = MAX2(exit_ns - (final ? interval_start : last_report), 1ull);
+      const double secs = (double)interval_ns / 1e9;
+      const uint64_t count = MAX2(n, 1);
+      if (final)
+         panvk_g2_trace("submitstat final interval_ns=%" PRIu64 " submissions=%" PRIu64
+                        " signalling=%" PRIu64 " waits=%" PRIu64 " hops=%" PRIu64
+                        " evts=%" PRIu64 " csfwaits=%" PRIu64 " pollhits=%" PRIu64,
+                        interval_ns, n, sig, lat[PAN_KMOD_KBASE_LAT_WAITS],
+                        lat[PAN_KMOD_KBASE_LAT_HOPS], lat[PAN_KMOD_KBASE_LAT_EVTS],
+                        lat[PAN_KMOD_KBASE_LAT_CSFWAITS], lat[PAN_KMOD_KBASE_LAT_POLLHITS]);
       panvk_g2_trace("submitstat per_s=%.1f signalling_per_s=%.1f inside_ms=%.2f blocked_ms=%.2f "
                      "between_ms=%.2f max_inside_ms=%.1f max_between_ms=%.1f "
                      "blocked_share=%.0f%% inside_share=%.0f%% between_share=%.0f%% "
                      "extwait_ms=%.2f extwaits_per_s=%.1f max_extwait_ms=%.1f",
-                     n / secs, sig / secs, inside / 1e6 / n, blocked / 1e6 / n, between / 1e6 / n,
+                     n / secs, sig / secs, inside / 1e6 / count, blocked / 1e6 / count,
+                     between / 1e6 / count,
                      max_inside / 1e6, max_between / 1e6, 100.0 * blocked / 1e9 / secs,
                      100.0 * (inside - blocked) / 1e9 / secs, 100.0 * between / 1e9 / secs,
-                     extwait / 1e6 / n, extwaits / secs, max_extwait / 1e6);
+                     extwait / 1e6 / count, extwaits / secs, max_extwait / 1e6);
       panvk_g2_draw_key_dump();
-      unsigned long rec[PANVK_G2_REC_COUNT];
-      for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++)
-         rec[i] = __atomic_exchange_n(&panvk_g2_rec_stats[i], 0, __ATOMIC_RELAXED);
+      if (!final) {
+         for (unsigned i = 0; i < PANVK_G2_REC_COUNT; i++)
+            rec[i] = __atomic_exchange_n(&panvk_g2_rec_stats[i], 0, __ATOMIC_RELAXED);
+      }
       /* subqueues: 0 vertex/tiler, 1 fragment, 2 compute; xIJ = subqueue I waits for J */
       panvk_g2_trace("recstat per_s passes=%.0f barriers=%.0f self=%.0f/%.0f/%.0f "
                      "x01=%.0f x02=%.0f x10=%.0f x12=%.0f x20=%.0f x21=%.0f flush=%.0f/%.0f/%.0f "
@@ -1804,8 +1836,8 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
                      rec[PANVK_G2_REC_SBW_BLOCK] / secs, rec[PANVK_G2_REC_SBW_END] / secs,
                      rec[PANVK_G2_REC_SBW_E7] / secs, rec[PANVK_G2_REC_PROMO_COPY] / secs,
                      rec[PANVK_G2_REC_PROMO_REUSE] / secs);
-      uint64_t lat[PAN_KMOD_KBASE_LAT_COUNT];
-      pan_kmod_kbase_lat_stats(lat);
+      if (!final)
+         pan_kmod_kbase_lat_stats(lat);
       panvk_g2_trace("latstat per_s waits=%.0f wait_ms=%.2f hops=%.0f hop_us=%.0f max_hop_us=%.0f "
                      "evts=%.0f evt_us=%.0f max_evt_us=%.0f csfwaits=%.0f csfwait_ms=%.2f "
                      "pollhits=%.0f inflight_limit=%u",
@@ -1840,6 +1872,9 @@ g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64
       last_report = exit_ns;
       n = sig = inside = blocked = between = max_between = max_inside = 0;
       extwait = extwaits = max_extwait = 0;
+      interval_start = exit_ns;
+      if (final)
+         last_exit = last_report = interval_start = 0;
    }
    simple_mtx_unlock(&lock);
 }
@@ -2357,7 +2392,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
       if (stats) {
          const uint64_t exit_ns = g2_now_ns();
          g2_submit_stats(enter_ns, exit_ns, g2_blocked_ns, g2_extwait_ns,
-                         vk_submit->signal_count != 0);
+                         vk_submit->signal_count != 0, false);
          panvk_g2_cpu_mark('S', enter_ns, exit_ns, (g2_blocked_ns + g2_extwait_ns) / 1000);
       }
 #if PAN_ARCH == 15
@@ -2495,6 +2530,17 @@ panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    if (!pan_kmod_dev_is_kbase(dev->kmod.dev))
       pan_kmod_sync_destroy(dev->kmod.dev, queue->syncobj_handle);
    vk_queue_finish(&queue->vk);
+   if (PAN_ARCH == 15 && panvk_g2_diagnostics && pan_kmod_dev_is_kbase(dev->kmod.dev)) {
+      bool last_gpu_queue = true;
+      vk_foreach_queue(other, &dev->vk) {
+         if (other->queue_family_index == PANVK_QUEUE_FAMILY_GPU) {
+            last_gpu_queue = false;
+            break;
+         }
+      }
+      if (last_gpu_queue)
+         g2_submit_stats(0, g2_now_ns(), 0, 0, false, true);
+   }
    vk_free(&dev->vk.alloc, queue);
 }
 

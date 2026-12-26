@@ -224,6 +224,14 @@ Vulkan 两组均用 1.3 的 synchronization2。窄屏障仅同步计算阶段目
 
 各档均关闭 GPU 时间戳查询，逐批提交并发出围栏信号，达到深度后等待最早一批。预热和测量分别排空。比较 `elapsed_mean`（整轮含末尾排空的平均 µs/批）、正逆序的 `run_elapsed_mean_us` 和 `dx_minus_vk_elapsed_mean_us`。`iteration` 计一次循环，`wait` 可能等的是较早的提交，不能当作当前批次的完成延迟。基准程序控制的是应用允许的在途批数，驱动另有 `PANVK_KBASE_MAX_INFLIGHT` 限制。
 
+**PanVK 短进程等待统计（2.72 §181）。** 使用支持末段输出的 v15 kbase 驱动。在上述 `measure.py linux-arm64` 或 `measure.py wine` 命令中加 `--panvk-stats --require-vkd3d`，另用新目录。脚本为每次探测预建独立的 `.trace`，设置 `PANVK_G2_DIAGNOSTICS=1` 并用 `PANVK_G2_TRACE_FILE` 指向该文件。每份日志须来自单一进程，且恰有一段完整统计（`submitstat final`、`submitstat`、`latstat per_s`）。若已触发 5 秒周期报告，缩短单次探测后重测。保留同名的 `.txt`、`.log` 和 `.trace`，离线运行 `python3 tools/translation/measure.py read "$OUT" --panvk-stats --require-vkd3d`。性能对照另跑不带 `--panvk-stats` 的原命令。
+
+`panvk_stats` 按探测文件名列出从首次提交到销毁最后一个 GPU 队列的统计，含预热和回读。`interval_ns` 为纳秒，`submissions` 和 `signalling` 分别为提交总数和带信号的提交数。各项使用原始次数及各自的平均耗时，次数为零时均值为 `null`。各组可能重叠，不要加总等待或统一除以 127 个计时批次。
+
+- `waits / wait_ms` 为首次检查未就绪、进入等待后成功返回的次数和平均毫秒数。其中软件信号时间戳落在等待区间内的样本数为 `hops`，从发信号到等待线程确认完成的平均耗时为 `hop_us` 微秒。
+- `evts / evt_us` 为事件线程回收带有效内核时间戳的 sync file 的样本数，以及从内核发信号到回收的平均微秒数。`pollhits` 统计等待线程自行观察到 sync file 就绪的次数。
+- `csfwaits / csfwait_ms` 为等待 CSF 组提交完成而睡眠的次数和平均毫秒数。`inflight_limit` 为驱动的在途上限。
+
 在仓库根目录复算六份原始日志。`measure.py read` 自动识别深度和宽屏障对照。[depth_report.py](../translation/depth_report.py) 按运行环境和工作量比较各档，核对同一 ABI 的设备、构建信息以及跨 ABI 的 vkd3d-proton 提交和输出哈希。仅有深度 1、3 且未加 `--uav` 的 exp529 报告也可单独汇总。不同驱动的报告分开运行。
 
 ```sh

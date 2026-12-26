@@ -143,6 +143,40 @@ def vkd3d_build(log):
     return build
 
 
+def panvk_stats(path):
+    """One short probe, one process, one reporting interval including teardown."""
+    rows = []
+    for line in path.read_text(errors="replace").splitlines():
+        match = re.fullmatch(r"PANVK_G2_V1 pid=(\d+) tid=\d+ t=[\d.]+ "
+                             r"(submitstat final|submitstat|latstat per_s) (.*)", line)
+        if match:
+            rows.append(match.groups())
+    if ([tag for _, tag, _ in rows] != ["submitstat final", "submitstat", "latstat per_s"]
+            or len({pid for pid, _, _ in rows}) != 1):
+        raise ValueError(f"expected one complete PanVK interval in {path}")
+    try:
+        counts = dict(item.split("=") for item in rows[0][2].split())
+        lat = dict(item.split("=") for item in rows[2][2].split())
+        keys = "interval_ns submissions signalling waits hops evts csfwaits pollhits".split()
+        result = {k: int(counts[k]) for k in keys}
+        if (min(result.values()) < 0 or not result["interval_ns"] or not result["submissions"]
+                or result["signalling"] > result["submissions"]):
+            raise ValueError
+        for k in ("waits", "hops", "evts", "csfwaits", "pollhits"):
+            if abs(int(lat[k]) - result[k] * 1e9 / result["interval_ns"]) > 0.50001:
+                raise ValueError
+        for k, unit in (("wait", "ms"), ("hop", "us"), ("evt", "us"), ("csfwait", "ms")):
+            key = f"{k}_{unit}"
+            value = float(lat[key])
+            if not 0 <= value < float("inf"):
+                raise ValueError
+            result[key] = value if result[k + "s"] else None
+        result["inflight_limit"] = int(lat["inflight_limit"])
+        return result
+    except (KeyError, ValueError, OverflowError) as exc:
+        raise ValueError(f"invalid PanVK statistics in {path}") from exc
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("target", choices=("linux-host", "linux-arm64", "windows", "wine", "read"))
@@ -152,6 +186,8 @@ def main():
     p.add_argument("--linuxfs", type=Path, help="DroidDeck Linux filesystem root")
     p.add_argument("--driver", type=Path, help="absolute path to Linux PanVK")
     p.add_argument("--uav", action="store_true", help="include the broad Vulkan barrier control")
+    p.add_argument("--panvk-stats", action="store_true",
+                   help="collect per-process waits for short PanVK probes (one interval per run)")
     p.add_argument("--inflight", type=int, choices=range(1, 5),
                    help="measure queue throughput without GPU timestamp queries")
     p.add_argument("--require-vkd3d", action="store_true",
@@ -163,6 +199,8 @@ def main():
     p.add_argument("--samples", type=int, default=31, choices=range(1, 257), metavar="N")
     args = p.parse_args()
     target = args.target
+    if args.panvk_stats and target not in ("linux-arm64", "wine", "read"):
+        p.error("--panvk-stats requires linux-arm64, wine or read")
     prefix = shlex.split(args.prefix)
     ab_file = args.out / "dx-gcm-ab.json"
     if target == "read" and ab_file.is_file():
@@ -232,6 +270,7 @@ def main():
             for i, exe in enumerate(order + order[::-1]):
                 stem = args.out / f"{name}-{i}-{exe}"
                 path = stem.with_suffix(".txt")
+                trace = stem.with_suffix(".trace")
                 if target != "read":
                     suffix = {"linux-host": "-host", "linux-arm64": "-arm64"}.get(target, ".exe")
                     binary = "vk" if exe in ("vk", "uav") else "dx"
@@ -246,6 +285,11 @@ def main():
                            if args.dx_gcm_ab else None)
                     if args.require_vkd3d and binary == "dx":
                         env = dict(os.environ if env is None else env, VKD3D_DEBUG="info")
+                    if args.panvk_stats:
+                        trace.touch(exist_ok=False)
+                        env = dict(os.environ if env is None else env, PANVK_G2_DIAGNOSTICS="1",
+                                   PANVK_G2_TRACE="1", PANVK_G2_TRACE_FILE=str(trace.absolute()),
+                                   PANVK_G2_TRACE_AFTER_S="3600", PANVK_G2_TRACE_WINDOW="0")
                     with path.open("xb") as out, stem.with_suffix(".log").open("xb") as log:
                         subprocess.run(cmd, stdout=out, stderr=log, env=env, check=True, timeout=90)
                 run = parse(path.read_text(), inflight=args.inflight)
@@ -261,6 +305,8 @@ def main():
                         (target != "read" and (run[0][0] != target or run[0][4] != args.samples))):
                     raise ValueError(f"wrong executable or parameters in {path}")
                 runs.append(run)
+                if args.panvk_stats:
+                    report.setdefault("panvk_stats", {})[stem.name] = panvk_stats(trace)
             report["cases"].append(summarize(runs, args.dx_gcm_ab))
     if len({(case["abi"], case["adapter"]) for case in report["cases"]}) != 1:
         raise ValueError("mixed GPUs or runtime ABIs")
