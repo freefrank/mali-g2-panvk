@@ -91,12 +91,13 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
 4. 应用升级后重新确认内存导入仍然自动打开（日志里要有 `guest heap imported … 2144 MB`）。0.5.3-beta 上实测过，0.5.8-beta 只看过代码。
 5. **GPU 侧剩余差距**：同频下每三角形多 3.5%–4.5%（2.69 §132），主要在 tiler 迭代器和队列串行化，现在不影响实际帧率。已估价、不做的见第 4 节；逐项计数器对照见存档的交接和 2.69 §68、§74、§85。
 6. 原厂 shader 二进制在 `tools/work/vsnap290`（本地、不进 git），用 `vshader.py` 看；小用例用 `BUFBENCH_DUMP` 加 `mbs.py` 直接对比。
-7. **DroidDeck 0.9.0（2.72 §7–§140）**。平板上的显示驱动和运行时驱动都是 `panvk-mali-g2-droiddeck-exp432a-35b5e3d-912f0340.zip`（同步文件夹的 `drv/`，取代 exp416–exp423f），桥和 Venus 关着。步骤见 [BUILD_AND_TEST.md](BUILD_AND_TEST.md#droiddeck-整包)。
+7. **DroidDeck 0.9.0（2.72 §7–§141）**。平板上的显示驱动和运行时驱动都是 `panvk-mali-g2-droiddeck-exp432a-35b5e3d-912f0340.zip`（同步文件夹的 `drv/`，取代 exp416–exp423f），桥和 Venus 关着。步骤见 [BUILD_AND_TEST.md](BUILD_AND_TEST.md#droiddeck-整包)。
    - `droiddeck-env` 常驻五行，备份在平板 `/data/local/tmp/mali-g2/env8`：四行让 Steam overlay 透明，**exp419 或更早的包不能配它**，会把整机内存占满；`DD_HANDOFF=` 没有就两秒退出，原因没查。
    - 仅 Tiny Glade Demo（2932580）在 DroidDeck 的游戏环境中保留 `force_vk_vendor=4098` 以跳过显卡提示（§75）。重开会话会自动写入来宾配置。测试时保留该项，对比旧样本须留意厂商号变化。原画质 `settings.ron` 未变，临时诊断驱动、GFXReconstruct 层和采集开关均未常驻。
    - exp475a 支持[同进程分别切换间接计算和空绘制](BUILD_AND_TEST.md#同进程对照间接计算任务)，两项默认关闭。固定视角用 `--fixed-view` 排除上屏与 GPU 作业量不符的轮次。计算依赖按整张图像跟踪，存储图像上限为 16。v15 的 Linux 版默认启用保守深度提前剔除、计算着色器溢出重试和块内重复常量写入消除，Android 版这三项仍默认关闭。合并交错的 TLS 读回、由 CPU 填写 TLS 描述符和复用网格寄存器等试验项默认关闭，见 [KNOBS.md](KNOBS.md)。
    - 只在 Linux 版默认打开的改动（GPU 组低一级优先级、录制线程门槛、间接绘制的 push uniform、按延迟重排、小 fill 等）见 [KNOBS.md](KNOBS.md)。
    - exp432a 验证过 Tiny Glade Demo（Vulkan，开场 60 fps 依赖抬频）和 ICEY 标题画面（D3D11，120 fps）。几何、细分和 DX12 游戏尚待验证。Bright Memory 要求光线追踪，无法用于这项测试。
+   - exp533a（`867b4a5`）合并 v15 直接绘制参数写入。Android `b564cad0`、Linux `c335e130` 各 128 份回归通过。捕获参数生成的 MOVE 减少，合成总耗时未稳定下降。未发布，未换常驻（§141）。
    - exp532a（`01c3b56`）修复 v15 间接绘制重复提交时实例属性偏移累加及归零后残留。Android `2e5b2d81`、Linux `702df9a1` 各 240 份回归通过。间接绘制密集的合成负载更快，混合负载无稳定结论，未发布，未换常驻（§140）。
    - exp531b（`03964fd`）起，增量构建跟踪 PGO 文件内容。后续 A/B 用同版源码和相同 PGO 数据重建基线，§139 基线 Android `750c2190`、Linux `47bbbf75`。未发布，未换常驻（§139）。
    - exp529a（`e51513a`）起两端默认 `PAN_G2_CBUF_ADDR=2`，只优化符合条件的 v15 非内部顶点程序，回退用 0。四骨和单骨独立回放更快，叠加 `PAN_G2_LATENCY` 位 17 后四骨变慢，该位仍关。平板已恢复，未换常驻（§136）。
@@ -132,7 +133,7 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
    - [逐帧追踪](BUILD_AND_TEST.md#同一场景保留连续帧)中，夜间草地第 5 个作业的树冠和地面在 193 对重编管线中均唯一匹配，分别占通过样本的 46.6% 和 44.2%。无法据此分摊第 5–7 个作业的纹理等待（§95–96）。
    - 保留 §84 的绘制资源检查合并、§81 的绘制检查和整数运算化简，以及 §82 的 CSF 事件线程优化。`PANVK_KBASE_MAX_INFLIGHT` 仍为 2。顶点索引 UBO 预载仅供实验，`PAN_G2_UBO_PUSH` 默认 23。普通与动态描述符尾部取整有差异（§80）。
    - [单个着色器配对测试](../analysis/fsrun_pair.py)优先用 `--sessions 4 --pairs 12` 检查跨进程复现和先后顺序偏差（§90、§101）。在平板用 [`--window-totals`](../analysis/fsrun_summary.py) 汇总完整窗口计数，经 Resilio 回传摘要包（§93）。
-   - **下一步**Tiny Glade 已捕获的间接绘制没有实例速率输入，优先查顶点输入访存与片元执行能否并发（§138、§140）。关闭 AFBC 预取未见稳定收益，保留默认（§137）。对照焦点和 QAM 状态确认持续重画的触发条件，再查驱动中降低全屏 UI 绘制成本的通用办法，保留 Steam 界面、输入和透明 QAM，不按进程名限速或暂停。按 CPU 上限、GPU 频率和温度分组对比重视角帧率与长帧。核对贴花和计算分支在真实帧中的覆盖、派发权重和耗时，实测默认画质下的 60 fps 目标。注意延长结果生存期可能增加寄存器压力，留意 TOTK fs-62 的 TLS。DroidDeck 可根据内容切至 50 Hz，量整帧时用 `--fixed-view --target-fps 60` 检查刷新周期（§76）。匹配光照和刷新率，核对片元 warp 数与间接派发组数。继续分析 [Wine 下队列执行与围栏唤醒](BUILD_AND_TEST.md#dx12-和-vulkan-对照)，再用 DX12 游戏验证。
+   - **下一步**优先查顶点输入访存与片元执行能否并发。Tiny Glade 已捕获的间接绘制没有实例速率输入，直接索引绘制均绑定完整索引缓冲（§138、§140–141）。关闭 AFBC 预取未见稳定收益，保留默认（§137）。对照焦点和 QAM 状态确认持续重画的触发条件，再查驱动中降低全屏 UI 绘制成本的通用办法，保留 Steam 界面、输入和透明 QAM，不按进程名限速或暂停。按 CPU 上限、GPU 频率和温度分组对比重视角帧率与长帧。核对贴花和计算分支在真实帧中的覆盖、派发权重和耗时，实测默认画质下的 60 fps 目标。注意延长结果生存期可能增加寄存器压力，留意 TOTK fs-62 的 TLS。DroidDeck 可根据内容切至 50 Hz，量整帧时用 `--fixed-view --target-fps 60` 检查刷新周期（§76）。匹配光照和刷新率，核对片元 warp 数与间接派发组数。继续分析 [Wine 下队列执行与围栏唤醒](BUILD_AND_TEST.md#dx12-和-vulkan-对照)，再用 DX12 游戏验证。
    - exp464a Android 库已通过深度、寄存器溢出及图形、计算着色器输出检查（2.72 §53）。计算用例按 `top_compute_details` 选取实际派发尺寸，图形用例核对顶点和片元重排前后的画面，再比较同一重视角的帧间隔。保持默认画质、系统调频，不加载捕获层。已有 3 帧可在主机离屏回放，跨设备地址重映射后的画面一致性未验证。采集流程见 [BUILD_AND_TEST.md](BUILD_AND_TEST.md)。
    - 找一个不要求光线追踪的 DX12 游戏和一个用到几何或细分着色器的 3D 游戏。先看 `graphics-report.txt` 确认没有走桥，出问题用 `PANVK_G2_XFB=0`、`PANVK_G2_TESS=0`、`PANVK_G2_GS=0` 逐个对照。
    - 线框、多 viewport、裁剪距离仍由 DroidDeck 的兼容层顶替。光线追踪没有。
