@@ -250,7 +250,13 @@ run_draw_case control off 1280 720 6 1 181
 
 标准输出的 `ns 序号 录制 提交 等待 GPU` 每批一行，序号从 0 开始。另有整轮进程 CPU 核时 `process_ns`、调用线程核时 `caller_ns` 和墙钟 `elapsed_ns`，时间均为纳秒。GPU 时间与 CPU 计时可能重叠，进程核时不含外部服务。离屏结果不含呈现，不能直接换算游戏帧率或把两条路径的全部差值归给转译层。
 
-**拆分 DX12 提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
+**离屏绘制的时间戳与等待诊断（2.72 §190）。** 在上述 `draw_measure.py` 运行命令或两端绘制程序的参数末尾加 `--no-timestamps`，另建目录对照关闭 GPU 时间戳查询的影响。输出头带 `timestamps=0`，每批 GPU 栏用 0 占位，汇总为 `null`。`read` 自动识别并拒绝混用两种模式，加 `--no-timestamps` 可强制检查已关闭。
+
+在上述 `draw_measure.py` 启动命令末尾加 `--batch-split`，固定 `PANVK_G2_ALPHA_ONE=1`，正反序切换 `PANVK_G2_BATCH_SPLIT=0/1`。省略该参数时仍测透明度开关，提交合并关闭。新目录的 `draw_mode.json` 保存对照和诊断模式，`read` 自动读取；旧结果按当时的环境手动补参数。
+
+单独诊断 DX12 绘制时给脚本加 `--wait-diag`（直接运行客户端时设 `DX_BENCH_WAIT_DIAG=1`）。脚本逐批按序号核对标准错误的 `draw_wait` 与标准输出的 `ns`，`execute_ns + signal_ns` 对应提交，`wait_ns` 对应等待。正式计时关闭诊断。
+
+**拆分 DX12 计算提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
 
 诊断默认关闭。`DX_BENCH_WAIT_DIAG=1` 不接受 `--inflight`，每批多读一次时钟，在标准错误中分别记录 `ExecuteCommandLists`、`Signal` 和 `SetEventOnCompletion(..., NULL)` 的调用耗时。脚本逐批核对前两项之和与原 `submit`、第三项与原 `wait` 是否吻合，按进程输出。读回校验后另对已完成的围栏预热 16 次、计时 4096 次，`completed_null_mean_us` 只反映无需阻塞的调用成本。
 
@@ -751,6 +757,7 @@ python3 tools/analysis/world_compare.py tools/work/tg/results523/old.windows too
 - 带 storage 用途的压缩目标：`vulkan_afbcsto <驱动.so> [种子]`（`tools/afbcsto-build.sh`），每一步对这样的图像和禁止压缩的图像各做一遍，读回来必须一样。开关要一起扫：`PANVK_G2_AFBC_STORAGE=0` 应为 0；`=1` 必须有错，证明图像真的压缩了；`=2`、`=3` 应为 0，`PANVK_G2_RECORD_THREAD` 设成 1、2 也一样（exp409 起），日志里要有 `no longer compressed`，其中也要有 `(in a render pass)` 的。`=3` 会记住转换过的尺寸和格式，每种只转换一次，所以查转换要用 `=2`。
 - 随机同步测试 `vulkan_syncfuzz <驱动.so> <起始种子> <程序数> [每个程序的条目数]`（`tools/syncfuzz-build.sh`）：随机程序加一个按 Vulkan 规范写的模型，出错的程序自动缩短并打印，`SYNCFUZZ_SAVE=<目录>` 存成 `<种子>.prog`，把种子写成 `@<文件>` 就反复重跑它。`SYNCFUZZ_SECONDARY`、`SYNCFUZZ_RESET`、`SYNCFUZZ_REPEAT`、`SYNCFUZZ_DEPTH` 分别加上 secondary 命令缓冲、GPU 重置事件、重复使用旧值、深度附件（D24S8、D32F，写入、按相等测试、清除、采样、拷贝）连同纯深度 pass 和两个颜色目标，`SYNCFUZZ_AREA` 让一部分 pass 只渲染一小块（`fzn.sh` 的 `more` 几档开前三个，`depth` 几档开深度；exp364 及更早的驱动不要开 `RESET`，会 GPU 重置）。其他开关见源码开头。改了屏障、等待、合并、清除或地址追踪之后都要跑：[fzn.sh](../device/chains/fzn.sh)（`T=<标签> S=<起始种子> N=<每种设置的程序数> sh fzn.sh`，输出 `sgtotk/fz/<标签>.txt`，约每秒 30 个程序，`N=3000` 约 35 分钟）跑 19 种设置，全部要 `bad=0`；后面是负对照，应当出错的有哪些见 2.70 §49。换一个没用过的起始种子才有新程序。只跑一批用 [fz.sh](../device/chains/fz.sh)，它把正在试的开关都固定住，不受属性影响。原厂驱动可以直接跑（`/vendor/lib64/hw/vulkan.mali.so`），用来判断是模型错还是驱动错；但加了 `SYNCFUZZ_SECONDARY=3` 时原厂自己 600 个程序也错 9 个（屏障链经过没有工作的阶段，例如 CS→VS 再 VS→ALL），这时原厂出错不能说明模型错。它测不出漏掉的缓存失效，`vulkan_vtdep` 仍要跑。
 - 屏障和地址追踪（`PANVK_G2_VT_TRACK`、`BARRIER_*`）：[chain390.sh](../device/chains/chain390.sh) `<标签> "<值>..."` 跑 `vulkan_vtdep`（`tools/vtdep-build.sh`），每个值单跑一次、8 个进程同时跑一次；`<值>/1`、`<值>/2` 把每帧切成更多命令缓冲。全部要 0 错，负对照 `skip6` 必须出错。`VTDEP_PUSH=1` 改用 push 描述符绑定（Eden 的绑法）。`VTDEP_EVENT=5` / `6` 用源和目的都是全部阶段的 SetEvent + WaitEvents 代替屏障（Eden `WaitForIdle` 的做法，新旧两种接口）。`mrg-full` 先用六组不相干的拷贝和 pass 把令牌占满，再改写前一个 pass 还在读的内存。编译要在装了 NDK 的 WSL 发行版 `Ubuntu-26.04` 里跑；编完 `tools/vtdep_spv.h` 只是重新生成，不用提交。写入方有计算、片元、拷贝、经图像的拷贝和 `vkCmdFillBuffer`（fill 只配读第 8 个字的读取方）（2.70 §47、§48）。
+- **限制每帧的命令缓冲数（2.72 §190）**。用下文的 `VTDEP` 和 `DRIVER` 路径运行 `VTDEP_MAX_CBS=4 PANVK_G2_BATCH_SPLIT=1 "$VTDEP" "$DRIVER" 2 3000 1`，末位 1 将同帧命令缓冲一次提交。上限可取 1–66，默认 66。改用 5 检查超过四个缓冲时的回退，两档都与开关为 0 对照，要求 `VTDEP_RESULT bad=0`。另开 `PANVK_G2_DIAGNOSTICS=1` 查 `batch_split cb=` 命中记录。
 - **计算写图后的直接和间接采样（2.72 §156）**。将 `VTDEP` 和 `DRIVER` 分别设为同平台的 [vulkan_vtdep](../vulkan_vtdep.c) 可执行文件和驱动库路径。`VTDEP_ONLY=75` 单跑 `mrg-cinv`，每帧 32 步，每步直接派发两次写图，每次写完都采样。`VTDEP_CINV_INDIRECT=0` 直接派发采样，`1` 从参数缓冲区间接派发，`2` 在间接派发时每隔一步把第二次采样的 X、Y 或 Z 工作组数设为零，结果应保留第一次采样的值。不设该变量时直接派发采样，不输出逐帧计时。
 
   ```sh
