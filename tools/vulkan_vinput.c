@@ -7,6 +7,8 @@
  * VINPUT_EMPTY=1: three indirect draws, cycling empty first/middle/last/all, both indexed and not (use >=8 draws).
  * VINPUT_REBIND_STRIDES=1: repeat the same dynamic vertex buffer bindings before each draw.
  * This keeps the random program and CPU reference identical when testing stride state reuse.
+ * VINPUT_RESUBMIT=1: first submit with eligible zero firstInstance values set to one,
+ * then restore them and compare the second submission of the same command buffer to the CPU.
  * One pixel (R32_UINT, 512x512) per vertex and instance. The CPU works out what each one has to be.
  * Prints the first wrong pixels of a program and VINPUT_RESULT programs=<n> bad=<n>.
  */
@@ -182,6 +184,7 @@ int main(int argc, char **argv)
       return 2;
    }
    const bool rebind_strides = getenv("VINPUT_REBIND_STRIDES") != NULL;
+   const bool resubmit = getenv("VINPUT_RESUBMIT") != NULL;
    VkPhysicalDeviceVulkan12Features want12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .drawIndirectCount = counted};
    VkPhysicalDeviceVulkan13Features want13 = {.pNext = &want12, .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .dynamicRendering = VK_TRUE};
    divf.pNext = &want13;
@@ -261,6 +264,7 @@ int main(int argc, char **argv)
 
    static uint32_t want_px[W * W];
    uint32_t bad_programs = 0;
+   uint32_t restored_draws = 0;
    for (uint32_t prog = 0; prog < programs; prog++) {
       rng = (seed + prog) * 2654435761u | 1u;
       for (int i = 0; i < 8; i++) rnd(0);
@@ -333,6 +337,7 @@ int main(int argc, char **argv)
       /* The state as the application left it. */
       const Pipe *cur = NULL;
       uint32_t offs[VBS], strides[VBS], push[32], ubo_at = 0, dyn_at = 0, arg_at = 0;
+      uint32_t restore[3 * (W * W / 128)], restore_count = 0;
       Input live;
       bool strides_live = false; /* the dynamic strides hold what strides[] says */
       memset(&live, 0, sizeof(live));
@@ -411,6 +416,8 @@ int main(int argc, char **argv)
             if (empty) {
                if (d % 4 == 3 || s == d % 4) sub[s].instances = 0;
                sub[s].first_instance = first_ok ? s + 1 : 0;
+               if (resubmit && s == (d + 1) % 3)
+                  sub[s].first_instance = 0;
             }
             if (indexed) { sub[s].vertices = 1 + rnd(8); sub[s].first_vertex = rnd(1000); sub[s].base = 0; }
             else { sub[s].first_vertex = rnd(8); sub[s].vertices = 1 + rnd(8 - sub[s].first_vertex); sub[s].base = 0; }
@@ -421,6 +428,11 @@ int main(int argc, char **argv)
                uint32_t *a = arg_map + arg_at;
                a[0] = sub[s].vertices; a[1] = sub[s].instances; a[2] = sub[s].first_vertex;
                if (indexed) { a[3] = 0; a[4] = sub[s].first_instance; } else a[3] = sub[s].first_instance;
+               if (resubmit && first_ok && sub[s].instances && !sub[s].first_instance) {
+                  uint32_t word = arg_at + (indexed ? 4 : 3);
+                  restore[restore_count++] = word;
+                  arg_map[word] = 1;
+               }
                arg_at += 5;
             }
             const uint32_t most = counted ? subs + rnd(300) : 0;
@@ -482,6 +494,13 @@ int main(int argc, char **argv)
       vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
       CHECK(vkEndCommandBuffer(cmd));
       VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+      if (resubmit) {
+         CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
+         CHECK(vkQueueWaitIdle(queue));
+         for (uint32_t i = 0; i < restore_count; i++)
+            arg_map[restore[i]] = 0;
+         restored_draws += restore_count;
+      }
       CHECK(vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE));
       CHECK(vkQueueWaitIdle(queue));
       uint32_t wrong = 0;
@@ -492,6 +511,8 @@ int main(int argc, char **argv)
       if (wrong) { bad_programs++; printf("seed %u: %u wrong\n", seed + prog, wrong); }
       for (uint32_t i = 0; i < np; i++) vkDestroyPipeline(device, pipes[i].p, NULL);
    }
+   if (resubmit)
+      printf("VINPUT_RESUBMIT nonempty_first_instance_1_to_0=%u\n", restored_draws);
    printf("VINPUT_RESULT programs=%u bad=%u\n", programs, bad_programs);
    return bad_programs != 0;
 }

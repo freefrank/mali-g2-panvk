@@ -1245,12 +1245,25 @@ panvk_per_arch(device_draw_context_cleanup)(struct panvk_device *dev)
 }
 #endif /* PAN_ARCH < 14 */
 
+static uint32_t
+vs_attribs_read(const struct panvk_cmd_buffer *cmdbuf)
+{
+   const struct panvk_shader *vs = cmdbuf->state.gfx.vs.shader;
+   const struct panvk_shader_variant *sw = panvk_shader_sw_variant(vs);
+   const uint64_t read = panvk_shader_hw_variant(vs)->info.attributes_read |
+                         (sw ? sw->info.attributes_read : 0);
+
+   STATIC_ASSERT(MAX_VS_ATTRIBS == 32);
+   return read >> VERT_ATTRIB_GENERIC0;
+}
+
 static void
 prepare_vi(struct panvk_cmd_buffer *cmdbuf)
 {
    /* The strides are looked at too: an instance attribute with stride 0 does not move with the
     * base instance. */
-   if (!dyn_gfx_state_dirty(cmdbuf, VI) &&
+   if (!(PAN_ARCH == 15 && gfx_state_dirty(cmdbuf, VS)) &&
+       !dyn_gfx_state_dirty(cmdbuf, VI) &&
        !dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID) &&
        !dyn_gfx_state_dirty(cmdbuf, VI_BINDING_STRIDES))
       return;
@@ -1259,8 +1272,12 @@ prepare_vi(struct panvk_cmd_buffer *cmdbuf)
       &cmdbuf->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyns->vi;
 
+   uint32_t attribs = vi->attributes_valid;
+   if (PAN_ARCH == 15)
+      attribs &= vs_attribs_read(cmdbuf);
+
    cmdbuf->state.gfx.vi.attribs_changing_on_base_instance = 0;
-   u_foreach_bit(i, vi->attributes_valid) {
+   u_foreach_bit(i, attribs) {
       const struct vk_vertex_binding_state *binding =
          &vi->bindings[vi->attributes[i].binding];
       const uint32_t stride =
@@ -1358,14 +1375,7 @@ prepare_vs_driver_set(struct panvk_cmd_buffer *cmdbuf, uint32_t repeat_count)
 
    /* The table has room for every attribute; those the shader does not read are left alone.
     * VERT_BIT_GENERIC_ALL stops at location 15 and is no use here. */
-   uint32_t attribs_read =
-      panvk_shader_hw_variant(cmdbuf->state.gfx.vs.shader)->info.attributes_read >>
-      VERT_ATTRIB_GENERIC0;
-   const struct panvk_shader_variant *sw_vs =
-      panvk_shader_sw_variant(cmdbuf->state.gfx.vs.shader);
-   if (sw_vs)
-      attribs_read |= sw_vs->info.attributes_read >> VERT_ATTRIB_GENERIC0;
-   STATIC_ASSERT(MAX_VS_ATTRIBS == 32);
+   const uint32_t attribs_read = vs_attribs_read(cmdbuf);
 
    for (uint32_t r = 0; r < repeat_count; r++) {
       u_foreach_bit(i, attribs_read) {
@@ -5785,6 +5795,33 @@ patch_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
       cs_load32_to(b, first_instance, draw_params,
                    draw->index.index_size ? 16 : 12);
 
+#if PAN_ARCH == 15
+      cs_flush_loads(b);
+      uint32_t previous_stride = 0;
+      u_foreach_bit(i, patch_attribs) {
+         const struct vk_vertex_attribute_state *attrib = &vi->attributes[i];
+         const uint32_t stride = dyns->vi_binding_strides[attrib->binding];
+         assert(stride);
+
+         if (stride != previous_stride) {
+            uint32_t remaining = stride;
+            cs_lshift_imm32(b, multiplicand, first_instance, u_bit_scan(&remaining));
+            u_foreach_bit(bit, remaining) {
+               cs_lshift_imm32(b, attrib_offset, first_instance, bit);
+               cs_add32(b, multiplicand, multiplicand, attrib_offset);
+            }
+            previous_stride = stride;
+         }
+
+         const uint32_t offset =
+            attrib->offset + cmdbuf->state.gfx.vi.base_instance * stride;
+         if (offset)
+            cs_add_imm32(b, attrib_offset, multiplicand, offset);
+         cs_store32(b, offset ? attrib_offset : multiplicand, vs_drv_set,
+                    pan_size(ATTRIBUTE) * i + (2 * sizeof(uint32_t)));
+      }
+      cs_flush_stores(b);
+#else
       /* If firstInstance=0, skip the offset adjustment. */
       cs_if(b, MALI_CS_CONDITION_NEQUAL, first_instance) {
          u_foreach_bit(i, patch_attribs) {
@@ -5832,7 +5869,7 @@ patch_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
             cs_flush_stores(b);
          }
       }
-
+#endif
       cs_add_imm32(b, draw_count, draw_count, -1);
       cs_add_imm64(b, draw_params, draw_params, draw->indirect.stride);
       cs_add_imm64(b, vs_drv_set, vs_drv_set, vs_desc_state->driver_set.size);
