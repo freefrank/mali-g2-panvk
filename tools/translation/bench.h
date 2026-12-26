@@ -202,6 +202,10 @@ main(int argc, char **argv)
       fprintf(stderr, "--inflight conflicts with --record-only and DX_BENCH_WAIT_DIAG=1\n");
       return 2;
    }
+   if (!c.inflight && diag && !strcmp(diag, "2")) {
+      fprintf(stderr, "DX_BENCH_WAIT_DIAG=2 requires --inflight=N\n");
+      return 2;
+   }
    if ((uint64_t)c.groups * c.dispatches > 262144) {
       fprintf(stderr, "groups * dispatches exceeds 262144\n");
       return 2;

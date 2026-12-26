@@ -203,7 +203,9 @@ python3 win/measure.py read wineab --require-vkd3d
 
 **拆分 DX12 提交与等待（2.72 §68）。** 按本节流程重建程序，用新版 `dx.exe`、`dx-arm64` 和 [measure.py](../translation/measure.py) 替换 quick462 中的同名文件，并在旁边放置 [wait_diag.py](../translation/wait_diag.py)。另建目录，§68 中将上述 `q472` 路径统一换成 `q474`。在应用侧运行 `tablet.sh` 前、来宾侧运行 `measure.py wine` 前分别设 `export DX_BENCH_WAIT_DIAG=1`。保留成对的 `.txt` 和 `.log`，在两个结果目录的上级运行 `python3 win/wait_diag.py armab wineab`。也可只传一个目录或一份 DX12 日志。
 
-默认关闭。开启后每批多读一次时钟，在标准错误中分别记录 `ExecuteCommandLists`、`Signal` 和 `SetEventOnCompletion(..., NULL)` 的调用耗时。脚本逐批核对前两项之和与原 `submit`、第三项与原 `wait` 是否吻合，按进程输出。读回校验后另对已完成的围栏预热 16 次、计时 4096 次，`completed_null_mean_us` 只反映无需阻塞的调用成本。
+诊断默认关闭。`DX_BENCH_WAIT_DIAG=1` 不接受 `--inflight`，每批多读一次时钟，在标准错误中分别记录 `ExecuteCommandLists`、`Signal` 和 `SetEventOnCompletion(..., NULL)` 的调用耗时。脚本逐批核对前两项之和与原 `submit`、第三项与原 `wait` 是否吻合，按进程输出。读回校验后另对已完成的围栏预热 16 次、计时 4096 次，`completed_null_mean_us` 只反映无需阻塞的调用成本。
+
+多批在途诊断用 `export DX_BENCH_WAIT_DIAG=2`，必须给 `measure.py` 加 `--inflight N`（直接调用基准程序用 `--inflight=N`，N 为 1–4）。测量阶段每次实际等待前查询一次 `GetCompletedValue`，即使已就绪仍调用原来的阻塞接口。上述 `wait_diag.py` 命令兼容两版日志。新版逐批核对 `query_ns + null_wait_ns` 等于标准输出的 `wait`。`wait_groups` 按无需等待（`no_wait`）、查询时已就绪（`ready`）和尚未就绪（`pending`）分组，末批排空单列为 `final_drain`。`pending` 仅表示查询时围栏未达到目标，后续等待还受调度和唤醒影响，不能当作纯 GPU 时间。
 
 每批 128 次派发。`basic` 每次 1 或 256 个工作组。`shared` 固定 256 个工作组，每组的 64 个线程各写 9 个 32 位字，组内同步后从另一线程写入的行读取 4 个字，见 [tile.inc](../translation/tile.inc)。两种负载都逐字核对 CPU 参考值，再核对输出哈希和同一运行环境中的设备标识（Linux UUID、Windows 或 Wine LUID）。另查每组的 `*.log`、ARM64 的 `sha256.json` 和 DroidDeck 的 `graphics-report.txt`，确认实际 GPU、驱动、转译层版本及桥接路径。
 
@@ -314,6 +316,8 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 两端结束后将上屏记录放到该轮的 `$RUN/win`，运行 `python3 live_frames.py read "$RUN" --fixed-view --target-fps 60 >"$RUN/summary.json"`。`medians[0]` 汇总八段。每三角形的位置等待须先在 `runs` 各段计算 `position_wait_per_frame / triangles_per_present`，再取中位数。三角形数为零时该指标无定义。
 
 核对片元工作量时看每次上屏的片元 warp 数（`fragment_warps_per_frame`）、光栅化及早期深度或模板测试剔除的四像素组数（`raster_quads_per_frame`、`early_zs_killed_quads_per_frame`）、插值等待周期（`vary_stalled_per_frame`）和 32 位、16 位插值槽数（`vary_slots_32_per_frame`、`vary_slots_16_per_frame`）。在 `runs` 各段计算 `fragment_per_frame / fragment_warps_per_frame`，再取中位数（2.72 §83）。分母为零时该段比值无定义。这个比值用于按工作量比较片元活跃周期，无法给出单个 warp 的执行时间。
+
+保留 `perf.bin` 和配套记录的旧目录可直接用 `python3 live_frames.py read "$RUN"` 离线复算。`runs` 给出每段的部分覆盖四像素组占比 `partial_quads_pct` 和每千个核心活跃周期的插值等待计数 `vary_per_kcycle`。`counter_ratios` 按 `mode` 汇总，先合计各段原始计数，再分别以光栅化四像素组总数和核心活跃周期总数为分母。早期深度与模板剔除率 `early_kill_per_raster_pct` 以光栅化四像素组数为分母，晚期剔除率 `late_kill_per_test_pct` 以晚期测试次数为分母，两项不能相加。分母为零时对应值为 `null`。
 
 `--fixed-view` 只检查单轮内的作业数稳定性。跨轮还要核对 `triangles_per_present`、`visible_primitives_per_present`、计算和片元作业数、片元 warp 数以及 `refresh.period_ns_counts`。昼夜、几何或片元负载明显不同，或中途切换刷新率时，不宜直接比较帧率。
 
