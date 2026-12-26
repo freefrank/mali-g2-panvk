@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# G2 补帧's placing of one busy thread of a game on the largest cores (cpu8-9 of the O3), run as root (KernelSU) by the app.
+# O3 驱动助手's placing of one busy thread of a game on the largest cores (cpu8-9 of the O3), run as root (KernelSU) by the app.
 # The scheduler keeps a game's busy threads together on cpu4-7, where they wait for each other, while cpu8-9 stay idle at a low
 # clock. Every few seconds this looks at how long each thread of the game ran and waited for a core, and at the game's last frames.
 # While frames come late and the busy threads wait a lot, one of them is put there, with a utilization clamp so that these cores

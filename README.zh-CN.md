@@ -25,7 +25,7 @@
 
 **回退**时，在 Android 应用内切回旧版或系统驱动。DroidDeck 在「自由搭配」中重新选择原驱动，核对显示和运行时两项，再恢复原来的驱动模式、Mali 桥接和 Venus 设置。重启应用或会话后生效。
 
-**可选设置。** G2 补帧 0.5 可全局或按 Android 游戏设置提前深度测试，符合条件的着色器默认开启。若遮挡较少的场景变慢，可关闭后重启游戏。DroidDeck 的 Proton 游戏需在 Steam 设置 → Games → Game environment → Custom 手动填写 `PANVK_G2_EARLY_ZS`，值为 `0` 或 `1`。伴侣 APP 可复制变量名。候选驱动未编入 LSFG，不含 `Lossless.dll`。详见[设置说明](tools/docs/BUILD_AND_TEST.md#伴侣-appg2-补帧)。
+**可选设置。** 配套 APP「O3 驱动助手」（原名 G2 补帧）可全局或按 Android 游戏设置提前深度测试，符合条件的着色器默认开启。若遮挡较少的场景变慢，可关闭后重启游戏。DroidDeck 的 Proton 游戏需在 Steam 设置 → Games → Game environment → Custom 手动填写 `PANVK_G2_EARLY_ZS`，值为 `0` 或 `1`。伴侣 APP 可复制变量名。候选驱动未编入 LSFG，不含 `Lossless.dll`。详见[设置说明](tools/docs/BUILD_AND_TEST.md#伴侣-appo3-驱动助手)。
 
 ## 开发
 

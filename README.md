@@ -25,7 +25,7 @@ Initial testing is limited to a Xiaomi tablet with XRing O3 and a Mali-G2-Ultra-
 
 **Roll back** by selecting the previous driver or the system driver in the Android app. In DroidDeck, use **Mix and match** to reselect the previous drivers. Check both the display and runtime entries, then restore the previous driver mode and MaliBridge and Venus settings. Restart the app or session.
 
-**Optional settings.** G2 补帧 0.5 controls early depth testing globally or per Android game. It defaults to on for eligible shaders. If a scene with little occlusion gets slower, turn it off and restart the game. For DroidDeck Proton games, set `PANVK_G2_EARLY_ZS` to `0` or `1` manually in Steam settings → Games → Game environment → Custom. The companion app can copy the variable name. These builds omit LSFG and do not include `Lossless.dll`. See the [settings guide](tools/docs/BUILD_AND_TEST.md#伴侣-appg2-补帧).
+**Optional settings.** The companion app O3 驱动助手 (O3 Driver Assistant, formerly G2 补帧) controls early depth testing globally or per Android game. It defaults to on for eligible shaders. If a scene with little occlusion gets slower, turn it off and restart the game. For DroidDeck Proton games, set `PANVK_G2_EARLY_ZS` to `0` or `1` manually in Steam settings → Games → Game environment → Custom. The companion app can copy the variable name. These builds omit LSFG and do not include `Lossless.dll`. See the [settings guide](tools/docs/BUILD_AND_TEST.md#伴侣-appo3-驱动助手).
 
 ## Development
 

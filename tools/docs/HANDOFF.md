@@ -6,7 +6,7 @@ Policy marker: biblioklept
 
 ## 1. 现状（2026-12-26）
 
-XRing O3 的 Mali-G2-Ultra-NX（Valhall v15）上的 PanVK。只改驱动；伴侣 APP「G2 补帧」是用户同意的例外。
+XRing O3 的 Mali-G2-Ultra-NX（Valhall v15）上的 PanVK。只改驱动；伴侣 APP「O3 驱动助手」（原名 G2 补帧）是用户同意的例外。
 
 ### 目标
 
@@ -56,7 +56,10 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
 - 按引擎名：`PANVK_G2_AFBC_STORAGE=3` 只对 yuzu 系模拟器生效，压缩带 storage 用途的颜色目标，卡比整机少耗约 1.2 W；生效时不建录制线程（2.70 §54）。
 - 按包名只剩 TOTKDroid 的两项：`PANVK_G2_HOST_IMPORT=3`（v15、内存不少于 7 GB，并替应用设 `LARECOMP_VK_HOST_IMPORT=1`；在应用的 Driver variables 里写 0 可关）和 `PANVK_G2_FRAMEGEN=3`（驱动补帧，其他应用是 0；应用自己能到 70 帧以上时让开；整机多耗约 1.7 W）。测 TOTK 自己的帧率要写明 `PANVK_G2_FRAMEGEN=0`。不再新增按包名的默认值。
 
-### APP「G2 补帧」0.5（`tools/g2fg-app/`）
+### APP「O3 驱动助手」0.6（`tools/g2fg-app/`，原名 G2 补帧）
+
+- 只改显示名和界面。包名 `io.github.freefrank.g2fg`、签名、prefs 和 `/data/local/tmp/g2fg-*` 不变，覆盖安装保留授权和设置，不要改这些标识。
+- 首页是游戏列表，每个游戏一页设置，改一项存一项。放大核和 GPU 锁频在游戏页的「高级」，驱动版本等在「诊断信息」，`Lossless.dll`、DroidDeck 说明和 root 状态在「更多」。
 
 - 无需 root 即可设置补帧、限帧、浮层、刷新率、各向异性和提前深度测试。驱动从 `/storage/emulated/0/panvk/` 读取。游戏要有「所有文件访问」（TOTKDroid、LOR 有，Eden 没有）。LSFG（模式 5）另需用户自己的 `Lossless.dll` 和带 `LSFG=1` 的构建（GPL）。首个预览候选没有编入 LSFG。
 - 要 root（用户 2026-12-23 已在 KernelSU 里允许），都只在从 APP 点“启动游戏”时生效，默认关：
@@ -109,7 +112,7 @@ exp414 的验收见 2.70 §56；以前各包的 md5 在 2.70 各节。
    - exp533a（`867b4a5`）合并 v15 直接绘制参数写入。Android `b564cad0`、Linux `c335e130` 各 128 份回归通过。捕获参数生成的 MOVE 减少，合成总耗时未稳定下降。未发布，未换常驻（§141）。
    - exp532a（`01c3b56`）修复 v15 间接绘制重复提交时实例属性偏移累加及归零后残留。Android `2e5b2d81`、Linux `702df9a1` 各 240 份回归通过。间接绘制密集的合成负载更快，混合负载无稳定结论，未发布，未换常驻（§140）。
    - exp531b（`03964fd`）起，增量构建跟踪 PGO 文件内容。后续 A/B 用同版源码和相同 PGO 数据重建基线，§139 基线 Android `750c2190`、Linux `47bbbf75`。未发布，未换常驻（§139）。
-   - v15 顶点读取范围缓存和满足条件的提前深度测试已默认开启（§199–202）。exp570a（`887e32c`）双端包已放平板 Resilio 的 drv 目录，未换常驻。已安装 G2 补帧 0.5，Android 可全局或逐应用关闭提前深度测试。DroidDeck 的 Proton 游戏在 Game environment 手设 `PANVK_G2_EARLY_ZS=0`，显式 `PAN_G2_NO_ATEST` 掩码优先。树冠重叠回放有遮挡时节省明显，无遮挡小幅回退，TOTK 和 LOR 样本覆盖有限。可复用 `post439b` 三帧在平板离屏回放，必须用 `--memory-translation rebind`。优先查实景计算和片元各自的热点，仍需默认画质上屏及 Windows DX12 实测。
+   - v15 顶点读取范围缓存和满足条件的提前深度测试已默认开启（§199–202）。exp570a（`887e32c`）双端包已放平板 Resilio 的 drv 目录，未换常驻。平板已装 O3 驱动助手 0.6，Android 可全局或逐应用关闭提前深度测试。DroidDeck 的 Proton 游戏在 Game environment 手设 `PANVK_G2_EARLY_ZS=0`，显式 `PAN_G2_NO_ATEST` 掩码优先。树冠重叠回放有遮挡时节省明显，无遮挡小幅回退，TOTK 和 LOR 样本覆盖有限。可复用 `post439b` 三帧在平板离屏回放，必须用 `--memory-translation rebind`。优先查实景计算和片元各自的热点，仍需默认画质上屏及 Windows DX12 实测。
    - 两端默认 `PAN_G2_CBUF_ADDR=2`，回退用 0。exp566a（`8eb8dde`）可选 3，保留越界限制，合并顶点 UBO 地址计算。单骨和四骨常规绘制未见一致提速，未换常驻。复用 `fsrun_skin.py --edges` 和 §197 设备摘要。
    - exp528a（`5a7fff2`）优化 v15 默认绘制路径的常量缓存比较和复制，保留边界和同步检查。该项仅有主机函数计时，未单独测出整帧收益（§135）。
    - exp522a（`aae75e6`）在单次 SSA 溢出分析内复用临时表，4221 份主机机器码不变，整批编译提速不明确。未发布，后续优先核对真实重帧中的片元访存和热机绘制开销（§129、§131）。

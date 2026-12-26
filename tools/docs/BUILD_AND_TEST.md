@@ -675,21 +675,24 @@ DroidDeck 0.9.0 中，Tiny Glade Demo 的“请检查显卡驱动程序”对应
 
    没有抓帧文件时，运行 `sh tools/fakekbase/check_storage_images.sh "$LIB"`。脚本用 `glslangValidator` 生成 12、13、14、16、17 项的动态索引数组，检查前四组能列出读写范围，最后一组保留未知读取和已知写入。仅录制模式下，所有绑定合计超过 48 个描述符会跳过该样本。
 
-## 伴侣 APP（G2 补帧）
+## 伴侣 APP（O3 驱动助手）
+
+0.5 及以前叫「G2 补帧」。包名 `io.github.freefrank.g2fg`、签名、prefs 名、脚本状态文件都没改，可以覆盖安装。
 
 ```sh
 MSYS_NO_PATHCONV=1 wsl -e bash /mnt/c/Users/freefrank/ownCloud/Git/mali-g2-project/tools/g2fg-app/build.sh
 ```
 
-- 用默认 WSL 发行版里的 Android SDK（`~/Android/Sdk`，取最新的 build-tools 和 platform），不走 Gradle：aapt2、javac、d8、zipalign、apksigner。产物 `tools/work/g2fg/g2fg.apk`，签名钥匙 `tools/work/g2fg/g2fg.jks` 第一次构建时生成，只在本地；钥匙换了要先卸载旧的 APP。
+- 用默认 WSL 发行版里的 Android SDK（`~/Android/Sdk`，取最新的 build-tools 和 platform），不走 Gradle：aapt2、javac、d8、zipalign、apksigner。产物 `tools/work/g2fg/o3-driver-assistant.apk`，签名钥匙 `tools/work/g2fg/g2fg.jks` 第一次构建时生成，只在本地；钥匙换了要先卸载旧的 APP。
 - 不用 root（exp287 起）。APP 要「所有文件访问」（APP 里有按钮跳到系统设置），把用户导入的 `Lossless.dll`、每个游戏的 `<包名>.conf` 和对所有游戏的 `all.conf` 写进 `/storage/emulated/0/panvk/`，驱动在游戏进程里直接读。游戏自己也要有「所有文件访问」才读得到（TOTKDroid、LOR 有，Eden 没有），没有时 APP 在那一行提示并给出设置按钮。
-- APP 0.2（exp289 起的驱动）：每个游戏和“所有游戏”各有一个“设置…”对话框，里面是补帧、LSFG 运动搜索、补帧时的刷新率、限帧、浮层档位 / 位置 / 大小、各向异性。“默认”就是不写这一项，“全部恢复默认”删掉文件。每个游戏一行显示驱动写回的 `<包名>.status`（上次运行的帧率、驱动版本、读到的设置）。
-- APP 0.3：可选的 GPU 锁频和 GPU 负载显示，要 root（在 KernelSU 管理器里允许「G2 补帧」，用户自己决定）。APP 把 `assets/gpulock.sh` 复制到自己的目录，用 `su -c` 运行。锁只在从 APP 点“启动游戏”时开，游戏退出后放开，状态在 `/data/local/tmp/g2fg-gpulock.state`。手动测脚本：`su -c sh gpulock.sh status`（`start <包名> <频率>`、`stop`、`check`，用法见脚本开头）。过热分支和按 Home 用 [gpulocktest.sh](../device/gpulocktest.sh) 测：它把脚本复制一份，板温改读一个文件。APP 被冻结、强停的最坏情况用 [gpulockcg.sh](../device/gpulockcg.sh)。锁开着时 chain405 不跑。
-- APP 0.4：可选的放大核，同样要 root，也只在从 APP 点“启动游戏”时开。脚本 `assets/bigcore.sh`，状态在 `/data/local/tmp/g2fg-bigcore.state`，每次移动和归还写进 `g2fg-bigcore.log`。只看不动：`su -c sh bigcore.sh watch <包名>`，打印各忙线程的占用、排队和它会选谁。改了脚本要跑 [bigcoretest.sh](../device/bigcoretest.sh)（停止、被杀后 `check`、回桌面再回来、强停游戏，都要还原）；比较不同线程用 [kuclamp.sh](../device/eden/kuclamp.sh)，长一点的开关对照用 `klong.sh` 的 `BIG="3 4 7 8"`（这几分钟开）。
-- APP 0.5 增加「提前深度测试」，需要 exp570 或更新的驱动，无需 root。「设置所有游戏…」可选「使用驱动默认值（开）」「关」「开」，单个游戏可跟随「所有游戏」或单独关、开。部分遮挡场景可减少渲染开销，无遮挡时可能稍慢。保存后完全退出游戏再启动，在“上次运行”核对 `<包名>.status` 的 `early_zs=0/1`。若与预期不符，先检查是否显式设置了 `PAN_G2_NO_ATEST`，包括 0。该掩码优先于 `PANVK_G2_EARLY_ZS`。
-- DroidDeck 0.9.0 的 Proton 游戏需在 DroidDeck 手动设置。APP 的「DroidDeck 设置」仅提供说明和「复制变量名」，共享 `.conf` 不会写入 Proton 环境。在 Steam 设置 → Games → Game environment 选择全部 Proton 游戏或单个游戏，添加变量并选 Custom。名称填 `PANVK_G2_EARLY_ZS`，值填 `0`（关）或 `1`（开），保存后完全退出并重启游戏。要恢复继承，对该变量选 Restore inherited settings。Remove 会显式取消该变量。
+- APP 0.6 的页面：首页是「所有游戏」和游戏列表，点一行进它的设置页，改一项立即写文件。没有单独设的项显示“跟随 · 实际值”，等于不写这一项，两层都没设时是驱动默认值。「恢复默认」清掉这个 APP 写的项，文件里别人写的行保留。补帧关着时不显示刷新率，浮层关着时不显示位置和大小，已经设过值的项总是显示。
+- 「诊断信息」（游戏页）显示驱动写回的 `<包名>.status`：上次运行的帧率、驱动版本、读到和没用的设置。「高级」（游戏页）是放大核和 GPU 锁频。「更多」里是 `Lossless.dll`、DroidDeck 说明、GPU 状态和「全部放开」。锁频或放大核在工作时首页也有「全部放开」。
+- APP 0.3：可选的 GPU 锁频和 GPU 负载显示，要 root（在 KernelSU 管理器里允许「O3 驱动助手」，用户自己决定）。APP 把 `assets/gpulock.sh` 复制到自己的目录，用 `su -c` 运行。锁只在从 APP 点“启动”时开，游戏退出后放开，状态在 `/data/local/tmp/g2fg-gpulock.state`。手动测脚本：`su -c sh gpulock.sh status`（`start <包名> <频率>`、`stop`、`check`，用法见脚本开头）。过热分支和按 Home 用 [gpulocktest.sh](../device/gpulocktest.sh) 测：它把脚本复制一份，板温改读一个文件。APP 被冻结、强停的最坏情况用 [gpulockcg.sh](../device/gpulockcg.sh)。锁开着时 chain405 不跑。
+- APP 0.4：可选的放大核，同样要 root，也只在从 APP 点“启动”时开。脚本 `assets/bigcore.sh`，状态在 `/data/local/tmp/g2fg-bigcore.state`，每次移动和归还写进 `g2fg-bigcore.log`。只看不动：`su -c sh bigcore.sh watch <包名>`，打印各忙线程的占用、排队和它会选谁。改了脚本要跑 [bigcoretest.sh](../device/bigcoretest.sh)（停止、被杀后 `check`、回桌面再回来、强停游戏，都要还原）；比较不同线程用 [kuclamp.sh](../device/eden/kuclamp.sh)，长一点的开关对照用 `klong.sh` 的 `BIG="3 4 7 8"`（这几分钟开）。
+- APP 0.5 增加「提前深度测试」，需要 exp570 或更新的驱动，无需 root。「所有游戏」和单个游戏的设置页都有这一项。部分遮挡场景可减少渲染开销，无遮挡时可能稍慢。保存后完全退出游戏再启动，在「诊断信息」核对 `<包名>.status` 的 `early_zs=0/1`。若与预期不符，先检查是否显式设置了 `PAN_G2_NO_ATEST`，包括 0。该掩码优先于 `PANVK_G2_EARLY_ZS`。
+- DroidDeck 0.9.0 的 Proton 游戏需在 DroidDeck 手动设置。APP「更多」里的「在 DroidDeck 里设置」仅提供说明和「复制变量名」，共享 `.conf` 不会写入 Proton 环境。在 Steam 设置 → Games → Game environment 选择全部 Proton 游戏或单个游戏，添加变量并选 Custom。名称填 `PANVK_G2_EARLY_ZS`，值填 `0`（关）或 `1`（开），保存后完全退出并重启游戏。要恢复继承，对该变量选 Restore inherited settings。Remove 会显式取消该变量。
 - exp287 起驱动读取共享文件夹，exp289 起允许 8 项，exp570 起增加第 9 项 `PANVK_G2_EARLY_ZS`，只接受 `0` 或 `1`。完整名单见 [KNOBS.md](KNOBS.md) 的 `panvk.conf` 行。LSFG 还需带 LSFG 的构建。
-- 在平板上用 `uiautomator dump` 找按钮坐标再 `input tap`。下拉框（Spinner）先点它，再 dump 一次，点 `CheckedTextView` 里对应的文字；系统文件选择器会把 Eden 的文件入口进程拉起来，跑链之前用 `am kill com.miHoYo.Yuanshen.nightly` 结束它（链脚本看到它会当作有人在玩）。
+- 在平板上用 `uiautomator dump` 找按钮坐标再 `input tap`。选项行先点它，再 dump 一次，点对话框里对应的文字；系统文件选择器会把 Eden 的文件入口进程拉起来，跑链之前用 `am kill com.miHoYo.Yuanshen.nightly` 结束它（链脚本看到它会当作有人在玩）。
 
 ## 送到平板
 
@@ -721,7 +724,7 @@ adb shell 'su -c "cp /data/local/tmp/cN.sh /data/local/tmp/mali-g2/chainN.sh; cd
 
 提前停链：直接 TERM 链脚本时，它要等前台的子进程（`totkab2.sh`、`pinfreq.sh`）结束才会执行 `restore`。先列出它的子进程（`ps -A -o PID,PPID,ARGS`），TERM 子进程，再看日志末尾的 `CHAINN_DONE`、`props` 为空、频率恢复、游戏已退出。不要用 `pkill -f chainN.sh`：它也会匹配发命令的那个 shell。
 
-共享文件夹设置的 TOTK 链用 [chain405.sh](../device/chains/chain405.sh)：每轮按 G2 补帧 APP 的写法写 `com.totkrecompandroid.conf`（链结束放回原来的），跑 `totkworld.sh`，打印驱动的日志行、SurfaceFlinger 的帧率和 present 间隔直方图、`<包名>.status`。`RUNS="<标签> <hz|gov> <截图秒数,…|-> <NAME=value;…> [驱动]|…"` 换成别的轮，`REC=<标签>:<秒>` 从那一秒录 3 秒半尺寸的屏，截图和录屏放在 `sgtotk/cN/shots/`，看完删掉。`LOCK=<标签>:<频率>` 让那一轮用 APP 的 `gpulock.sh` 锁 GPU 频率（脚本要先放到链脚本旁边）。[chain406.sh](../device/chains/chain406.sh)、[chain407.sh](../device/chains/chain407.sh)、[chain408.sh](../device/chains/chain408.sh) 是用法的例子。`all.conf` 存在或 APP 的锁开着时它不跑。
+共享文件夹设置的 TOTK 链用 [chain405.sh](../device/chains/chain405.sh)：每轮按 O3 驱动助手的写法写 `com.totkrecompandroid.conf`（链结束放回原来的），跑 `totkworld.sh`，打印驱动的日志行、SurfaceFlinger 的帧率和 present 间隔直方图、`<包名>.status`。`RUNS="<标签> <hz|gov> <截图秒数,…|-> <NAME=value;…> [驱动]|…"` 换成别的轮，`REC=<标签>:<秒>` 从那一秒录 3 秒半尺寸的屏，截图和录屏放在 `sgtotk/cN/shots/`，看完删掉。`LOCK=<标签>:<频率>` 让那一轮用 APP 的 `gpulock.sh` 锁 GPU 频率（脚本要先放到链脚本旁边）。[chain406.sh](../device/chains/chain406.sh)、[chain407.sh](../device/chains/chain407.sh)、[chain408.sh](../device/chains/chain408.sh) 是用法的例子。`all.conf` 存在或 APP 的锁开着时它不跑。
 
 结果：先 `su` 把 `sgtotk/cN` 复制到 `/data/local/tmp/` 下的临时目录并 `chmod`，再 `adb pull`（计数器 JSON 很小），用完删掉临时目录；截图要裁掉右侧约 15% 再看，原图看完删掉。
 

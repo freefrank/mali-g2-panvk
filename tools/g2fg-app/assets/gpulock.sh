@@ -1,5 +1,5 @@
 #!/system/bin/sh
-# G2 补帧's GPU clock lock, run as root (KernelSU) by the app. Holds gpufreq_core at one frequency while a game is in
+# O3 驱动助手's GPU clock lock, run as root (KernelSU) by the app. Holds gpufreq_core at one frequency while a game is in
 # front (the system's limits while it is away: home screen, another app), gives the floor back while the board is hot (Xiaomi caps the frame rate from 43.5 C on; a lock below the system's
 # ceiling keeps that lower ceiling then) and puts the system's limits back when the game exits, on stop, or on the next
 # check after the lock's process was killed. Only the GPU core clock's min and max: the system's own frequency filter
