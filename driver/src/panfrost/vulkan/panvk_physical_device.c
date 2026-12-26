@@ -491,7 +491,7 @@ panvk_shared_option(const char *name)
 {
    static const char *const ok[] = {
       "PANVK_G2_FRAMEGEN", "PANVK_G2_LSFG_FLOW", "PANVK_G2_HUD", "PANVK_G2_HUD_POS", "PANVK_G2_HUD_SIZE",
-      "PANVK_G2_FPS_LIMIT", "PANVK_G2_REFRESH", "PANVK_G2_ANISO",
+      "PANVK_G2_FPS_LIMIT", "PANVK_G2_REFRESH", "PANVK_G2_ANISO", "PANVK_G2_EARLY_ZS",
    };
    for (unsigned i = 0; i < ARRAY_SIZE(ok); i++) {
       if (!strcmp(name, ok[i]))
@@ -527,7 +527,9 @@ panvk_conf_file(const char *path, bool shared)
       if (!eq || (strncmp(line, "PANVK_", 6) && strncmp(line, "PAN_", 4)))
          continue;
       *eq = 0;
-      if (shared && !panvk_shared_option(line)) {
+      if ((shared && !panvk_shared_option(line)) ||
+          (!strcmp(line, "PANVK_G2_EARLY_ZS") && strcmp(eq + 1, "0") &&
+           strcmp(eq + 1, "1"))) {
          mesa_logw("panvk: %s in %s left alone: only the G2 补帧 app's options there", line, path);
          panvk_status_add("ignored %s (%s)\n", line, path);
          continue;
@@ -568,6 +570,7 @@ panvk_app_conf(void)
       strcat(path, "/panvk.conf");
       panvk_conf_file(path, false);
    }
+   panvk_status_add("early_zs=%u\n", (pan_g2_no_atest() >> 4) & 1);
    panvk_app_status(NULL);
 }
 

@@ -14,6 +14,8 @@ package io.github.freefrank.g2fg;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.app.AppOpsManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -23,6 +25,7 @@ import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.Settings;
+import android.view.Gravity;
 import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
@@ -94,7 +97,9 @@ public class MainActivity extends Activity {
             new String[] {"默认（中）", "小", "中", "大", "特大"}, new int[] {DEFAULT, 1, 2, 3, 4});
     private static final Option ANISO = new Option("PANVK_G2_ANISO", "各向异性过滤（至少）",
             new String[] {"默认", "关", "2x", "4x", "8x", "16x"}, new int[] {DEFAULT, 0, 2, 4, 8, 16});
-    private static final Option[] OPTIONS = {MODE, REFRESH, LIMIT, HUD, HUD_POS, HUD_SIZE, ANISO};
+    private static final Option EARLY_ZS = new Option("PANVK_G2_EARLY_ZS", "提前深度测试",
+            new String[] {"使用驱动默认值（开）", "关", "开"}, new int[] {DEFAULT, 0, 1});
+    private static final Option[] OPTIONS = {MODE, REFRESH, LIMIT, HUD, HUD_POS, HUD_SIZE, ANISO, EARLY_ZS};
 
     private static final Map<String, String> SHORT = new LinkedHashMap<>();
     static {
@@ -106,6 +111,7 @@ public class MainActivity extends Activity {
         SHORT.put(HUD_POS.key, "浮层位置");
         SHORT.put(HUD_SIZE.key, "浮层大小");
         SHORT.put(ANISO.key, "各向异性");
+        SHORT.put(EARLY_ZS.key, EARLY_ZS.title);
     }
 
     private SharedPreferences prefs;
@@ -129,7 +135,7 @@ public class MainActivity extends Activity {
 
         root.addView(text("G2 补帧", 22, true));
         root.addView(text("mali-g2 panvk 驱动的设置：补帧（驱动自己的，或 Lossless Scaling 的 LSFG）、性能浮层、限帧、刷新率、"
-                + "各向异性过滤。不需要 root：设置和 Lossless.dll 放在 " + shared() + "，驱动在游戏里直接读，"
+                + "各向异性过滤、提前深度测试。不需要 root：设置和 Lossless.dll 放在 " + shared() + "，驱动在游戏里直接读，"
                 + "游戏跑起来后驱动把帧率写回来，这里能看到。补帧、浮层和限帧要 exp289 起的驱动；LSFG 还要驱动编译时开了 "
                 + "-Dpanvk-g2-lsfg，否则改用驱动补帧。Lossless.dll 用你自己买的 Lossless Scaling 里的那份，这个 APP "
                 + "不带、也不上传。", 14, false));
@@ -182,7 +188,16 @@ public class MainActivity extends Activity {
                 + "忙线程又在排队时，把其中一个移到 cpu8–9，再比较前后的迟到帧：没变好就还回去，换一个试。画面本来就稳时什么都不动，"
                 + "游戏不在前台或退出时还给系统。不改系统的 CPU 频率上限。平板热、CPU 被降频时才看得出作用；移着的时候整机多耗约 0.5 W，会更热一点，平时不卡就不用开。也只在从这里点「启动游戏」时生效。", 13, false));
 
-        root.addView(text("游戏", 18, true));
+        LinearLayout gameHeader = new LinearLayout(this);
+        gameHeader.setGravity(Gravity.CENTER_VERTICAL);
+        gameHeader.addView(text("游戏", 18, true), new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        Button deck = new Button(this, null, android.R.attr.borderlessButtonStyle);
+        deck.setAllCaps(false);
+        deck.setText("DroidDeck 设置");
+        deck.setOnClickListener(v -> droidDeckSettings());
+        gameHeader.addView(deck);
+        root.addView(gameHeader);
         games = new LinearLayout(this);
         games.setOrientation(LinearLayout.VERTICAL);
         root.addView(games);
@@ -439,10 +454,16 @@ public class MainActivity extends Activity {
         String text = read(new File(shared(), pkg + ".status"));
         if (text.isEmpty()) return "上次运行：没有记录（exp289 起的驱动写，游戏要有「所有文件访问」）";
         String driver = null, fps = null, shown = null, gen = null, refresh = null;
+        String earlyZs = null;
+        boolean ignoredEarlyZs = false;
         long time = 0;
         List<String> set = new ArrayList<>(), ignored = new ArrayList<>();
         for (String line : text.split("\n")) {
             String[] w = line.trim().split(" ");
+            if (w[0].startsWith("early_zs=")) {
+                earlyZs = w[0].substring("early_zs=".length());
+                continue;
+            }
             if (w.length < 2) continue;
             switch (w[0]) {
             case "driver": {
@@ -458,15 +479,24 @@ public class MainActivity extends Activity {
                         + " " + w[2] + " ms";
                 break;
             case "refresh": refresh = w[1] + " Hz"; break;
+            case "early_zs": earlyZs = w[1]; break;
             case "set": {
                 int eq = w[1].indexOf('=');
                 if (eq > 0) {
                     String k = w[1].substring(0, eq), n = SHORT.get(k);
-                    set.add((n != null ? n : k) + " " + w[1].substring(eq + 1));
+                    String v = w[1].substring(eq + 1);
+                    if (k.equals(EARLY_ZS.key)) {
+                        if (earlyZs == null) earlyZs = v;
+                    } else {
+                        set.add((n != null ? n : k) + " " + v);
+                    }
                 }
                 break;
             }
-            case "ignored": ignored.add(w[1]); break;
+            case "ignored":
+                if (w[1].equals(EARLY_ZS.key)) ignoredEarlyZs = true;
+                else ignored.add(w[1]);
+                break;
             default: break;
             }
         }
@@ -481,6 +511,10 @@ public class MainActivity extends Activity {
         if (fps == null) s.append("（补帧和浮层都没开时驱动不数帧）");
         if (driver != null) s.append("\n驱动 ").append(driver);
         if (!set.isEmpty()) s.append("，读到 ").append(String.join("、", set));
+        if ("0".equals(earlyZs) || "1".equals(earlyZs))
+            s.append("\n提前深度测试：").append(EARLY_ZS.name(Integer.parseInt(earlyZs)));
+        else if (ignoredEarlyZs)
+            s.append("\n上次运行的驱动未识别「提前深度测试」设置");
         if (!ignored.isEmpty()) s.append("\n没用的设置（共享文件夹里只认这个 APP 的）：").append(String.join("、", ignored));
         return s.toString();
     }
@@ -507,7 +541,12 @@ public class MainActivity extends Activity {
         for (Option o : OPTIONS) {
             box.addView(text(o.title, 14, true));
             Spinner sp = new Spinner(this);
-            ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, o.names);
+            String[] names = o.names;
+            if (o == EARLY_ZS && !all) {
+                names = names.clone();
+                names[0] = "跟随「所有游戏」";
+            }
+            ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, names);
             a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
             sp.setAdapter(a);
             Integer v = conf.get(o.key);
@@ -515,6 +554,9 @@ public class MainActivity extends Activity {
                 if (o.values[i] == (v == null ? DEFAULT : v)) sp.setSelection(i);
             box.addView(sp);
             spinners.put(o, sp);
+            if (o == EARLY_ZS)
+                box.addView(text("需要 exp570 或更新的驱动。部分场景能减少被遮挡物体的渲染开销。没有遮挡时可能会稍慢。"
+                        + "改完请完全退出游戏，再重新启动。", 13, false));
             if (o == MODE) {
                 TextView flowLabel = text("", 14, false);
                 SeekBar flow = new SeekBar(this);
@@ -698,6 +740,23 @@ public class MainActivity extends Activity {
         } catch (NumberFormatException e) {
             return 0;
         }
+    }
+
+    private void droidDeckSettings() {
+        new AlertDialog.Builder(this)
+                .setTitle("DroidDeck 设置")
+                .setMessage("本应用的 .conf 文件不会直接修改 DroidDeck 的设置。Proton 游戏的提前深度测试需要 exp570 或更新的驱动。\n\n"
+                        + "1. 在 DroidDeck 中打开 Steam 设置 → Games → Game environment。\n"
+                        + "2. 选择全部 Proton 游戏或单个游戏，添加环境变量并选 Custom。\n"
+                        + "3. 分别填写名称和值，保存后完全退出并重新启动游戏。\n\n"
+                        + "名称  " + EARLY_ZS.key + "\n值  0 关，1 开\n\n"
+                        + "要恢复继承，请选 Restore inherited settings 删除覆盖。Remove 会取消该变量。")
+                .setPositiveButton("复制变量名", (d, w) -> {
+                    getSystemService(ClipboardManager.class).setPrimaryClip(
+                            ClipData.newPlainText(EARLY_ZS.title, EARLY_ZS.key));
+                    if (android.os.Build.VERSION.SDK_INT < 33) toast("已复制变量名");
+                })
+                .setNegativeButton("关闭", null).show();
     }
 
     private void chooseApp() {

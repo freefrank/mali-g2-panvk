@@ -152,8 +152,9 @@ pan_g2_fau_slots(void)
    return CLAMP(debug_get_option_g2_fau_slots(), 64, PAN_MAX_PUSH / 2);
 }
 
-/* PAN_G2_NO_ATEST (experiment, default 0): see pan_compiler.h. */
-DEBUG_GET_ONCE_NUM_OPTION(g2_no_atest, "PAN_G2_NO_ATEST", 0)
+DEBUG_GET_ONCE_NUM_OPTION(g2_early_zs, "PANVK_G2_EARLY_ZS", 1)
+DEBUG_GET_ONCE_NUM_OPTION(g2_no_atest, "PAN_G2_NO_ATEST",
+                          debug_get_option_g2_early_zs() ? 16 : 0)
 
 unsigned
 pan_g2_no_atest(void)

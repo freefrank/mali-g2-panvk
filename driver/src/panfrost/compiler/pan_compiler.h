@@ -46,7 +46,7 @@ unsigned pan_g2_ubo_push(void);
 unsigned pan_g2_promo_imm(void);
 unsigned pan_g2_fau_slots(void);
 
-/* PAN_G2_NO_ATEST (debug.mesa.pan.g2.no.atest, experiment, default 0): bit 0 = on v15 a
+/* PAN_G2_NO_ATEST (debug.mesa.pan.g2.no.atest): bit 0 = on v15 a
  * fragment shader that cannot change its coverage (no discard, no depth / stencil / sample
  * mask output), has no side effects and reads no attachment is built without ATEST, as the
  * vendor compiler does and as blit shaders already are; bit 1 = shaders with discard too
