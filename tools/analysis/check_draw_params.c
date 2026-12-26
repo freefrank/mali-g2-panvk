@@ -36,6 +36,38 @@ check_draw(uint32_t count, uint32_t instances, uint32_t first, int32_t base)
    return moves;
 }
 
+static void
+check_index_state(uint64_t addr, uint64_t size, uint32_t varying, unsigned index_size)
+{
+   const struct panvk_draw_info draw = {
+      .index = {.index_size = index_size, .buffer_size = size, .buffer_dev_addr = addr},
+   };
+   uint64_t buf[16];
+   struct cs_builder b;
+   struct cs_builder_conf conf = {.nr_registers = 96};
+   cs_builder_init(&b, &conf, (struct cs_buffer){
+      .cpu = buf, .gpu = 4096, .capacity = ARRAY_SIZE(buf)});
+   prepare_index_and_varyings(&b, &draw, varying);
+   const unsigned moves = b.cur_chunk.pos;
+   unsigned expected = index_size ? 2u + (addr > 0xffffffffffffull) + (varying > UINT16_MAX) : 1u;
+   if (!cs_is_valid(&b) || moves != expected)
+      abort();
+
+   uint32_t regs[96], want[96];
+   for (unsigned r = 0; r < ARRAY_SIZE(regs); r++)
+      want[r] = regs[r] = 0xdead0000u + r;
+   if (index_size) {
+      want[48] = addr;
+      want[49] = addr >> 32;
+      want[50] = size;
+   }
+   want[51] = varying;
+   decode_moves(buf, moves, regs);
+   if (memcmp(regs, want, sizeof(regs)))
+      abort();
+   cs_builder_fini(&b);
+}
+
 int main(int argc, char **argv)
 {
    const uint32_t edge[] = {0, 1, 65535, 65536, INT32_MAX, 0x80000000u, UINT32_MAX};
@@ -48,6 +80,17 @@ int main(int argc, char **argv)
                cases++;
             }
    printf("IDVS direct draw parameters: %u cases passed\n", cases);
+   const uint64_t wide[] = {0, 1, UINT32_MAX, 1ull << 32, (1ull << 48) - 1, 1ull << 48, UINT64_MAX};
+   const unsigned indices[] = {0, 1, 2, 4};
+   cases = 0;
+   for (unsigned i = 0; i < ARRAY_SIZE(wide); i++)
+      for (unsigned j = 0; j < ARRAY_SIZE(wide); j++)
+         for (unsigned k = 0; k < ARRAY_SIZE(edge); k++)
+            for (unsigned l = 0; l < ARRAY_SIZE(indices); l++) {
+               check_index_state(wide[i], wide[j], edge[k], indices[l]);
+               cases++;
+            }
+   printf("IDVS index and varying state: %u cases passed\n", cases);
    if (argc == 2) {
       FILE *in = fopen(argv[1], "r");
       if (!in)

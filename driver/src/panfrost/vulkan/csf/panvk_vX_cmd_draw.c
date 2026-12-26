@@ -5051,15 +5051,24 @@ prepare_dcd(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static void
-prepare_index_buffer(struct cs_builder *b,
-                     const struct panvk_draw_info *draw)
+prepare_index_and_varyings(struct cs_builder *b,
+                           const struct panvk_draw_info *draw, uint32_t vary_size)
 {
    if (draw->index.index_size) {
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_BUFFER_SIZE),
-                   draw->index.buffer_size);
       cs_move64_to(b, cs_sr_reg64(b, IDVS, INDEX_BUFFER),
                    draw->index.buffer_dev_addr);
+#if PAN_ARCH == 15
+      STATIC_ASSERT(MALI_IDVS_SR_INDEX_BUFFER_SIZE + 1 == MALI_IDVS_SR_VARY_SIZE);
+      cs_move64_to(b, cs_sr_reg64(b, IDVS, INDEX_BUFFER_SIZE),
+                   ((uint64_t)vary_size << 32) | (uint32_t)draw->index.buffer_size);
+      return;
+#else
+      cs_move32_to(b, cs_sr_reg32(b, IDVS, INDEX_BUFFER_SIZE),
+                   draw->index.buffer_size);
+#endif
    }
+
+   cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE), vary_size);
 }
 
 static void
@@ -5523,13 +5532,11 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf,
    prepare_fs(cmdbuf, fs);
 
    cs_update_vt_ctx(b) {
-      prepare_index_buffer(b, draw);
-
       set_tiler_idvs_flags(b, cmdbuf, draw);
 
       /* PANVK_G2_VARY_NOFS=1: a draw without a fragment shader runs no
        * varying shader (secondary_shader is off), so report no varyings. */
-      cs_move32_to(b, cs_sr_reg32(b, IDVS, VARY_SIZE), g2_vary_size(vs, fs != NULL));
+      prepare_index_and_varyings(b, draw, g2_vary_size(vs, fs != NULL));
 
       struct pan_earlyzs_state earlyzs = {0};
 
