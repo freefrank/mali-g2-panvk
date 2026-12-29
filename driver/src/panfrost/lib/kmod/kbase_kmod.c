@@ -2435,6 +2435,32 @@ union kbase_ioctl_cs_queue_group_create {
    } out;
 };
 
+/* The layout of UAPI 1.18, which later kernels keep under the same number. The one above is not the
+ * same everywhere: the XRing O1's kernel has a field more in the middle, 120 bytes in all, and
+ * answers ENOTTY to 112. */
+union kbase_ioctl_cs_queue_group_create_1_18 {
+   struct {
+      uint64_t tiler_mask;
+      uint64_t fragment_mask;
+      uint64_t compute_mask;
+      uint8_t cs_min;
+      uint8_t priority;
+      uint8_t tiler_max;
+      uint8_t fragment_max;
+      uint8_t compute_max;
+      uint8_t csi_handlers;
+      uint8_t padding[2];
+      uint64_t dvs_buf;
+   } in;
+   struct {
+      uint8_t group_handle;
+      uint8_t padding[3];
+      uint32_t group_uid;
+   } out;
+};
+
+static_assert(sizeof(union kbase_ioctl_cs_queue_group_create_1_18) == 40,
+              "kbase_ioctl_cs_queue_group_create_1_18");
 static_assert(sizeof(union kbase_ioctl_cs_queue_group_create) == 112,
               "kbase_ioctl_cs_queue_group_create");
 static_assert(offsetof(union kbase_ioctl_cs_queue_group_create,
@@ -2507,6 +2533,8 @@ struct kbase_ioctl_cs_tiler_heap_term {
    _IOWR(KBASE_IOCTL_TYPE, 51, struct kbase_ioctl_cs_get_glb_iface)
 #define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE                                                         \
    _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create)
+#define KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18                                                    \
+   _IOWR(KBASE_IOCTL_TYPE, 58, union kbase_ioctl_cs_queue_group_create_1_18)
 
 /* BASE_CSF_NOTIFICATION_*: what a read() of the context's fd returns, 64 bytes each. */
 #define KBASE_CSF_NOTIFICATION_SIZE              64
@@ -3166,11 +3194,31 @@ pan_kmod_kbase_csf_group_create(struct pan_kmod_dev *dev, unsigned nr_queues,
          }
       }
    }
-   if (pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &gc)) {
+   int ret;
+   if (PAN_ARCH_MAJOR(dev->props.gpu_id) == 15) {
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE, &gc);
+      g->handle = gc.out.group_handle;
+   } else {
+      /* Nothing that only the newer layout has is set here. */
+      union kbase_ioctl_cs_queue_group_create_1_18 old = {
+         .in = {
+            .tiler_mask = gc.in.tiler_mask,
+            .fragment_mask = gc.in.fragment_mask,
+            .compute_mask = gc.in.compute_mask,
+            .cs_min = gc.in.cs_min,
+            .priority = gc.in.priority,
+            .tiler_max = gc.in.tiler_max,
+            .fragment_max = gc.in.fragment_max,
+            .compute_max = gc.in.compute_max,
+         },
+      };
+      ret = pan_kmod_ioctl(dev->fd, KBASE_IOCTL_CS_QUEUE_GROUP_CREATE_1_18, &old);
+      g->handle = old.out.group_handle;
+   }
+   if (ret) {
       mesa_loge("kbase: CS_QUEUE_GROUP_CREATE failed (err=%d)", errno);
       goto err_free_seq;
    }
-   g->handle = gc.out.group_handle;
 
    for (unsigned q = 0; q < nr_queues; q++) {
       struct kbase_csf_ring *r = &g->ring[q];
