@@ -233,6 +233,11 @@ struct cs_builder {
     * CS chunk.
     */
    uint64_t discard_instr_slot;
+
+   /* Set by cs_end(): the last chunk and how many of its instructions are used. NULL while the
+    * CS is being built, and when it is invalid. */
+   uint64_t *end_chunk;
+   uint32_t end_pos;
 };
 
 static inline void
@@ -769,6 +774,9 @@ cs_end(struct cs_builder *b)
 
    cs_flush_pending_if(b);
    cs_wrap_chunk(b);
+
+   b->end_chunk = b->cur_chunk.buffer.cpu;
+   b->end_pos = b->cur_chunk.pos;
 
    /* This prevents adding instructions after that point. */
    memset(&b->cur_chunk, 0, sizeof(b->cur_chunk));

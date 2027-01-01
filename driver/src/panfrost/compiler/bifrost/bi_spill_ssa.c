@@ -47,9 +47,9 @@ struct next_uses {
 static_assert(DIST_INFINITY == BI_MAP_NONE, "values that are not in the map");
 
 static void
-init_next_uses(struct next_uses *nu, void *memctx)
+init_next_uses(struct next_uses *nu, struct bi_pool *pool)
 {
-   bi_map_init(&nu->map, memctx);
+   bi_map_init(&nu->map, pool);
 }
 
 static void
@@ -188,6 +188,9 @@ struct spill_ctx {
 
    /* used to mark if a location has been stored to already. */
    BITSET_WORD *spill_map_store;
+
+   /* Moves to and from memory so far */
+   unsigned *nr_moves;
 
    /* Instruction that defines an SSA value. */
    bi_instr **ssa_defs;
@@ -435,6 +438,7 @@ insert_spill(bi_builder *b, struct spill_ctx *ctx, unsigned node)
       bi_index mem = bi_index_as_mem(idx, ctx);
 
       bi_memmov_to(b, mem, idx);
+      ++*ctx->nr_moves;
 
       /* We only need the extra registers reserved if we actually spilled
        * instead of just remat.
@@ -459,6 +463,7 @@ insert_reload(struct spill_ctx *ctx, bi_block *block, bi_cursor cursor,
       remat_to(&b, idx, ctx, node);
    } else {
       bi_memmov_to(&b, idx, bi_index_as_mem(idx, ctx));
+      ++*ctx->nr_moves;
    }
 }
 
@@ -565,12 +570,20 @@ phi_const_store_position(struct spill_ctx *ctx, bi_block *pred, bi_index src)
  *    - phi sources are filled if the destination is not spilled
  *
  * The latter two requirements ensure correct pressure calculations for phis.
+ *
+ * S and W of the context are empty before and after this. They have what is at hand at the end of
+ * the predecessor, and for a while what the phis define.
  */
 static ATTRIBUTE_NOINLINE void
 insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
 {
    struct spill_block *sp = spill_block(ctx, pred);
    struct spill_block *ss = spill_block(ctx, succ);
+
+   for (unsigned i = 0; i < sp->nS_exit; ++i)
+      BITSET_SET(ctx->S, sp->S_exit[i]);
+   for (unsigned i = 0; i < sp->nW_exit; ++i)
+      BITSET_SET(ctx->W, sp->W_exit[i]);
 
    bi_foreach_phi_in_block(succ, I) {
       if (!bi_idx_is_memory(I->dest[0]))
@@ -603,19 +616,12 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
             bi_mov_i32_to(&b, gpr, I->src[s]);
 
          bi_memmov_to(&b, mem, gpr);
+         ++*ctx->nr_moves;
          I->src[s] = mem;
          continue;
       }
 
-      bool spilled = false;
-      for (unsigned i = 0; i < sp->nS_exit; ++i) {
-         if (sp->S_exit[i] == I->src[s].value) {
-            spilled = true;
-            break;
-         }
-      }
-
-      if (!spilled) {
+      if (!BITSET_TEST(ctx->S, I->src[s].value)) {
          bi_cursor c = choose_spill_position(
             ctx, I->src[s].value, bi_after_block_logical(pred), pred);
          bi_builder b = bi_init_builder(ctx->shader, c);
@@ -630,11 +636,16 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
 
          remat_to(&b, tmp, ctx, node);
          bi_memmov_to(&b, bi_index_as_mem(idx, ctx), tmp);
+         ++*ctx->nr_moves;
       }
 
       /* Use the spilled version */
       I->src[s] = bi_index_as_mem(I->src[s], ctx);
    }
+
+   /* We handle spilling phi destinations separately */
+   bi_foreach_phi_in_block(succ, phi)
+      BITSET_SET(ctx->S, chase_mem_index(phi->dest[0], ctx));
 
    /* Anything assumed to be spilled at the start of succ must be spilled along
     * all edges.
@@ -642,23 +653,7 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
    for (unsigned i = 0; i < ss->nS_entry; ++i) {
       unsigned v = ss->S_entry[i];
 
-      bool spilled = false;
-      for (unsigned j = 0; j < sp->nS_exit; ++j) {
-         if (sp->S_exit[j] == v) {
-            spilled = true;
-            break;
-         }
-      }
-
-      /* We handle spilling phi destinations separately */
-      bi_foreach_phi_in_block(succ, phi) {
-         if (chase_mem_index(phi->dest[0], ctx) == v) {
-            spilled = true;
-            break;
-         }
-      }
-
-      if (spilled)
+      if (BITSET_TEST(ctx->S, v))
          continue;
 
       bi_cursor c = choose_spill_position(ctx, v, bi_along_edge(pred, succ),
@@ -667,28 +662,23 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
       insert_spill(&b, ctx, v);
    }
 
+   /* From here on S has the phis that stay in registers */
+   for (unsigned i = 0; i < sp->nS_exit; ++i)
+      BITSET_CLEAR(ctx->S, sp->S_exit[i]);
+   bi_foreach_phi_in_block(succ, phi) {
+      if (bi_idx_is_memory(phi->dest[0]))
+         BITSET_CLEAR(ctx->S, chase_mem_index(phi->dest[0], ctx));
+      else
+         BITSET_SET(ctx->S, phi->dest[0].value);
+   }
+
    /* Variables in W at the start of succ must be defined along the edge. */
    for (unsigned i = 0; i < ss->nW_entry; ++i) {
       unsigned node = ss->W_entry[i];
-      bool defined = false;
 
-      /* Variables live at the end of the predecessor are live along the edge */
-      for (unsigned j = 0; j < sp->nW_exit; ++j) {
-         if (sp->W_exit[j] == node) {
-            defined = true;
-            break;
-         }
-      }
-
-      /* Phis are defined along the edge */
-      bi_foreach_phi_in_block(succ, phi) {
-         if (phi->dest[0].value == node) {
-            defined = true;
-            break;
-         }
-      }
-
-      if (defined)
+      /* Variables live at the end of the predecessor are live along the edge, and phis are defined
+       * along it */
+      if (BITSET_TEST(ctx->W, node) || BITSET_TEST(ctx->S, node))
          continue;
 
       /* Otherwise, inserting a reload defines the variable along the edge */
@@ -699,6 +689,8 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
    bi_foreach_phi_in_block(succ, I) {
       if (bi_idx_is_memory(I->dest[0]))
          continue;
+
+      BITSET_CLEAR(ctx->S, I->dest[0].value);
 
       unsigned s = bi_predecessor_index(succ, pred);
 
@@ -716,16 +708,8 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
          continue;
       }
 
-      bool live = false;
-      for (unsigned i = 0; i < sp->nW_exit; ++i) {
-         if (sp->W_exit[i] == I->src[s].value) {
-            live = true;
-            break;
-         }
-      }
-
       /* Fill the phi source in the predecessor */
-      if (!live) {
+      if (!BITSET_TEST(ctx->W, I->src[s].value)) {
          bi_block *reload_block = bi_edge_to_block(pred, succ);
          insert_reload(ctx, reload_block, bi_along_edge(pred, succ),
                        I->src[s].value);
@@ -734,6 +718,9 @@ insert_coupling_code(struct spill_ctx *ctx, bi_block *pred, bi_block *succ)
       /* Leave as-is for the GPR version */
       assert(!bi_idx_is_memory(I->src[s]));
    }
+
+   for (unsigned i = 0; i < sp->nW_exit; ++i)
+      BITSET_CLEAR(ctx->W, sp->W_exit[i]);
 }
 
 /*
@@ -1051,7 +1038,7 @@ compute_s_entry(struct spill_ctx *ctx)
 }
 
 static ATTRIBUTE_NOINLINE void
-global_next_use_distances(bi_context *ctx, void *memctx,
+global_next_use_distances(bi_context *ctx, struct bi_pool *pool,
                           struct spill_block *blocks)
 {
    u_worklist worklist;
@@ -1060,8 +1047,8 @@ global_next_use_distances(bi_context *ctx, void *memctx,
    bi_foreach_block(ctx, block) {
       struct spill_block *sb = &blocks[block->index];
 
-      init_next_uses(&sb->next_use_in, memctx);
-      init_next_uses(&sb->next_use_out, memctx);
+      init_next_uses(&sb->next_use_in, pool);
+      init_next_uses(&sb->next_use_out, pool);
 
       bi_foreach_instr_in_block(block, I) {
          sb->cycles += instr_cycles(I);
@@ -1075,7 +1062,7 @@ global_next_use_distances(bi_context *ctx, void *memctx,
       malloc(BITSET_WORDS(ctx->ssa_alloc) * sizeof(BITSET_WORD));
 
    struct next_uses dists;
-   init_next_uses(&dists, NULL);
+   init_next_uses(&dists, pool);
 
    /* Iterate the work list in reverse order since liveness is backwards */
    while (!u_worklist_is_empty(&worklist)) {
@@ -1878,16 +1865,59 @@ done:
    return out;
 }
 
+/* The moves to and from memory that something with an effect depends on. The spiller also leaves
+ * some that turn out not to be read. */
+static unsigned
+count_live_moves(bi_context *ctx)
+{
+   BITSET_WORD *seen = BITSET_CALLOC(ctx->ssa_alloc);
+   bi_instr **defs = calloc(ctx->ssa_alloc, sizeof(*defs));
+   struct util_dynarray work = UTIL_DYNARRAY_INIT;
+   unsigned moves = 0;
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_ssa_dest(I, d)
+         defs[I->dest[d].value] = I;
+
+      if (!I->nr_dests || bi_side_effects(I)) {
+         bi_foreach_ssa_dest(I, d)
+            BITSET_SET(seen, I->dest[d].value);
+         util_dynarray_append(&work, I);
+      }
+   }
+
+   while (util_dynarray_num_elements(&work, bi_instr *)) {
+      const bi_instr *I = util_dynarray_pop(&work, bi_instr *);
+      moves += I->op == BI_OPCODE_MEMMOV;
+
+      bi_foreach_ssa_src(I, s) {
+         bi_instr *def = defs[I->src[s].value];
+         if (!def || BITSET_TEST(seen, I->src[s].value))
+            continue;
+
+         bi_foreach_ssa_dest(def, d)
+            BITSET_SET(seen, def->dest[d].value);
+         util_dynarray_append(&work, def);
+      }
+   }
+
+   util_dynarray_fini(&work);
+   free(defs);
+   free(seen);
+   return moves;
+}
+
 /*
- * spill to keep the number of registers in use
- * below `k`
- * returns number of registers spilled
+ * Spill to keep the number of registers in use below `k`. Returns false where the shader is sure to
+ * end up with more spill and fill instructions than ctx->g2_max_spills_fills, as every move to or
+ * from memory becomes one: the caller has a variant with fewer.
  */
 
-void
+bool
 bi_spill_ssa(bi_context *ctx, unsigned k)
 {
    void *memctx = ralloc_context(NULL);
+   unsigned nr_moves = 0;
 
    dist_t *next_uses = rzalloc_array(memctx, dist_t, ctx->ssa_alloc);
    bi_instr **remat = rzalloc_array(memctx, bi_instr *, ctx->ssa_alloc);
@@ -1913,7 +1943,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
       rzalloc_array(memctx, struct spill_block, ctx->num_blocks);
 
    /* Step 1. Compute global next-use distances */
-   global_next_use_distances(ctx, memctx, blocks);
+   struct bi_pool pool;
+   bi_pool_init(&pool, ctx->scratch);
+   global_next_use_distances(ctx, &pool, blocks);
    validate_next_use_info(ctx, blocks);
 
    /* Reserve a memory variable for every regular variable */
@@ -1993,6 +2025,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .spill_max = 2*n,
          .spill_base = n,
          .spill_map_store = spill_map_store,
+         .nr_moves = &nr_moves,
          .ssa_defs = ssa_defs,
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
@@ -2021,6 +2054,9 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
       }
    }
 
+   memset(W, 0, BITSET_BYTES(n));
+   memset(S, 0, BITSET_BYTES(n));
+
    /* Now that all blocks are processed separately, stitch it together */
    bi_foreach_block(ctx, block) {
       struct spill_ctx sctx = {
@@ -2037,6 +2073,7 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
          .spill_max = 2*n,
          .spill_base = n,
          .spill_map_store = spill_map_store,
+         .nr_moves = &nr_moves,
          .ssa_defs = ssa_defs,
          .ssa_def_blocks = ssa_def_blocks,
          .arch = ctx->arch,
@@ -2050,7 +2087,10 @@ bi_spill_ssa(bi_context *ctx, unsigned k)
       }
    }
 
+   bi_pool_fini(&pool);
    ralloc_free(memctx);
 
    bi_repair_ssa(ctx);
+   return nr_moves <= ctx->g2_max_spills_fills ||
+          count_live_moves(ctx) <= ctx->g2_max_spills_fills;
 }

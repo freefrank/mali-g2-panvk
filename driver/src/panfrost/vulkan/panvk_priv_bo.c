@@ -34,7 +34,7 @@ panvk_g2_log_alloc(void)
    return enabled;
 }
 
-DEBUG_GET_ONCE_NUM_OPTION(g2_mem_save, "PANVK_G2_MEM_SAVE", 1)
+DEBUG_GET_ONCE_NUM_OPTION(g2_mem_save, "PANVK_G2_MEM_SAVE", 57)
 
 unsigned
 panvk_g2_mem_save(void)

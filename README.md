@@ -36,10 +36,10 @@ Download from [panvk.dotslash.pro](https://panvk.dotslash.pro) or [Releases](../
 
 | App | ZIP | Steps |
 | --- | --- | --- |
-| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview7-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
-| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview7-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
+| DroidDeck 0.9.0 | `PanVK-Mali-G2-Preview8-Pair.zip` | More → Components → Drivers → Mix and match → Import .zip. |
+| Android app with a Vulkan driver picker | `PanVK-Mali-G2-Preview8-Android.zip` | Import it in the app's GPU driver settings, select it, restart the app. |
 
-In DroidDeck, choose Preview 7 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
+In DroidDeck, choose Preview 8 as the Linux runtime driver and leave the Android display driver as imported (Auto). Tapping Auto again can clear the runtime driver and turn MaliBridge back on. Keep MaliBridge and Venus off, then restart the session.
 
 To go back, select your previous driver in the same place and restart the app or session. In DroidDeck, also restore your MaliBridge and Venus settings.
 

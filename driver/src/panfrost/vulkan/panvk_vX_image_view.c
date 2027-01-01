@@ -18,6 +18,7 @@
 #include "panvk_bc_emu.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
+#include "panvk_g2_view_memo.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
 #include "panvk_priv_bo.h"
@@ -69,6 +70,21 @@ panvk_storage_pview(const struct panvk_image_view *view,
 }
 
 #if PAN_ARCH == 15
+/* With g2_views.lock held. */
+static void
+g2_views_insert(struct panvk_device *dev, uint64_t key, struct panvk_image_view *view)
+{
+   panvk_g2_view_memo_drop(dev->g2_views.memo, key);
+   _mesa_hash_table_u64_insert(dev->g2_views.ht, key, view);
+}
+
+static void
+g2_views_remove(struct panvk_device *dev, uint64_t key)
+{
+   panvk_g2_view_memo_drop(dev->g2_views.memo, key);
+   _mesa_hash_table_u64_remove(dev->g2_views.ht, key);
+}
+
 static void
 g2_list_view(struct panvk_device *dev, struct panvk_image_view *view, uint32_t count, bool storage)
 {
@@ -98,12 +114,12 @@ g2_list_view(struct panvk_device *dev, struct panvk_image_view *view, uint32_t c
    for (uint32_t k = 0; k < count; k++) {
       pan_unpack(&view->descs.tex[k], TEXTURE, desc);
       view->g2_mem.key[k] = desc.surfaces;
-      _mesa_hash_table_u64_insert(dev->g2_views.ht, desc.surfaces, view);
+      g2_views_insert(dev, desc.surfaces, view);
    }
    if (storage) {
       pan_unpack(&view->descs.storage_tex[0], TEXTURE, desc);
       view->g2_mem.sto_key = desc.surfaces;
-      _mesa_hash_table_u64_insert(dev->g2_views.ht, desc.surfaces, view);
+      g2_views_insert(dev, desc.surfaces, view);
    }
    simple_mtx_unlock(&dev->g2_views.lock);
 }
@@ -116,10 +132,10 @@ g2_unlist_view(struct panvk_device *dev, struct panvk_image_view *view)
    simple_mtx_lock(&dev->g2_views.lock);
    for (uint32_t k = 0; k < PANVK_MAX_PLANES; k++) {
       if (view->g2_mem.key[k])
-         _mesa_hash_table_u64_remove(dev->g2_views.ht, view->g2_mem.key[k]);
+         g2_views_remove(dev, view->g2_mem.key[k]);
    }
    if (view->g2_mem.sto_key)
-      _mesa_hash_table_u64_remove(dev->g2_views.ht, view->g2_mem.sto_key);
+      g2_views_remove(dev, view->g2_mem.sto_key);
    p_atomic_inc(&dev->g2_views.gen);
    simple_mtx_unlock(&dev->g2_views.lock);
 }
@@ -328,11 +344,11 @@ panvk_per_arch(g2_plain_view_init)(struct panvk_device *dev, struct panvk_image_
       view->g2_plain.lo = plane->base;
       view->g2_plain.hi = plane->base + plane->layout.slices[0].offset_B + plane->layout.data_size_B;
       view->g2_mem.key[1] = desc.surfaces;
-      _mesa_hash_table_u64_insert(dev->g2_views.ht, desc.surfaces, view);
+      g2_views_insert(dev, desc.surfaces, view);
       if (view->vk.usage & VK_IMAGE_USAGE_STORAGE_BIT) {
          pan_unpack(&view->descs.storage_tex[0], TEXTURE, sto);
          view->g2_mem.sto_key = sto.surfaces;
-         _mesa_hash_table_u64_insert(dev->g2_views.ht, sto.surfaces, view);
+         g2_views_insert(dev, sto.surfaces, view);
       }
       simple_mtx_unlock(&dev->g2_views.lock);
    }

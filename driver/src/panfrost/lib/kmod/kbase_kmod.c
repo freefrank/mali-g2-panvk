@@ -107,6 +107,8 @@ DEBUG_GET_ONCE_NUM_OPTION(kbase_queue_prio, "PANVK_KBASE_QUEUE_PRIO", 0)
 DEBUG_GET_ONCE_NUM_OPTION(kbase_gpu_wait, "PANVK_KBASE_GPU_WAIT", DETECT_OS_ANDROID ? 0 : 1)
 
 static uint64_t kb_lat[PAN_KMOD_KBASE_LAT_COUNT];
+static bool kb_awake_queue;
+static uint64_t kb_own_wait_ns;
 
 static inline void
 kb_lat_add(enum pan_kmod_kbase_lat n, enum pan_kmod_kbase_lat sum, int max, uint64_t ns)
@@ -1516,6 +1518,14 @@ ks_set_state(struct ks_obj *o, uint8_t state, int fd)
 static uint64_t ks_now(void);
 static void kb_woke(void);
 
+/* Whether waits are timed: for the diagnostics and for pan_kmod_kbase_own_wait_ns(). */
+static inline bool
+ks_timed(void)
+{
+   return debug_get_option_kbase_g2_diagnostics() ||
+          __atomic_load_n(&kb_awake_queue, __ATOMIC_RELAXED);
+}
+
 static int
 ks_create(struct util_sync_provider *p, uint32_t flags, uint32_t *handle)
 {
@@ -1622,7 +1632,7 @@ pan_kmod_kbase_sync_signal_submitted(const uint32_t *handles, const uint64_t *ge
        * handle now names another object. A syncobj would have dropped our fence the same way. */
       if (o && o->gen == gens[i]) {
          ks_set_state(o, KS_SIGNALED, -1);
-         if (debug_get_option_kbase_g2_diagnostics())
+         if (ks_timed())
             o->signal_ns = ks_now();
       }
    }
@@ -1768,6 +1778,12 @@ ks_now(void)
 
 void (*pan_kmod_kbase_wait_hook)(uint64_t from_ns, uint64_t to_ns, int ret);
 
+uint64_t
+pan_kmod_kbase_own_wait_ns(void)
+{
+   return __atomic_load_n(&kb_own_wait_ns, __ATOMIC_RELAXED);
+}
+
 /* Called with ks_lock held. WAIT_AVAILABLE is satisfied by a submitted object, everything else
  * waits for it to be signaled; WAIT_FOR_SUBMIT needs nothing extra, an unsubmitted object just
  * keeps the wait going. */
@@ -1778,6 +1794,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
    const bool all = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL;
    const bool available = flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE;
    const bool diag = debug_get_option_kbase_g2_diagnostics();
+   const bool timed = ks_timed();
    const bool wait_poll = debug_get_option_kbase_wait_poll() & 1;
    uint64_t slept_from = 0;
 
@@ -1808,6 +1825,8 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             struct pollfd pfd = {.fd = o->fd, .events = POLLIN};
             if (poll(&pfd, 1, 0) > 0) {
                ks_set_state(o, KS_SIGNALED, -1);
+               if (timed)
+                  o->signal_ns = ks_now();
                saw = true;
             } else if (nr_own < ARRAY_SIZE(own)) {
                own[nr_own++] = pfd;
@@ -1829,6 +1848,10 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
             *first_signaled = first == UINT32_MAX ? 0 : first;
          if (slept_from) {
             const uint64_t now = ks_now();
+            if (signal_ns >= slept_from)
+               __atomic_fetch_add(&kb_own_wait_ns, now - slept_from, __ATOMIC_RELAXED);
+            if (!diag)
+               return 0;
             kb_woke();
             kb_lat_add(PAN_KMOD_KBASE_LAT_WAITS, PAN_KMOD_KBASE_LAT_WAIT_NS, -1,
                        now - slept_from);
@@ -1840,7 +1863,7 @@ ks_wait_locked(uint32_t *handles, unsigned n, int64_t timeout_nsec, unsigned fla
       }
       if (timeout_nsec != INT64_MAX && (uint64_t)timeout_nsec <= ks_now())
          return -ETIME;
-      if (diag && !slept_from)
+      if (timed && !slept_from)
          slept_from = ks_now();
       if (nr_own && (!nr_external || nr_own == n - done)) {
          /* Sleep on the sync files, without the lock. Whatever else can end the wait (a
@@ -3413,7 +3436,6 @@ kbase_csf_group_lost(struct pan_kmod_kbase_csf_group *g)
 
 static bool kb_doorbell;
 static int kb_idle_flush = 1;
-static bool kb_awake_queue;
 static uint32_t kb_awake_us;
 
 void

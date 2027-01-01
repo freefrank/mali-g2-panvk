@@ -22,6 +22,9 @@ struct repair_block {
    /* For a loop header, whether phis operands have been added */
    bool sealed;
 
+   /* While the operands of a phi for a merge are looked up: whether the lookup came back to it */
+   bool pending, pending_read;
+
    /* Variable name -> index in repair_ctx::values.
     *
     * Definition of a variable at the end of the block.
@@ -40,6 +43,12 @@ struct repair_ctx {
 
    /* The definitions, bi_index */
    struct util_dynarray *values;
+
+   /* How often each variable is written, at most 2, and the value of those written once. Only what
+    * was reloaded is written more often: the others need no lookup, whoever reads them gets that
+    * value. */
+   const uint8_t *writes;
+   bi_index *single;
 };
 
 static inline struct repair_block *
@@ -61,6 +70,11 @@ record_write(struct repair_ctx *ctx, bi_block *block, unsigned node,
    val.neg = false;
    val.abs = false;
 
+   if (ctx->writes[node] == 1) {
+      ctx->single[node] = val;
+      return;
+   }
+
    bi_map_set(&repair_block(ctx, block)->defs, node,
               util_dynarray_num_elements(ctx->values, bi_index));
    util_dynarray_append(ctx->values, val);
@@ -74,12 +88,19 @@ resolve_read(struct repair_ctx *ctx, bi_block *block, bi_index node)
 {
    struct repair_block *rb = repair_block(ctx, block);
 
-   /* Local value numbering */
    assert(node.type == BI_INDEX_NORMAL);
+   if (ctx->writes[node.value] == 1) {
+      assert(!bi_is_null(ctx->single[node.value]));
+      return ctx->single[node.value];
+   }
+
+   /* Local value numbering */
    const uint32_t local = bi_map_get(&rb->defs, node.value);
 
-   if (local != BI_MAP_NONE)
+   if (local != BI_MAP_NONE) {
+      rb->pending_read |= rb->pending;
       return *util_dynarray_element(ctx->values, bi_index, local);
+   }
 
    /* Global value numbering. readValueRecursive in the paper */
    unsigned nr_preds = bi_num_predecessors(block);
@@ -105,13 +126,41 @@ resolve_read(struct repair_ctx *ctx, bi_block *block, bi_index node)
          *util_dynarray_element(&block->predecessors, bi_block *, 0);
       val = resolve_read(ctx, pred, node);
    } else {
-      /* Insert phi first to break cycles */
+      /* The value of the phi first, to break cycles. The recursion below is for this variable only,
+       * so nobody but it can see that value. */
       val = bi_temp_like(ctx->shader, node);
-      bi_builder b = bi_init_builder(ctx->shader, bi_before_block(block));
-      bi_instr *phi = bi_phi_to(&b, val, nr_preds);
-      phi->shadow = true;
       record_write(ctx, block, node.value, val);
-      add_phi_operands(ctx, block, phi, node);
+
+      bi_index srcs_stack[8];
+      bi_index *srcs = nr_preds <= ARRAY_SIZE(srcs_stack)
+                          ? srcs_stack
+                          : malloc(nr_preds * sizeof(*srcs));
+      assert(!rb->pending);
+      rb->pending = true;
+      rb->pending_read = false;
+      bool same = true;
+      unsigned i = 0;
+      bi_foreach_predecessor(block, pred) {
+         srcs[i] = resolve_read(ctx, *pred, node);
+         same &= bi_is_equiv(srcs[i], srcs[0]);
+         i++;
+      }
+      rb->pending = false;
+
+      /* Most of them have one value from everywhere and need no phi: bi_opt_trivial_phi() would
+       * remove it, which took longer than all the rest. */
+      if (same && nr_preds && !rb->pending_read) {
+         val = srcs[0];
+      } else {
+         bi_builder b = bi_init_builder(ctx->shader, bi_before_block(block));
+         bi_instr *phi = bi_phi_to(&b, val, nr_preds);
+         phi->shadow = true;
+         i = 0;
+         bi_foreach_predecessor(block, pred)
+            phi->src[bi_predecessor_index(block, *pred)] = srcs[i++];
+      }
+      if (srcs != srcs_stack)
+         free(srcs);
    }
 
    assert(!bi_is_null(val));
@@ -280,21 +329,31 @@ bi_repair_ssa(bi_context *ctx)
    struct repair_block *blocks =
       rzalloc_array(NULL, struct repair_block, ctx->num_blocks);
    struct util_dynarray values = UTIL_DYNARRAY_INIT;
+   struct bi_pool pool;
 
+   bi_pool_init(&pool, ctx->scratch);
    bi_foreach_block(ctx, block) {
-      bi_map_init(&blocks[block->index].defs, blocks);
+      bi_map_init(&blocks[block->index].defs, &pool);
    }
 
    unsigned n = ctx->ssa_alloc;
+   uint8_t *writes = rzalloc_array(blocks, uint8_t, n);
+
+   bi_foreach_instr_global(ctx, I) {
+      bi_foreach_ssa_dest(I, d)
+         writes[I->dest[d].value] = MIN2(writes[I->dest[d].value] + 1, 2);
+   }
+
+   struct repair_ctx rctx = {
+      .shader = ctx,
+      .n = n,
+      .blocks = blocks,
+      .values = &values,
+      .writes = writes,
+      .single = rzalloc_array(blocks, bi_index, n),
+   };
 
    bi_foreach_block(ctx, block) {
-      struct repair_ctx rctx = {
-         .shader = ctx,
-         .n = n,
-         .blocks = blocks,
-         .values = &values,
-      };
-
       bi_foreach_instr_in_block(block, I) {
          /* Repair SSA for the instruction */
          if (I->op != BI_OPCODE_PHI) {
@@ -313,8 +372,8 @@ bi_repair_ssa(bi_context *ctx)
                continue;
             }
 
-            I->dest[d] =
-               bi_replace_index(I->dest[d], bi_temp_like(ctx, I->dest[d]));
+            I->dest[d] = bi_replace_index(
+               I->dest[d], writes[handle] == 1 ? I->dest[d] : bi_temp_like(ctx, I->dest[d]));
 
             record_write(&rctx, block, handle, I->dest[d]);
          }
@@ -352,14 +411,6 @@ bi_repair_ssa(bi_context *ctx)
                *util_dynarray_element(&block->predecessors, bi_block *, s);
 
             assert(phi->src[s].value < n);
-
-            struct repair_ctx rctx = {
-               .shader = ctx,
-               .n = n,
-               .blocks = blocks,
-               .values = &values,
-            };
-
             bi_replace_src(phi, s,
                            resolve_read(&rctx, read_block, phi->src[s]));
          }
@@ -367,6 +418,7 @@ bi_repair_ssa(bi_context *ctx)
    }
 
    util_dynarray_fini(&values);
+   bi_pool_fini(&pool);
    ralloc_free(blocks);
 
    bi_opt_trivial_phi(ctx);

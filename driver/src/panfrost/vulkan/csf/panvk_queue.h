@@ -92,6 +92,14 @@ struct panvk_gpu_queue {
    uint32_t kbase_present_id;
    uint32_t kbase_frame_subs;
    uint32_t kbase_prev_frame_subs;
+   /* PANVK_G2_PREWAKE=1, see g2_awake_auto(). Rates are in frames per 1000 seconds. */
+   struct {
+      uint64_t start_ns, wait_ns;
+      uint32_t present, first;
+      uint32_t lo, hi, steady, cap;
+      uint32_t votes, since_off, hold;
+      bool on;
+   } g2_awake;
    /* PANVK_G2_VT_TRACK bit 6, see g2_carry_waits(). */
    struct g2_carry *g2_carry;
 

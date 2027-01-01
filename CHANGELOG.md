@@ -2,6 +2,13 @@
 
 [简体中文](CHANGELOG.zh-CN.md)
 
+## [0.1.0-preview.8](../../releases/tag/v0.1.0-preview.8) - 2027-01-01
+
+- Shaders compile more than twice as fast, so the first run after changing the driver gets going sooner.
+- Compiling large shaders takes less memory.
+- The driver uses less memory while a game runs.
+- The driver uses less CPU time per frame.
+
 ## [0.1.0-preview.7](../../releases/tag/v0.1.0-preview.7) - 2026-12-31
 
 - Fixed render targets losing their contents when a draw has colour writes turned off.

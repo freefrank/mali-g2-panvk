@@ -7,18 +7,16 @@
 #include "bi_builder.h"
 #include "compiler.h"
 
-#define XXH_INLINE_ALL
-#include "util/xxhash.h"
-
 /* This pass handles CSE'ing repeated expressions created in the process of
  * translating from NIR. Also, currently this is intra-block only, to make it
  * work over multiple block we'd need to bring forward dominance calculation.
  */
 
+/* Some forty of these per instruction, so cheap; hash_instr() mixes the result */
 static inline uint32_t
 HASH(uint32_t hash, unsigned data)
 {
-   return XXH32(&data, sizeof(data), hash);
+   return (((hash << 5) | (hash >> 27)) ^ data) * 0x9e3779b1u;
 }
 
 static uint32_t
@@ -64,7 +62,8 @@ hash_instr(const void *data)
    for (unsigned i = 0; i < ARRAY_SIZE(I->flags); ++i)
       hash = HASH(hash, I->flags[i]);
 
-   return hash;
+   hash = (hash ^ (hash >> 15)) * 0x85ebca77u;
+   return hash ^ (hash >> 13);
 }
 
 static bool

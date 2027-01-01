@@ -49,7 +49,8 @@
 DEBUG_GET_ONCE_NUM_OPTION(kbase_group_priority, "PANVK_KBASE_GROUP_PRIORITY", GROUP_PRIORITY_DEFAULT)
 /* PANVK_G2_PREWAKE=<us> (default 0, off): queues made with it non-zero get one more kbase queue
  * of their own, which after each submission keeps the GPU busy for up to that many microseconds
- * or until the next submission is handed over, so a short gap does not let it power down. Live
+ * or until the next submission is handed over, so a short gap does not let it power down. 1: the
+ * driver decides by itself, second by second (g2_awake_auto()). Live
  * slot 15 changes the microseconds (0: not at all) while a queue made with it runs. */
 DEBUG_GET_ONCE_NUM_OPTION(g2_prewake, "PANVK_G2_PREWAKE", 0)
 
@@ -1647,6 +1648,77 @@ g2_now_ns(void)
    return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 }
 
+/* PANVK_G2_PREWAKE=1: whether keeping the GPU awake between submissions is worth its power, decided
+ * from the last second. It is for an application whose CPU and GPU take turns: the GPU then goes
+ * idle many times a frame, and the system lowers its clock because of that. One that is held at a
+ * frame rate gains nothing and only takes more power: its rate does not move from one second to the
+ * next, which that of a free-running one does. Returns the microseconds to stay awake. */
+#define G2_AWAKE_AUTO_US 5000
+static uint32_t
+g2_awake_auto(struct panvk_gpu_queue *queue)
+{
+   __typeof__(queue->g2_awake) *s = &queue->g2_awake;
+   const uint32_t present = __atomic_load_n(&panvk_g2_present_count, __ATOMIC_RELAXED);
+
+   /* Seconds are counted from one frame to another. */
+   if (present == s->present)
+      return s->on ? G2_AWAKE_AUTO_US : 0;
+   s->present = present;
+
+   const uint64_t now = g2_now_ns(), took = now - s->start_ns;
+   if (s->start_ns && took < 1000000000)
+      return s->on ? G2_AWAKE_AUTO_US : 0;
+
+   const uint32_t frames = present - s->first;
+   const uint64_t wait_ns = pan_kmod_kbase_own_wait_ns(), waited = wait_ns - s->wait_ns;
+   const bool usable = s->start_ns && took < 2000000000 && frames >= 10;
+   s->start_ns = now;
+   s->first = present;
+   s->wait_ns = wait_ns;
+   if (!usable) {
+      s->on = false;
+      s->votes = s->steady = 0;
+      return 0;
+   }
+
+   const uint32_t rate = frames * 1000000000000ull / took;
+   if (s->steady && rate <= s->lo + s->lo / 125 && rate + s->hi / 125 >= s->hi) {
+      s->lo = MIN2(s->lo, rate);
+      s->hi = MAX2(s->hi, rate);
+      s->steady++;
+   } else {
+      s->lo = s->hi = rate;
+      s->steady = 1;
+   }
+   if (s->steady >= 5)
+      s->cap = rate;
+   else if (rate > s->cap + s->cap / 40)
+      s->cap = 0;
+
+   const bool held = s->cap && rate + s->cap / 40 >= s->cap;
+   const bool turns = waited >= took / (s->on ? 12 : 7);
+   const bool was = s->on;
+   if (s->hold)
+      s->hold--;
+   if (!turns || (held && !s->hold)) {
+      s->on = false;
+      s->votes = 0;
+   } else if (!s->on && ++s->votes >= 2) {
+      s->on = true;
+      /* It only kept its frame rate because of this: leave it for a minute. */
+      if (s->cap && s->since_off && s->since_off < 10)
+         s->hold = 60;
+   }
+   if (s->on)
+      s->since_off = 0;
+   else if (was || s->since_off)
+      s->since_off = was ? held : MIN2(s->since_off + 1, 10);
+   if (was != s->on)
+      mesa_logi("panvk g2: keep awake %s, %u.%u fps, waited %u%%", s->on ? "on" : "off",
+                rate / 1000, rate / 100 % 10, (unsigned)(waited * 100 / took));
+   return s->on ? G2_AWAKE_AUTO_US : 0;
+}
+
 static void
 g2_submit_stats(uint64_t enter_ns, uint64_t exit_ns, uint64_t blocked_ns, uint64_t extwait_ns,
                 bool signals, bool final)
@@ -2206,8 +2278,8 @@ panvk_queue_submit_kbase(struct panvk_gpu_queue *queue, struct vk_queue_submit *
       panvk_g2_live(PANVK_G2_LIVE_DOORBELL, debug_get_option_kbase_doorbell()));
    pan_kmod_kbase_csf_idle_flush(
       panvk_g2_live(PANVK_G2_LIVE_IDLE_FLUSH, debug_get_option_kbase_idle_flush()));
-   pan_kmod_kbase_csf_keep_awake(
-      CLAMP(panvk_g2_live(PANVK_G2_LIVE_PREWAKE, debug_get_option_g2_prewake()), 0, 100000));
+   const int64_t prewake = panvk_g2_live(PANVK_G2_LIVE_PREWAKE, debug_get_option_g2_prewake());
+   pan_kmod_kbase_csf_keep_awake(prewake == 1 ? g2_awake_auto(queue) : CLAMP(prewake, 0, 100000));
 
    /* Resources a subqueue has not asked the firmware for yet come first. */
    for (uint32_t i = 0; i < vk_submit->command_buffer_count; i++) {

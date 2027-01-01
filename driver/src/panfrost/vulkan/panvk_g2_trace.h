@@ -40,6 +40,10 @@ enum panvk_g2_live_slot {
    PANVK_G2_LIVE_SMALL_TILE,
    /* PANVK_G2_FS_TLS_WARPS, read when a command buffer begins, only for shaders made with it on */
    PANVK_G2_LIVE_FS_TLS_WARPS,
+   /* PANVK_G2_REC_OPT */
+   PANVK_G2_LIVE_REC_OPT,
+   /* PANVK_G2_MEM_SAVE, bits 3 and 4 only */
+   PANVK_G2_LIVE_MEM_SAVE,
    PANVK_G2_LIVE_COUNT = 64,
 };
 extern const volatile int32_t *panvk_g2_live_map;
@@ -53,6 +57,16 @@ panvk_g2_live(enum panvk_g2_live_slot slot, int64_t value)
 
    return live == -1 ? value : live;
 }
+
+/* PANVK_G2_REC_OPT (debug.mesa.panvk.g2.rec.opt): ways to spend less CPU time recording, none of
+ * which changes what is recorded. */
+enum panvk_g2_rec_opt {
+   /* Of the last CS chunk of each subqueue only what was written is cleaned from the CPU cache. */
+   PANVK_G2_REC_OPT_CS_FLUSH = 1 << 0,
+   /* panvk_device::g2_views.memo, read when a command buffer begins */
+   PANVK_G2_REC_OPT_VIEW_MEMO = 1 << 1,
+};
+unsigned panvk_g2_rec_opt(void);
 
 /* Command recording counts, only kept with diagnostics on and printed with submitstat. */
 enum panvk_g2_rec_stat {

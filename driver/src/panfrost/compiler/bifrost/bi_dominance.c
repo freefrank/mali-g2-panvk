@@ -6,8 +6,7 @@
 #include "compiler.h"
 
 /*
- * Implements the algorithms for computing the dominance tree and the
- * dominance frontier from "A Simple, Fast Dominance Algorithm" by Cooper,
+ * Implements the algorithm for computing the dominance tree from "A Simple, Fast Dominance Algorithm" by Cooper,
  * Harvey, and Kennedy.
  */
 
@@ -23,8 +22,6 @@ init_block(bi_block *block, bi_context *ctx)
    /* See bi_block_dominates */
    block->dom_pre_index = UINT32_MAX;
    block->dom_post_index = 0;
-
-   _mesa_set_clear(&block->dom_frontier, NULL);
 
    return true;
 }
@@ -68,27 +65,6 @@ calc_dominance(bi_block *block)
    }
 
    return false;
-}
-
-static bool
-calc_dom_frontier(bi_block *block)
-{
-   if (block->predecessors.size > 1) {
-      bi_foreach_predecessor(block, p) {
-         bi_block *runner = (*p);
-
-         /* Skip unreachable predecessors */
-         if (runner->imm_dom == NULL)
-            continue;
-
-         while (runner != block->imm_dom) {
-            _mesa_set_add(&runner->dom_frontier, block);
-            runner = runner->imm_dom;
-         }
-      }
-   }
-
-   return true;
 }
 
 /*
@@ -163,10 +139,6 @@ bi_calc_dominance(bi_context *ctx)
          if (block != bi_entry_block(ctx))
             progress |= calc_dominance(block);
       }
-   }
-
-   bi_foreach_block(ctx, block) {
-      calc_dom_frontier(block);
    }
 
    bi_block *start_block = bi_entry_block(ctx);

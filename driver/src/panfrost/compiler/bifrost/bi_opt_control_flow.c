@@ -48,7 +48,7 @@ remove_simple_block(bi_block *block)
       pred->successors[1] = NULL;
 
    struct util_dynarray new_preds;
-   util_dynarray_init(&new_preds, succ);
+   util_dynarray_init(&new_preds, succ->predecessors.mem_ctx);
    bi_foreach_predecessor(succ, succ_pred) {
       bi_block *append = *succ_pred;
       /* replace 'block' by 'pred'. If 'pred' is seen, do not add it as it will

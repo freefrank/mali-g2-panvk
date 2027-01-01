@@ -7,7 +7,10 @@
  * the number of elements.
  *
  * When the number of elements is over a threshold (max_sparse), the dense mode
- * is used, and the nodearray is simply a container for an array.
+ * is used, and the nodearray is an array in pages, of which only those with
+ * something in them are there: what interferes with a node is mostly close to
+ * it, and of the tens of kilobytes for a whole array of a big shader one in
+ * ten would be in use.
  *
  * In sparse mode, the array has elements with a node index and a value, in no
  * particular order. A node may appear more than once, and then its value is all
@@ -23,6 +26,8 @@
 #define __BIFROST_NODEARRAY_H
 
 #include <stdint.h>
+
+#include "bi_scratch.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -40,46 +45,27 @@ typedef uint16_t nodearray_value;
  */
 typedef uint64_t nodearray_sparse;
 
+/* Values in a page */
+#define NODEARRAY_PAGE 64
+
 typedef struct {
    union {
       nodearray_sparse *sparse;
-      nodearray_value *dense;
+      nodearray_value **pages;
    };
    unsigned size;
    unsigned sparse_capacity;
 } nodearray;
 
-/* Where dense arrays come from. All of them have the same length, and a big
- * shader has thousands of tens of kilobytes each: one by one, malloc would map
- * every one of them separately, and a process only gets so many mappings. */
-#define NODEARRAY_POOL_CHUNK (4u << 20)
-
-typedef struct {
-   void **chunks;
-   unsigned chunk_count, chunk_capacity;
-
-   /* What is left of the last chunk */
-   uint8_t *next;
-   size_t left;
-
-   /* Dense arrays given back, linked through their first bytes */
-   void *unused;
-} nodearray_pool;
-
-/* Align sizes to 16-bytes for SIMD purposes */
-#define NODEARRAY_DENSE_ALIGN(x) ALIGN_POT(x, 16)
+#define nodearray_pages(a) DIV_ROUND_UP((a)->size, NODEARRAY_PAGE)
 
 #define nodearray_sparse_foreach(buf, elem)                                    \
    for (nodearray_sparse *elem = (buf)->sparse;                                \
         elem < (buf)->sparse + (buf)->size; elem++)
 
-#define nodearray_dense_foreach(buf, elem)                                     \
-   for (nodearray_value *elem = (buf)->dense;                                  \
-        elem < (buf)->dense + (buf)->size; elem++)
-
-#define nodearray_dense_foreach_64(buf, elem)                                  \
-   for (uint64_t *elem = (uint64_t *)(buf)->dense;                             \
-        (nodearray_value *)elem < (buf)->dense + (buf)->size; elem++)
+#define nodearray_dense_foreach_page(buf, p, page)                             \
+   for (unsigned p = 0; p < nodearray_pages(buf); ++p)                         \
+      for (nodearray_value *page = (buf)->pages[p]; page; page = NULL)
 
 static inline bool
 nodearray_is_sparse(const nodearray *a)
@@ -93,57 +79,16 @@ nodearray_init(nodearray *a)
    memset(a, 0, sizeof(nodearray));
 }
 
-static inline nodearray_value *
-nodearray_pool_alloc(nodearray_pool *pool, unsigned max)
-{
-   const size_t size = NODEARRAY_DENSE_ALIGN((size_t)max) * sizeof(nodearray_value);
-
-   if (pool->unused) {
-      void *dense = pool->unused;
-      memcpy(&pool->unused, dense, sizeof(void *));
-      memset(dense, 0, size);
-      return (nodearray_value *)dense;
-   }
-
-   if (pool->left < size) {
-      const size_t chunk = MAX2(size, MIN2(size * 64, NODEARRAY_POOL_CHUNK));
-
-      if (pool->chunk_count == pool->chunk_capacity) {
-         pool->chunk_capacity = MAX2(pool->chunk_capacity * 2, 16);
-         pool->chunks = (void **)realloc(pool->chunks,
-                                         pool->chunk_capacity * sizeof(void *));
-      }
-
-      pool->next = (uint8_t *)calloc(1, chunk);
-      pool->left = chunk;
-      pool->chunks[pool->chunk_count++] = pool->next;
-   }
-
-   nodearray_value *dense = (nodearray_value *)pool->next;
-   pool->next += size;
-   pool->left -= size;
-   return dense;
-}
-
-/* Dense arrays from the pool are gone after this */
+/* All of them have to use the same pool */
 static inline void
-nodearray_pool_fini(nodearray_pool *pool)
-{
-   for (unsigned i = 0; i < pool->chunk_count; ++i)
-      free(pool->chunks[i]);
-
-   free(pool->chunks);
-   memset(pool, 0, sizeof(*pool));
-}
-
-static inline void
-nodearray_reset(nodearray_pool *pool, nodearray *a)
+nodearray_reset(struct bi_pool *pool, nodearray *a)
 {
    if (nodearray_is_sparse(a)) {
-      free(a->sparse);
+      bi_pool_free(pool, a->sparse, a->sparse_capacity * sizeof(*a->sparse));
    } else {
-      memcpy(a->dense, &pool->unused, sizeof(void *));
-      pool->unused = a->dense;
+      nodearray_dense_foreach_page(a, p, page)
+         bi_pool_free(pool, page, NODEARRAY_PAGE * sizeof(*page));
+      bi_pool_free(pool, a->pages, nodearray_pages(a) * sizeof(*a->pages));
    }
 
    nodearray_init(a);
@@ -169,8 +114,31 @@ nodearray_sparse_value(const nodearray_sparse *elem)
    return *elem & NODEARRAY_MAX_VALUE;
 }
 
+/* Dense mode */
+static inline nodearray_value
+nodearray_dense_get(const nodearray *a, unsigned key)
+{
+   const nodearray_value *page = a->pages[key / NODEARRAY_PAGE];
+
+   return page ? page[key % NODEARRAY_PAGE] : 0;
+}
+
 static inline void
-nodearray_orr(nodearray_pool *pool, nodearray *a, unsigned key,
+nodearray_dense_orr(struct bi_pool *pool, nodearray *a, unsigned key,
+                    nodearray_value value)
+{
+   nodearray_value **page = &a->pages[key / NODEARRAY_PAGE];
+
+   if (unlikely(!*page)) {
+      *page = (nodearray_value *)bi_pool_alloc(pool, NODEARRAY_PAGE * sizeof(**page));
+      memset(*page, 0, NODEARRAY_PAGE * sizeof(**page));
+   }
+
+   (*page)[key % NODEARRAY_PAGE] |= value;
+}
+
+static inline void
+nodearray_orr(struct bi_pool *pool, nodearray *a, unsigned key,
               nodearray_value value, unsigned max_sparse, unsigned max)
 {
    assert(key < max);
@@ -181,9 +149,15 @@ nodearray_orr(nodearray_pool *pool, nodearray *a, unsigned key,
    if (nodearray_is_sparse(a)) {
       if (a->size < max_sparse && (a->size + 1) < max / 4) {
          if (a->size == a->sparse_capacity) {
-            a->sparse_capacity = MIN2(MAX2(a->sparse_capacity * 2, 32), max / 4);
-            a->sparse = (nodearray_sparse *)realloc(
-               a->sparse, a->sparse_capacity * sizeof(nodearray_sparse));
+            const unsigned capacity = MAX2(a->sparse_capacity * 2, 32);
+            nodearray_sparse *sparse = (nodearray_sparse *)bi_pool_alloc(
+               pool, capacity * sizeof(nodearray_sparse));
+
+            if (a->size)
+               memcpy(sparse, a->sparse, a->size * sizeof(nodearray_sparse));
+            bi_pool_free(pool, a->sparse, a->sparse_capacity * sizeof(nodearray_sparse));
+            a->sparse = sparse;
+            a->sparse_capacity = capacity;
          }
 
          a->sparse[a->size++] = nodearray_encode(key, value);
@@ -193,19 +167,20 @@ nodearray_orr(nodearray_pool *pool, nodearray *a, unsigned key,
       /* There are too many elements, so convert to a dense array */
       nodearray old = *a;
 
-      a->dense = nodearray_pool_alloc(pool, max);
       a->size = max;
       a->sparse_capacity = ~0U;
+      a->pages = (nodearray_value **)bi_pool_alloc(pool, nodearray_pages(a) * sizeof(*a->pages));
+      memset(a->pages, 0, nodearray_pages(a) * sizeof(*a->pages));
 
       nodearray_sparse_foreach(&old, x) {
          assert(nodearray_sparse_key(x) < max);
-         a->dense[nodearray_sparse_key(x)] |= nodearray_sparse_value(x);
+         nodearray_dense_orr(pool, a, nodearray_sparse_key(x), nodearray_sparse_value(x));
       }
 
-      free(old.sparse);
+      bi_pool_free(pool, old.sparse, old.sparse_capacity * sizeof(nodearray_sparse));
    }
 
-   a->dense[key] |= value;
+   nodearray_dense_orr(pool, a, key, value);
 }
 
 /* Zero an element and return what it was */
@@ -223,9 +198,9 @@ nodearray_clear(nodearray *a, unsigned key)
             ++i;
          }
       }
-   } else {
-      value = a->dense[key];
-      a->dense[key] = 0;
+   } else if (a->pages[key / NODEARRAY_PAGE]) {
+      value = a->pages[key / NODEARRAY_PAGE][key % NODEARRAY_PAGE];
+      a->pages[key / NODEARRAY_PAGE][key % NODEARRAY_PAGE] = 0;
    }
 
    return value;

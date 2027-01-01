@@ -49,10 +49,11 @@ add_loads(struct sched_node *node, struct util_dynarray *loads)
    util_dynarray_clear(loads);
 }
 
-/* relaxed: for bi_latency_schedule(). Loads only stay behind the stores before them, not behind
+/* last_write: an entry for each SSA value, all NULL before and after.
+ * relaxed: for bi_latency_schedule(). Loads only stay behind the stores before them, not behind
  * each other, and vertex outputs depend on nothing but what they read. */
 static struct dag *
-create_dag(bi_context *ctx, bi_block *block, void *memctx,
+create_dag(bi_context *ctx, bi_block *block, void *memctx, struct sched_node **last_write,
            struct sched_node ***nodes_out, unsigned *count_out, bool relaxed)
 {
    unsigned count = 0, messages = 0;
@@ -74,8 +75,6 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
 
    struct dag *dag = dag_create(memctx);
 
-   struct sched_node **last_write =
-      calloc(ctx->ssa_alloc, sizeof(struct sched_node *));
    struct sched_node *coverage = NULL;
    struct sched_node *last_blend = NULL;
    struct sched_node *preload = NULL;
@@ -241,7 +240,10 @@ create_dag(bi_context *ctx, bi_block *block, void *memctx,
       }
    }
 
-   free(last_write);
+   for (unsigned i = 0; i < n; ++i) {
+      bi_foreach_dest(nodes[i]->instr, d)
+         last_write[nodes[i]->instr->dest[d].value] = NULL;
+   }
 
    *nodes_out = nodes;
    *count_out = n;
@@ -522,12 +524,14 @@ bu_measure(bi_block *block, struct sched_node **schedule, unsigned nr, unsigned 
 
 static void
 pressure_schedule_block(bi_context *ctx, bi_block *block, BITSET_WORD *live,
-                        unsigned *uses_left, void *memctx)
+                        unsigned *uses_left, struct sched_node **last_write, void *memctx)
 {
    struct sched_node **nodes;
    unsigned nr_nodes;
-   struct sched_ctx s = {.dag = create_dag(ctx, block, memctx, &nodes, &nr_nodes, false),
-                         .live = live};
+   struct sched_ctx s = {
+      .dag = create_dag(ctx, block, memctx, last_write, &nodes, &nr_nodes, false),
+      .live = live,
+   };
 
    /* off by a constant, that's ok */
    signed pressure = 0;
@@ -565,8 +569,10 @@ pressure_schedule_block(bi_context *ctx, bi_block *block, BITSET_WORD *live,
    assert(nr == nr_nodes);
    signed greedy_max = bu_measure(block, greedy, nr, uses_left, memctx);
 
-   struct sched_ctx s2 = {.dag = create_dag(ctx, block, memctx, &nodes, &nr_nodes, false),
-                          .live = live};
+   struct sched_ctx s2 = {
+      .dag = create_dag(ctx, block, memctx, last_write, &nodes, &nr_nodes, false),
+      .live = live,
+   };
    struct sched_node **dfs = ralloc_array(memctx, struct sched_node *, nr_nodes);
    nr = bu_schedule(ctx, block, &s2, true, dfs, &unused);
    assert(nr == nr_nodes);
@@ -618,6 +624,8 @@ bi_pressure_schedule(bi_context *ctx)
    void *memctx = ralloc_context(ctx);
    BITSET_WORD *live =
       ralloc_array(memctx, BITSET_WORD, BITSET_WORDS(ctx->ssa_alloc));
+   struct sched_node **last_write =
+      rzalloc_array(memctx, struct sched_node *, ctx->ssa_alloc);
 
    unsigned *uses_left = NULL;
    bi_foreach_block(ctx, block) {
@@ -628,7 +636,7 @@ bi_pressure_schedule(bi_context *ctx)
       const bool compare = wide || ctx->g2_sched_mode;
       if (compare && !uses_left)
          uses_left = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
-      pressure_schedule_block(ctx, block, live, compare ? uses_left : NULL, memctx);
+      pressure_schedule_block(ctx, block, live, compare ? uses_left : NULL, last_write, memctx);
    }
 
    ralloc_free(memctx);
@@ -674,7 +682,8 @@ lat_measure(struct sched_node **order, unsigned n, unsigned *finish)
 
 static void
 latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
-                       unsigned *uses_left, signed limit, void *memctx)
+                       unsigned *uses_left, struct sched_node **last_write, signed limit,
+                       void *memctx)
 {
    struct sched_node **nodes;
    unsigned n;
@@ -683,7 +692,7 @@ latency_schedule_block(bi_context *ctx, bi_block *block, const uint8_t *size,
    if (bounded && !g2_wide_ubo_block(block))
       return;
 
-   if (!create_dag(ctx, block, memctx, &nodes, &n, true))
+   if (!create_dag(ctx, block, memctx, last_write, &nodes, &n, true))
       return;
 
    unsigned *deps = ralloc_array(memctx, unsigned, n);
@@ -832,6 +841,8 @@ bi_latency_schedule(bi_context *ctx)
 
    void *memctx = ralloc_context(ctx);
    unsigned *uses_left = rzalloc_array(memctx, unsigned, ctx->ssa_alloc);
+   struct sched_node **last_write =
+      rzalloc_array(memctx, struct sched_node *, ctx->ssa_alloc);
    uint8_t *size = rzalloc_array(memctx, uint8_t, ctx->ssa_alloc);
    const unsigned want = (ctx->g2_latency >> 8) & 0xff;
    const unsigned limit = ctx->g2_latency & BITFIELD_BIT(17) ? 24 : 44;
@@ -842,7 +853,7 @@ bi_latency_schedule(bi_context *ctx)
    }
 
    bi_foreach_block(ctx, block)
-      latency_schedule_block(ctx, block, size, uses_left, want ? want : limit, memctx);
+      latency_schedule_block(ctx, block, size, uses_left, last_write, want ? want : limit, memctx);
 
    ralloc_free(memctx);
 }

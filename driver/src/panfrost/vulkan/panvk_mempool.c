@@ -5,12 +5,14 @@
  */
 
 #include "panvk_device.h"
+#include "panvk_g2_trace.h"
 #include "panvk_mempool.h"
 #include "panvk_priv_bo.h"
 
 #include "kmod/kbase_kmod.h"
 #include "kmod/pan_kmod.h"
 
+#include "util/os_time.h"
 #include "util/u_debug.h"
 
 DEBUG_GET_ONCE_BOOL_OPTION(panvk_pool_flush_used, "PANVK_POOL_FLUSH_USED", true)
@@ -25,7 +27,41 @@ panvk_bo_pool_cleanup(struct panvk_bo_pool *bo_pool)
       panvk_g2_ledger_idle(-(int64_t)pan_kmod_bo_size(bo->bo));
       panvk_priv_bo_unref(bo);
    }
+   bo_pool->nr_free = bo_pool->low = 0;
    simple_mtx_unlock(&bo_pool->lock);
+}
+
+/* A BO left the free list, which is locked. */
+static void
+panvk_bo_pool_took(struct panvk_bo_pool *bo_pool)
+{
+   bo_pool->nr_free--;
+   bo_pool->low = MIN2(bo_pool->low, bo_pool->nr_free);
+}
+
+/* Half of what stayed in the locked free list for two seconds goes to list. */
+static void
+panvk_bo_pool_trim(struct panvk_bo_pool *bo_pool, struct list_head *list)
+{
+   if (++bo_pool->returns % 32)
+      return;
+
+   const int64_t now = os_time_get_nano();
+   if (now - bo_pool->looked_ns < 2000000000)
+      return;
+
+   if (bo_pool->looked_ns &&
+       (panvk_g2_live(PANVK_G2_LIVE_MEM_SAVE, panvk_g2_mem_save()) & 16)) {
+      for (unsigned n = DIV_ROUND_UP(bo_pool->low, 2); n; n--) {
+         struct panvk_priv_bo *bo =
+            list_first_entry(&bo_pool->free_bos, struct panvk_priv_bo, node);
+         list_del(&bo->node);
+         list_addtail(&bo->node, list);
+         bo_pool->nr_free--;
+      }
+   }
+   bo_pool->low = bo_pool->nr_free;
+   bo_pool->looked_ns = now;
 }
 
 /* The BOs of list go to the free list of bo_pool. */
@@ -36,10 +72,20 @@ panvk_bo_pool_return(struct panvk_bo_pool *bo_pool, struct list_head *list)
       list_for_each_entry(struct panvk_priv_bo, bo, list, node)
          panvk_g2_ledger_idle(pan_kmod_bo_size(bo->bo));
    }
+   struct list_head trimmed;
+   list_inithead(&trimmed);
    simple_mtx_lock(&bo_pool->lock);
+   bo_pool->nr_free += list_length(list);
    list_splicetail(list, &bo_pool->free_bos);
+   panvk_bo_pool_trim(bo_pool, &trimmed);
    simple_mtx_unlock(&bo_pool->lock);
    list_inithead(list);
+
+   list_for_each_entry_safe(struct panvk_priv_bo, bo, &trimmed, node) {
+      list_del(&bo->node);
+      panvk_g2_ledger_idle(-(int64_t)pan_kmod_bo_size(bo->bo));
+      panvk_priv_bo_unref(bo);
+   }
 }
 
 /* Knockoff u_upload_mgr. Uploads wherever we left off, allocating new entries
@@ -70,6 +116,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
          bo = list_first_entry(&pool->bo_pool->free_bos, struct panvk_priv_bo,
                                node);
          list_del(&bo->node);
+         panvk_bo_pool_took(pool->bo_pool);
          panvk_g2_ledger_idle(-(int64_t)pan_kmod_bo_size(bo->bo));
       }
       simple_mtx_unlock(&pool->bo_pool->lock);
@@ -85,6 +132,7 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
             if (picked_bo_sz >= bo_sz) {
                bo = pooled_bo;
                list_del(&bo->node);
+               panvk_bo_pool_took(pool->big_bo_pool);
                panvk_g2_ledger_idle(-(int64_t)picked_bo_sz);
                break;
             }
@@ -326,6 +374,30 @@ panvk_pool_flush_maps(struct panvk_pool *pool)
       size_t size = bo->bo->size;
       if (used_only && bo == pool->transient_bo)
          size = MIN2(size, pool->transient_offset);
+      if (size)
+         panvk_priv_bo_flush(bo, 0, size);
+   }
+
+   list_for_each_entry(struct panvk_priv_bo, bo, &pool->big_bos, node)
+      panvk_priv_bo_flush(bo, 0, bo->bo->size);
+
+   pool->maps_dirty = false;
+}
+
+void
+panvk_pool_flush_maps_ends(struct panvk_pool *pool, const struct panvk_pool_end *ends,
+                           unsigned count)
+{
+   if (!(pool->props.create_flags & PAN_KMOD_BO_FLAG_WB_MMAP))
+      return;
+
+   /* What lies past the end is clean for the same reason as in panvk_pool_flush_maps(). */
+   list_for_each_entry(struct panvk_priv_bo, bo, &pool->bos, node) {
+      size_t size = bo->bo->size;
+      for (unsigned i = 0; i < count; i++) {
+         if (ends[i].host == bo->addr.host)
+            size = MIN2(size, ends[i].size);
+      }
       if (size)
          panvk_priv_bo_flush(bo, 0, size);
    }

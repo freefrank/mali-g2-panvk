@@ -2186,7 +2186,10 @@ panvk_GetPhysicalDeviceImageFormatProperties2(
       goto fail;
 
    if (ycbcr_props)
-      ycbcr_props->combinedImageSamplerDescriptorCount = 1;
+      /* Three textures and two samplers at most, and a pool has two descriptors for each combined
+       * image sampler it is made for (CreateDescriptorPool). */
+      ycbcr_props->combinedImageSamplerDescriptorCount =
+         ycbcr_info && (panvk_g2_mem_save() & 32) ? 3 : 1;
 
    return VK_SUCCESS;
 

@@ -52,6 +52,7 @@
 #include "pan_props.h"
 #include "git_sha1.h"
 #include "panvk_g2_trace.h"
+#include "panvk_g2_view_memo.h"
 #include "pan_samples.h"
 #include "poly/geometry.h"
 #include "pan_buffer.h"
@@ -759,8 +760,12 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    simple_mtx_init(&device->g2_plain.lock, mtx_plain);
    list_inithead(&device->g2_plain.images);
    rb_tree_init(&device->g2_alias.tree);
-   if (PAN_ARCH == 15)
+   if (PAN_ARCH == 15) {
       device->g2_views.ht = _mesa_hash_table_u64_create(NULL);
+      device->g2_views.memo =
+         vk_zalloc(&device->vk.alloc, sizeof(struct panvk_g2_view_memo) << PANVK_G2_VIEW_MEMO_BITS,
+                   64, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+   }
    list_inithead(&device->wls.retired);
 
    panvk_device_init_mempools(device);
@@ -962,6 +967,7 @@ err_free_priv_bos:
    simple_mtx_destroy(&device->polygon_gs.lock);
    simple_mtx_destroy(&device->wls.lock);
    _mesa_hash_table_u64_destroy(device->g2_views.ht);
+   vk_free(&device->vk.alloc, device->g2_views.memo);
    simple_mtx_destroy(&device->g2_views.lock);
    panvk_g2_bufs_finish(&device->g2_bufs[0]);
    panvk_g2_bufs_finish(&device->g2_bufs[1]);
@@ -1045,6 +1051,7 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    }
    simple_mtx_destroy(&device->wls.lock);
    _mesa_hash_table_u64_destroy(device->g2_views.ht);
+   vk_free(&device->vk.alloc, device->g2_views.memo);
    simple_mtx_destroy(&device->g2_views.lock);
    panvk_g2_bufs_finish(&device->g2_bufs[0]);
    panvk_g2_bufs_finish(&device->g2_bufs[1]);

@@ -698,6 +698,8 @@ struct g2_cc {
  * command buffer is reset, valid as long as gen is the table's. */
 struct panvk_g2_view_cache {
    uint32_t gen;
+   /* panvk_device::g2_views.memo if this command buffer uses it */
+   struct panvk_g2_view_memo *memo;
    struct {
       uint64_t key, lo, hi;
    } e[64];
@@ -709,6 +711,8 @@ struct panvk_cmd_buffer {
    struct panvk_pool cs_pool;
    struct panvk_pool desc_pool;
    struct panvk_pool tls_pool;
+   /* Block of panvk_device::wls.tls this command buffer was finished with */
+   struct panvk_priv_bo *tls_bo;
    struct panvk_wls_cache wls;
    struct list_head push_sets;
    struct panvk_g2_view_cache g2_view_cache;

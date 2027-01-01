@@ -29,6 +29,7 @@ libpanfrost_bifrost_files = files(
   'bi_ra.c',
   'bi_ra_ssa.c',
   'bi_spill_ssa.c',
+  'bi_clone.c',
   'bi_reindex_ssa.c',
   'bi_sink_spills.c',
   'bi_repair_ssa.c',

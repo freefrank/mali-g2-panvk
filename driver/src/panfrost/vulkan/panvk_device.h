@@ -169,6 +169,9 @@ struct panvk_device {
       struct hash_table_u64 *ht;
       /* Changes when a view goes away: panvk_g2_view_cache copies are not used after that. */
       uint32_t gen;
+      /* PANVK_G2_REC_OPT bit 1: what ht says of the addresses asked for before, without the lock and
+       * with one cache line to read, see panvk_g2_view_memo_get(). Written under the lock. NULL: none. */
+      struct panvk_g2_view_memo *memo;
    } g2_views;
    /* PANVK_G2_VT_TRACK: the address ranges of the buffers alive now, [0] those a draw can read, [1] those a
     * shader may reach through a device address. Sorted by start; top is the largest end so far.
@@ -216,6 +219,8 @@ struct panvk_device {
       uint64_t size;
    } g2_import_map[4];
    uint32_t g2_promo_seen;
+   /* Set once a VkSamplerYcbcrConversion was made, see CreateDescriptorPool. */
+   uint32_t ycbcr_seen;
    /* v10+: set once a geometry or tess control shader was loaded, see poly_widen_scopes(). */
    uint32_t poly_seen;
    /* PANVK_G2_BDA_WIDEN_TRACK: set once a buffer was created that can be bound both as a

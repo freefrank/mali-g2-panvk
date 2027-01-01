@@ -3999,7 +3999,6 @@ create_empty_block(bi_context *ctx)
 
    util_dynarray_init(&blk->predecessors, blk);
 
-   _mesa_pointer_set_init(&blk->dom_frontier, ctx);
 
    return blk;
 }
@@ -6627,53 +6626,12 @@ pan_g2_ssa_slack(void)
    return g2_ssa_slack();
 }
 
-static bi_context *
-bi_compile_variant_nir(nir_shader *nir,
-                       const struct pan_compile_inputs *inputs,
-                       struct util_dynarray *binary, struct pan_shader_info *pinfo,
-                       struct pan_stats *stats, enum bi_idvs_mode idvs,
-                       unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap,
-                       unsigned reg_cap, unsigned max_spills_fills)
+/* NIR to BIR, and everything that does not depend on how the shader is scheduled and allocated.
+ * first: whether another variant follows that is made from the same NIR (IDVS). */
+static void
+g2_translate(bi_context *ctx, nir_shader *nir, bool first, bool sink_again)
 {
-   bi_context *ctx = rzalloc(NULL, bi_context);
-   ctx->g2_reg_cap = reg_cap;
-   ctx->g2_sched_mode = sched_mode & 1;
-   ctx->g2_latency = inputs->arch >= 15 ? pan_g2_latency() : 0;
-   if (inputs->arch != 15 || nir->info.stage != MESA_SHADER_VERTEX || nir->info.internal ||
-       (ctx->g2_latency & BITFIELD_BIT(2)) || (sched_mode & G2_LAT_NO_SCHED))
-      ctx->g2_latency &= ~BITFIELD_BIT(17);
-   if (nir->info.stage != MESA_SHADER_VERTEX)
-      ctx->g2_latency &= ~(BITFIELD_BIT(2) | BITFIELD_BIT(4));
-   if (sched_mode & G2_LAT_SHADER)
-      ctx->g2_latency = (ctx->g2_latency & 0xff) | BITFIELD_BIT(0) | BITFIELD_BIT(2) |
-                        (sched_mode & 0xff00);
-   /* What is left out of PAN_G2_LATENCY after it spilled: first bit 4, then bit 2 as well */
-   ctx->g2_lat_off = sched_mode & (G2_LAT_NO_HOIST | G2_LAT_NO_SCHED);
-   const bool sink_again = ctx->g2_lat_off && (ctx->g2_latency & BITFIELD_BIT(4));
-   if (ctx->g2_lat_off)
-      ctx->g2_latency &= ~BITFIELD_BIT(4);
-   if (ctx->g2_lat_off & G2_LAT_NO_SCHED)
-      ctx->g2_latency &= ~BITFIELD_BIT(2);
-   ctx->g2_ssa_slack = ssa_slack;
-   ctx->g2_lcra_cap = lcra_cap;
-   ctx->g2_max_spills_fills = max_spills_fills;
-   struct bi_shader_info info = {
-      .fau = &pinfo->fau,
-      .bifrost = &pinfo->bifrost,
-      .tls_size = pinfo->tls_size,
-   };
-
-   /* There may be another program in the dynarray, start at the end */
-   unsigned offset = binary->size;
-
-   ctx->inputs = inputs;
-   ctx->nir = nir;
-   ctx->stage = nir->info.stage;
-   ctx->quirks = bifrost_get_quirks(inputs->arch, inputs->model);
-   ctx->arch = inputs->arch; // TODO: remove duplication
-   ctx->info = info;
-   ctx->idvs = idvs;
-   ctx->malloc_idvs = (ctx->arch >= 9) && !inputs->no_idvs;
+   const enum bi_idvs_mode idvs = ctx->idvs;
 
    unsigned execution_mode = nir->info.float_controls_execution_mode;
    ctx->rtz_fp16 = nir_is_rounding_mode_rtz(execution_mode, 16);
@@ -6685,7 +6643,7 @@ bi_compile_variant_nir(nir_shader *nir,
        * clone. However, the last (second) IDVS shader does not need
        * to be preserved so we can skip cloning that one.
        */
-      if (offset == 0)
+      if (first)
          ctx->nir = nir = nir_shader_clone(ctx, nir);
 
       uint64_t position = VA_SHADER_OUTPUT_POSITION_BIT |
@@ -6959,7 +6917,11 @@ bi_compile_variant_nir(nir_shader *nir,
    }
 
    bi_validate(ctx, "Late lowering");
+}
 
+static void
+g2_schedule(bi_context *ctx)
+{
    bi_iterator_schedule(ctx);
 
    if (likely(!(bifrost_debug & BIFROST_DBG_NOPSCHED))) {
@@ -6972,6 +6934,160 @@ bi_compile_variant_nir(nir_shader *nir,
          bi_opt_early_discard(ctx);
       bi_validate(ctx, "Pre-RA scheduling");
    }
+}
+
+/* Where the variants of a shader part ways. Most of them only differ in the register allocation, or
+ * in that and the schedule before it, so each continues on a copy of what it has in common with one
+ * before it. */
+struct g2_stage {
+   const nir_shader *nir;
+   bool scheduled;
+   unsigned mode; /* scheduled: sched_mode; otherwise what g2_translate() looks at */
+   bi_context *ctx;
+
+   /* What the translation writes to the shader info */
+   struct pan_fau_layout fau;
+   struct bifrost_shader_info bifrost;
+};
+
+/* What the variants of a shader share */
+struct g2_shared {
+   struct util_dynarray stages;
+   struct bi_scratch scratch;
+};
+
+static bi_context *
+g2_stage_resume(struct g2_shared *shared, const nir_shader *nir, bool scheduled,
+                unsigned mode, struct pan_shader_info *pinfo)
+{
+   util_dynarray_foreach(&shared->stages, struct g2_stage, s) {
+      if (s->nir == nir && s->scheduled == scheduled && s->mode == mode) {
+         pinfo->fau = s->fau;
+         pinfo->bifrost = s->bifrost;
+         return bi_clone_context(s->ctx);
+      }
+   }
+   return NULL;
+}
+
+/* Returns what to go on with instead of `ctx`. That is a copy as well: what is still in use is
+ * next to each other in it, without all that the passes so far have left behind. */
+static bi_context *
+g2_stage_keep(struct g2_shared *shared, const nir_shader *nir, bool scheduled,
+              unsigned mode, bi_context *ctx, const struct pan_shader_info *pinfo)
+{
+   const struct g2_stage s = {nir, scheduled, mode, bi_clone_context(ctx), pinfo->fau,
+                              pinfo->bifrost};
+
+   if (ralloc_parent(ctx->nir) == ctx)
+      ralloc_steal(s.ctx, ctx->nir);
+   ralloc_free(ctx);
+   util_dynarray_append(&shared->stages, s);
+   return bi_clone_context(s.ctx);
+}
+
+/* nir: the shader that goes away, or NULL for all */
+static void
+g2_stages_drop(struct g2_shared *shared, const nir_shader *nir)
+{
+   struct g2_stage *kept = util_dynarray_begin(&shared->stages);
+
+   util_dynarray_foreach(&shared->stages, struct g2_stage, s) {
+      if (!nir || s->nir == nir)
+         ralloc_free(s->ctx);
+      else
+         *kept++ = *s;
+   }
+   shared->stages.size = (char *)kept - (char *)shared->stages.data;
+}
+
+static bi_context *
+bi_compile_variant_nir(struct g2_shared *shared, nir_shader *nir,
+                       const struct pan_compile_inputs *inputs,
+                       struct util_dynarray *binary, struct pan_shader_info *pinfo,
+                       struct pan_stats *stats, enum bi_idvs_mode idvs,
+                       unsigned sched_mode, unsigned ssa_slack, unsigned lcra_cap,
+                       unsigned reg_cap, unsigned max_spills_fills)
+{
+   bi_context *ctx = rzalloc(NULL, bi_context);
+   ctx->scratch = &shared->scratch;
+   bi_pool_init(&ctx->instrs, ctx->scratch);
+   ralloc_set_destructor(ctx, bi_context_fini);
+   ctx->g2_reg_cap = reg_cap;
+   ctx->g2_sched_mode = sched_mode & 1;
+   ctx->g2_latency = inputs->arch >= 15 ? pan_g2_latency() : 0;
+   if (inputs->arch != 15 || nir->info.stage != MESA_SHADER_VERTEX || nir->info.internal ||
+       (ctx->g2_latency & BITFIELD_BIT(2)) || (sched_mode & G2_LAT_NO_SCHED))
+      ctx->g2_latency &= ~BITFIELD_BIT(17);
+   if (nir->info.stage != MESA_SHADER_VERTEX)
+      ctx->g2_latency &= ~(BITFIELD_BIT(2) | BITFIELD_BIT(4));
+   if (sched_mode & G2_LAT_SHADER)
+      ctx->g2_latency = (ctx->g2_latency & 0xff) | BITFIELD_BIT(0) | BITFIELD_BIT(2) |
+                        (sched_mode & 0xff00);
+   /* What is left out of PAN_G2_LATENCY after it spilled: first bit 4, then bit 2 as well */
+   ctx->g2_lat_off = sched_mode & (G2_LAT_NO_HOIST | G2_LAT_NO_SCHED);
+   const bool sink_again = ctx->g2_lat_off && (ctx->g2_latency & BITFIELD_BIT(4));
+   if (ctx->g2_lat_off)
+      ctx->g2_latency &= ~BITFIELD_BIT(4);
+   if (ctx->g2_lat_off & G2_LAT_NO_SCHED)
+      ctx->g2_latency &= ~BITFIELD_BIT(2);
+   ctx->g2_ssa_slack = ssa_slack;
+   ctx->g2_lcra_cap = lcra_cap;
+   ctx->g2_max_spills_fills = max_spills_fills;
+   struct bi_shader_info info = {
+      .fau = &pinfo->fau,
+      .bifrost = &pinfo->bifrost,
+      .tls_size = pinfo->tls_size,
+   };
+
+   /* There may be another program in the dynarray, start at the end */
+   unsigned offset = binary->size;
+
+   ctx->inputs = inputs;
+   ctx->nir = nir;
+   ctx->stage = nir->info.stage;
+   ctx->quirks = bifrost_get_quirks(inputs->arch, inputs->model);
+   ctx->arch = inputs->arch; // TODO: remove duplication
+   ctx->info = info;
+   ctx->idvs = idvs;
+   ctx->malloc_idvs = (ctx->arch >= 9) && !inputs->no_idvs;
+
+   /* Flags that only matter later are left out */
+   const unsigned mode = sched_mode & ~G2_LAT_TRIAL;
+   const unsigned translate_mode =
+      (ctx->g2_latency & (BITFIELD_BIT(1) | BITFIELD_BIT(4) | BITFIELD_BIT(18))) | sink_again;
+   bi_context *same = g2_stage_resume(shared, nir, true, mode, pinfo);
+   const bool scheduled = same;
+
+   if (!same)
+      same = g2_stage_resume(shared, nir, false, translate_mode, pinfo);
+   if (same) {
+      same->info = info;
+      same->g2_sched_mode = ctx->g2_sched_mode;
+      same->g2_lat_off = ctx->g2_lat_off;
+      same->g2_reg_cap = reg_cap;
+      same->g2_ssa_slack = ssa_slack;
+      same->g2_lcra_cap = lcra_cap;
+      same->g2_max_spills_fills = max_spills_fills;
+      /* The schedule may have added to it */
+      if (!scheduled)
+         same->g2_latency = ctx->g2_latency;
+      ralloc_free(ctx);
+      ctx = same;
+   } else {
+      g2_translate(ctx, nir, offset == 0, sink_again);
+      ctx = g2_stage_keep(shared, nir, false, translate_mode, ctx, pinfo);
+   }
+
+   if (!scheduled) {
+      g2_schedule(ctx);
+      if (!(sched_mode & G2_LAT_TRIAL))
+         ctx = g2_stage_keep(shared, nir, true, mode, ctx, pinfo);
+   }
+
+   const bool optimize = !(bifrost_debug & BIFROST_DBG_NOOPT);
+   const bool skip_internal =
+      nir->info.internal && !(bifrost_debug & BIFROST_DBG_INTERNAL);
 
    if ((sched_mode & G2_LAT_TRIAL) && !ctx->g2_lat_used)
       return ctx;
@@ -7076,11 +7192,11 @@ bi_compile_variant_nir(nir_shader *nir,
 /* Compile once more with another SSA spill slack and at most `cap` allocation rounds, and keep
  * whichever of the two has fewer spill and fill instructions. */
 static bi_context *
-g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *inputs,
-             struct util_dynarray *binary, struct pan_shader_info *info,
-             struct pan_stats *stats, enum bi_idvs_mode idvs, unsigned offset,
-             const struct pan_shader_info *info_before, unsigned slack, unsigned cap,
-             bool reduce)
+g2_try_slack(struct g2_shared *shared, bi_context *ctx, nir_shader *nir,
+             const struct pan_compile_inputs *inputs, struct util_dynarray *binary,
+             struct pan_shader_info *info, struct pan_stats *stats, enum bi_idvs_mode idvs,
+             unsigned offset, const struct pan_shader_info *info_before, unsigned slack,
+             unsigned cap, bool reduce)
 {
    const size_t size = ctx->g2_lcra_gave_up ? 0 : binary->size - offset;
    void *first = size ? malloc(size) : NULL;
@@ -7103,7 +7219,7 @@ g2_try_slack(bi_context *ctx, nir_shader *nir, const struct pan_compile_inputs *
          mode |= G2_LAT_SHADER | (ctx->g2_latency & 0xff00);
    }
    bi_context *other =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, mode, slack, cap,
+      bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs, mode, slack, cap,
                              ctx->g2_reg_cap, max_mem);
 
    bool keep = ctx->g2_lcra_gave_up ||
@@ -7273,10 +7389,10 @@ g2_very_long(bi_context *ctx)
  * register demand of a shader that is sure to be better off with more registers; then nothing
  * is kept and the return value is minus what the first variant moves, or -1. */
 static double
-g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
-                   const struct pan_compile_inputs *inputs, struct util_dynarray *binary,
-                   struct pan_shader_info *info, enum bi_idvs_mode idvs, unsigned reg_cap,
-                   unsigned *wide)
+g2_compile_variant(struct g2_shared *shared, nir_shader *nir, nir_shader *gcm_nir,
+                   bool loop_hoist, const struct pan_compile_inputs *inputs,
+                   struct util_dynarray *binary, struct pan_shader_info *info,
+                   enum bi_idvs_mode idvs, unsigned reg_cap, unsigned *wide)
 {
    unsigned offset = binary->size;
 
@@ -7298,7 +7414,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
    struct pan_shader_info info_before = *info;
    const unsigned slack = g2_ssa_slack();
    bi_context *ctx =
-      bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, 0, slack,
+      bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs, 0, slack,
                              slack ? 4 : 0, reg_cap, UINT_MAX);
 
    /* Loads sent together need their registers together. A spill costs the round trips the
@@ -7313,8 +7429,8 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       ralloc_free(ctx);
       *info = info_before;
       binary->size = offset;
-      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, slack,
-                                   slack ? 4 : 0, reg_cap, UINT_MAX);
+      ctx = bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs, lat_off,
+                                   slack, slack ? 4 : 0, reg_cap, UINT_MAX);
    }
 
    /* What the variants below find for 64 registers would be thrown away. Beyond the upper bound
@@ -7345,14 +7461,14 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          ctx->g2_demand > (reg_cap ? reg_cap : BI_MAX_REGS) || (bifrost_debug & BIFROST_DBG_SPILL);
 
       for (unsigned more = 4; more <= 28 && slack_matters; more += 4) {
-         ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
-                            slack + more, 4, false);
+         ctx = g2_try_slack(shared, ctx, nir, inputs, binary, info, stats, idvs, offset,
+                            &info_before, slack + more, 4, false);
          if (!ctx->g2_lcra_gave_up && (ctx->g2_lcra_iters <= 1 || !retry))
             break;
       }
       if (retry || ctx->g2_lcra_gave_up)
-         ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
-                            0, 24, false);
+         ctx = g2_try_slack(shared, ctx, nir, inputs, binary, info, stats, idvs, offset,
+                            &info_before, 0, 24, false);
    }
    if (ctx->g2_lcra_gave_up) {
       const unsigned lat_off = ctx->g2_lat_off;
@@ -7360,8 +7476,8 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       ralloc_free(ctx);
       *info = info_before;
       binary->size = offset;
-      ctx = bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs, lat_off, 0, 0, reg_cap,
-                                   UINT_MAX);
+      ctx = bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs, lat_off, 0, 0,
+                                   reg_cap, UINT_MAX);
    }
 
    /* No higher register step, no more spill and fill instructions, no more TLS. */
@@ -7377,7 +7493,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          *info = info_before;
          binary->size = offset;
          bi_context *other =
-            bi_compile_variant_nir(gcm_nir, inputs, binary, info, stats, idvs,
+            bi_compile_variant_nir(shared, gcm_nir, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode, ctx->g2_ssa_slack,
                                    ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
@@ -7437,7 +7553,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          *info = info_before;
          binary->size = offset;
          bi_context *other =
-            bi_compile_variant_nir(sunk, inputs, binary, info, stats, idvs,
+            bi_compile_variant_nir(shared, sunk, inputs, binary, info, stats, idvs,
                                    ctx->g2_sched_mode | ctx->g2_lat_off, ctx->g2_ssa_slack,
                                    ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
@@ -7461,6 +7577,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          free(first);
       }
       if (!keep) {
+         g2_stages_drop(shared, sunk);
          ralloc_free(sunk);
          sunk = NULL;
       }
@@ -7483,7 +7600,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          *info = info_before;
          binary->size = offset;
          bi_context *other =
-            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
+            bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
                                    ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
@@ -7528,7 +7645,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          *info = info_before;
          binary->size = offset;
          bi_context *other =
-            bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
+            bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs,
                                    1 | ctx->g2_lat_off,
                                    ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0, reg_cap,
                                    ctx->spills + ctx->fills);
@@ -7559,7 +7676,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
             *info = info_before;
             binary->size = offset;
             bi_context *capped =
-               bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
+               bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs,
                                       ctx->g2_sched_mode, ctx->g2_ssa_slack + 4, 4, cap,
                                       4 * tight);
             if (!capped->g2_lcra_gave_up && capped->info.work_reg_count <= cap &&
@@ -7599,7 +7716,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
             *info = info_before;
             binary->size = offset;
             bi_context *other =
-               bi_compile_variant_nir(nir, inputs, binary, info, stats, idvs,
+               bi_compile_variant_nir(shared, nir, inputs, binary, info, stats, idvs,
                                       ctx->g2_sched_mode | G2_LAT_SHADER | G2_LAT_TRIAL |
                                          ((step - spare) << 8),
                                       ctx->g2_ssa_slack, ctx->g2_ssa_slack ? 4 : 0,
@@ -7634,8 +7751,8 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
        ctx->g2_ssa_slack && ctx->g2_demand > (reg_cap ? reg_cap : BI_MAX_REGS) &&
        ctx->g2_lcra_iters <= 1 && ctx->spills && ctx->fills &&
        (pan_g2_spill() & 2))
-      ctx = g2_try_slack(ctx, nir, inputs, binary, info, stats, idvs, offset, &info_before,
-                         0, 1, true);
+      ctx = g2_try_slack(shared, ctx, nir, inputs, binary, info, stats, idvs, offset,
+                         &info_before, 0, 1, true);
 
    if (retry && gcm_nir && ctx->stage == MESA_SHADER_COMPUTE && !ctx->g2_lcra_gave_up &&
        !ctx->spills && !ctx->fills) {
@@ -7649,7 +7766,7 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
          mode |= G2_LAT_SHADER | (ctx->g2_latency & 0xff00);
 
       bi_context *other =
-         bi_compile_variant_nir(gcm_nir, inputs, &alt, info, stats, idvs, mode,
+         bi_compile_variant_nir(shared, gcm_nir, inputs, &alt, info, stats, idvs, mode,
                                 ctx->g2_ssa_slack, 1, 0, 0);
       if (!other->g2_lcra_gave_up && !other->spills && !other->fills &&
           other->info.work_reg_count <= ctx->info.work_reg_count &&
@@ -7750,6 +7867,8 @@ g2_compile_variant(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       fprintf(stderr, "TLS_PATH stage=%u regs=%u words=%.1f of %.1f instrs\n", nir->info.stage,
               ctx->info.work_reg_count, words, g2_path_cost(ctx));
    ralloc_free(ctx);
+   if (sunk)
+      g2_stages_drop(shared, sunk);
    ralloc_free(sunk);
    return words;
 }
@@ -7768,26 +7887,27 @@ g2_may_have_wide_regs(const nir_shader *nir)
 
 /* PAN_G2_MAX_REGS: a shader that spills is compiled again with 80 and 96 registers.
  * With more of them fewer threads fit in a core, so each step up has to be worth it. */
-void
-bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
-                       const struct pan_compile_inputs *inputs,
-                       struct util_dynarray *binary, struct pan_shader_info *info,
-                       enum bi_idvs_mode idvs)
+static void
+g2_compile_steps(struct g2_shared *shared, nir_shader *nir, nir_shader *gcm_nir,
+                 bool loop_hoist, const struct pan_compile_inputs *inputs,
+                 struct util_dynarray *binary, struct pan_shader_info *info,
+                 enum bi_idvs_mode idvs)
 {
    const unsigned offset = binary->size;
    const struct pan_shader_info info_before = *info;
    const bool steps = inputs->arch == 15 && g2_may_have_wide_regs(nir) &&
                       !nir->info.internal && !inputs->is_blend && pan_g2_max_regs() > BI_MAX_REGS;
    unsigned demand = 0, regs = 80;
-   double words = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, 0,
-                                     steps && !pan_g2_high_regs_first() ? &demand : NULL);
+   double words = g2_compile_variant(shared, nir, gcm_nir, loop_hoist, inputs, binary, info, idvs,
+                                     0, steps && !pan_g2_high_regs_first() ? &demand : NULL);
    double all = fabs(words);
 
    if (words < 0) {
       /* A demand well beyond 80 never fitted in 80 */
       if (demand > 88 && pan_g2_max_regs() >= 96)
          regs = 96;
-      words = g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs, NULL);
+      words = g2_compile_variant(shared, nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs,
+                                 NULL);
       all = MAX2(all, words);
       if (getenv("PAN_G2_RA_STATS"))
          fprintf(stderr, "REGS_STEP demand=%u first=%u declared=%u words=%.1f of %.1f\n", demand,
@@ -7812,7 +7932,8 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       *info = info_before;
       binary->size = offset;
       const double left =
-         g2_compile_variant(nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs, NULL);
+         g2_compile_variant(shared, nir, gcm_nir, loop_hoist, inputs, binary, info, idvs, regs,
+                            NULL);
       const bool keep = pan_g2_high_regs_first() || (left < words && words - left >= least);
 
       if (getenv("PAN_G2_RA_STATS"))
@@ -7828,6 +7949,20 @@ bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
       }
       free(first);
    }
+}
+
+void
+bi_compile_variant_gcm(nir_shader *nir, nir_shader *gcm_nir, bool loop_hoist,
+                       const struct pan_compile_inputs *inputs,
+                       struct util_dynarray *binary, struct pan_shader_info *info,
+                       enum bi_idvs_mode idvs)
+{
+   struct g2_shared shared = {.stages = UTIL_DYNARRAY_INIT};
+
+   g2_compile_steps(&shared, nir, gcm_nir, loop_hoist, inputs, binary, info, idvs);
+   g2_stages_drop(&shared, NULL);
+   util_dynarray_fini(&shared.stages);
+   bi_scratch_fini(&shared.scratch);
 }
 
 void

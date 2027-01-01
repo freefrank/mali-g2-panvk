@@ -13,6 +13,7 @@
 #include "util/u_math.h"
 #include "util/u_worklist.h"
 #include "bi_opcodes.h"
+#include "bi_scratch.h"
 #include "bifrost.h"
 #include "valhall_enums.h"
 
@@ -1096,9 +1097,6 @@ typedef struct bi_block {
     */
    struct bi_block *_dom_children_storage[3];
 
-   /* Set of nir_blocks on the dominance frontier of this block */
-   struct set dom_frontier;
-
    /*
     * These two indices have the property that dom_{pre,post}_index for each
     * child of this block in the dominance tree will always be between
@@ -1513,6 +1511,14 @@ typedef struct {
    /* Register allocation attempts with the whole file (spill rounds + 1) */
    unsigned g2_lcra_iters;
 
+   /* Memory for the passes, shared with the other variants of the shader. NULL is fine. */
+   struct bi_scratch *scratch;
+
+   /* From there, until bi_context_fini(): what bi_alloc_instr() returns, ssa_live_in and ssa_live_out
+    * of all blocks, and the blocks and instructions of a copy. */
+   struct bi_pool instrs;
+   struct bi_scratch_block live_sets, copied;
+
    /* Registers left free when spilling in SSA form. Spilling to the full file leaves
     * the allocator, which works out of SSA, a few registers short, and every node it
     * then spills is filled before each use. With g2_lcra_cap set, give up after that
@@ -1541,6 +1547,13 @@ typedef struct {
    unsigned constant_pool_size_B;
    unsigned constant_pool_offset_B;
 } bi_context;
+
+/* Instructions stay until the context goes, also removed ones: no need for an allocation each. */
+static inline void *
+bi_alloc_instr(bi_context *ctx, size_t size)
+{
+   return memset(bi_pool_bump(&ctx->instrs, size), 0, size);
+}
 
 /* In the sched_mode of a compile, next to the flag for bi_pressure_schedule() in bit 0: parts
  * of PAN_G2_LATENCY to do without */
@@ -1925,6 +1938,7 @@ bool bi_opt_constant_fold(bi_context *ctx);
 /* Liveness */
 
 void bi_compute_liveness_ssa(bi_context *ctx);
+void bi_drop_liveness_ssa(bi_context *ctx);
 signed bi_liveness_ins_update_ssa(BITSET_WORD *live, const bi_instr *ins);
 
 unsigned bi_calc_register_demand(bi_context *ctx);
@@ -1935,8 +1949,11 @@ bi_regmask MUST_CHECK bi_postra_liveness_ins(bi_regmask live, bi_instr *ins);
 /* Record sizes of SSA values into the provided array. */
 void bi_record_sizes(bi_context *ctx, uint32_t *sizes);
 
+bi_context *bi_clone_context(const bi_context *from);
+void bi_context_fini(void *ctx);
+
 /* SSA spilling */
-void bi_spill_ssa(bi_context *ctx, unsigned num_registers);
+bool bi_spill_ssa(bi_context *ctx, unsigned num_registers);
 
 /* PAN_G2_SPILL bits 14 and 15 apply to a shader: fragment, and with bit 16 compute */
 static inline bool

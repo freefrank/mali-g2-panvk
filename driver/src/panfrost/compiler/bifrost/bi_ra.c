@@ -20,16 +20,19 @@ struct bi_live_set {
    unsigned count;
 };
 
-/* Liveness at the block boundaries. Most nodes never leave their block, so
- * only the ones that are live into some block have a place in the arrays. */
+/* The nodes live at the start of each block, and which of their words. Of the thousands a big shader
+ * has only as many are live at once as there are registers. */
 struct bi_ra_liveness {
-   unsigned count;
+   struct bi_ra_live {
+      unsigned node;
+      uint8_t mask;
+   } *live;
 
-   /* node -> place in the arrays + 1, 0 for none; and back */
-   unsigned *place, *nodes;
+   /* Where the nodes of a block are in there */
+   unsigned *first, *count;
 
-   /* [block index * count + place] */
-   uint8_t *in, *out;
+   struct bi_scratch *scratch;
+   struct bi_scratch_block mem;
 };
 
 /* What register allocation needs to know that does not depend on the register
@@ -68,7 +71,7 @@ struct lcra_graph {
     * [-7, 7] encoded by a 16-bit field
     */
    nodearray *linear;
-   nodearray_pool dense;
+   struct bi_pool pool;
 };
 
 struct lcra_state {
@@ -151,6 +154,10 @@ lcra_constraint(unsigned cmask_i, unsigned cmask_j)
 {
    unsigned constraint = 0;
 
+   /* By far the most common */
+   if (cmask_i == 1 && cmask_j == 1)
+      return BITFIELD_BIT(7);
+
    u_foreach_bit(c, cmask_j)
       constraint |= (cmask_i << 7) >> c;
 
@@ -162,7 +169,7 @@ lcra_add_constraint(struct lcra_graph *g, unsigned node, unsigned from,
                     nodearray_value constraint)
 {
    /* Use dense arrays after adding 256 elements */
-   nodearray_orr(&g->dense, &g->linear[node], from, constraint, 256, g->capacity);
+   nodearray_orr(&g->pool, &g->linear[node], from, constraint, 256, g->capacity);
 }
 
 static void
@@ -178,14 +185,13 @@ lcra_add_node_interference(struct lcra_graph *g, unsigned i, unsigned cmask_i,
       lcra_add_constraint(g, i, j, lcra_constraint(cmask_j, cmask_i));
 }
 
+/* The registers a node cannot have because of one in `reg`, 7 bits up. ~0, a node without a
+ * register, blocks nothing; whether it has one is a coin toss, so no branch. */
 static inline bi_regmask
 lcra_blocked(nodearray_value constraint, unsigned reg)
 {
-   if (reg == ~0u)
-      return 0;
-
-   return reg < 7 ? constraint >> (7 - reg)
-                  : (bi_regmask)constraint << (reg - 7);
+   static_assert(BI_NUM_REGS + 15 <= 128, "fits");
+   return (bi_regmask)(constraint * (unsigned)(reg != ~0u)) << (reg & 127);
 }
 
 static void
@@ -200,25 +206,42 @@ lcra_fix(struct lcra_state *l, unsigned node, unsigned reg)
 static bi_regmask
 lcra_noninterfering(const struct lcra_state *l, unsigned node)
 {
-   nodearray *row = &l->graph->linear[node];
+   const nodearray *row = &l->graph->linear[node];
+   const unsigned *solutions = l->solutions;
    bi_regmask blocked = 0;
 
    if (nodearray_is_sparse(row)) {
       nodearray_sparse_foreach(row, elem) {
          unsigned j = nodearray_sparse_key(elem);
-         blocked |= lcra_blocked(nodearray_sparse_value(elem), l->solutions[j]);
+         blocked |= lcra_blocked(nodearray_sparse_value(elem), solutions[j]);
       }
    } else {
-      for (unsigned j = 0; j < l->solved; ++j)
-         blocked |= lcra_blocked(row->dense[j], l->solutions[j]);
+      for (unsigned first = 0; first < l->solved; first += NODEARRAY_PAGE) {
+         const nodearray_value *page = row->pages[first / NODEARRAY_PAGE];
+         const unsigned count = MIN2(l->solved - first, NODEARRAY_PAGE);
+
+         for (unsigned e = 0; page && e < count; ++e) {
+            /* Many are zero */
+            if (e % 4 == 0) {
+               uint64_t next;
+               memcpy(&next, &page[e], sizeof(next));
+               if (!next) {
+                  e += 3;
+                  continue;
+               }
+            }
+
+            blocked |= lcra_blocked(page[e], solutions[first + e]);
+         }
+      }
 
       for (unsigned f = 0; f < l->fixed_count; ++f) {
          unsigned j = l->fixed[f];
-         blocked |= lcra_blocked(row->dense[j], l->solutions[j]);
+         blocked |= lcra_blocked(nodearray_dense_get(row, j), solutions[j]);
       }
    }
 
-   return ~blocked;
+   return ~(blocked >> 7);
 }
 
 /* Would node i in the register delta after node j's overlap it? */
@@ -234,7 +257,7 @@ lcra_interferes_at(const struct lcra_state *l, unsigned i, unsigned j, signed de
             constraint |= nodearray_sparse_value(elem);
       }
    } else {
-      constraint = row->dense[j];
+      constraint = nodearray_dense_get(row, j);
    }
 
    return delta >= -7 && delta <= 7 && (constraint & BITFIELD_BIT(7 + delta));
@@ -401,9 +424,12 @@ lcra_count_constraints(struct lcra_graph *g, unsigned i)
       nodearray_sparse_foreach(constraints, elem)
          g->scratch[nodearray_sparse_key(elem)] = 0;
    } else {
-      nodearray_dense_foreach_64(constraints, elem) {
-         if (*elem)
-            count += util_bitcount64(*elem);
+      nodearray_dense_foreach_page(constraints, p, page) {
+         for (unsigned e = 0; e < NODEARRAY_PAGE; e += 4) {
+            uint64_t next;
+            memcpy(&next, &page[e], sizeof(next));
+            count += util_bitcount64(next);
+         }
       }
    }
 
@@ -456,13 +482,12 @@ bi_live_set_clear(struct bi_live_set *live)
 
 static void
 bi_live_set_add(struct bi_live_set *live, const struct bi_ra_liveness *liveness,
-                const uint8_t *masks)
+                const bi_block *block)
 {
-   for (unsigned p = 0; p < liveness->count; ++p) {
-      if (masks[p])
-         bi_live_set_write(live, liveness->nodes[p],
-                           live->mask[liveness->nodes[p]] | masks[p]);
-   }
+   const struct bi_ra_live *in = &liveness->live[liveness->first[block->index]];
+
+   for (unsigned i = 0; i < liveness->count[block->index]; ++i)
+      bi_live_set_write(live, in[i].node, live->mask[in[i].node] | in[i].mask);
 }
 
 static void
@@ -488,59 +513,85 @@ bi_liveness_ins_update_ra(struct bi_live_set *live, bi_instr *ins)
 static void
 bi_ra_liveness_fini(struct bi_ra_liveness *liveness)
 {
-   free(liveness->place);
-   free(liveness->nodes);
-   free(liveness->in);
-   free(liveness->out);
+   bi_scratch_give(liveness->scratch, liveness->mem);
+   free(liveness->first);
+   free(liveness->count);
    memset(liveness, 0, sizeof(*liveness));
 }
 
-/* What a block does to a node: live_in = gen | (live_out & ~kill) */
+/* What a block does to a node: live_in = gen | (live_out & ~kill). `next` is the place + 1 of what
+ * another block does to it, 0 for none. */
 struct bi_ra_transfer {
-   unsigned node;
+   bi_block *block;
+   unsigned next;
    uint8_t gen, kill;
 };
 
-/* `current` has the place of each node among the transfers + 1, 0 for none */
+/* `last` has the place of the latest one of each node among the transfers + 1, 0 for none */
 static struct bi_ra_transfer *
-bi_ra_get_transfer(struct util_dynarray *transfers, unsigned *current, unsigned node)
+bi_ra_get_transfer(struct bi_scratch *scratch, struct bi_scratch_block *transfers,
+                   unsigned *count, unsigned *last, bi_block *block, unsigned node)
 {
-   if (!current[node]) {
-      struct bi_ra_transfer transfer = {.node = node};
+   struct bi_ra_transfer *t = transfers->mem;
 
-      util_dynarray_append(transfers, transfer);
-      current[node] = util_dynarray_num_elements(transfers, struct bi_ra_transfer);
+   if (!last[node] || t[last[node] - 1].block != block) {
+      if ((*count + 1) * sizeof(*t) > transfers->size) {
+         bi_scratch_grow(scratch, transfers);
+         t = transfers->mem;
+      }
+
+      t[*count] = (struct bi_ra_transfer){.block = block, .next = last[node]};
+      last[node] = ++*count;
    }
 
-   return util_dynarray_element(transfers, struct bi_ra_transfer, current[node] - 1);
+   return &t[last[node] - 1];
 }
 
-/* Liveness analysis is a backwards-may dataflow analysis pass. The instructions
- * are read once, for the effect of each block. A fixed-point algorithm based on
- * a worklist then computes live_in from live_out for each block, adding the
- * predecessors of the block to the work list if we made progress.
+/* For one node: the words found to be live at the start of each block, those of them the
+ * predecessors do not know of yet, and the blocks that have any */
+struct bi_ra_walk {
+   uint8_t *live, *todo;
+   bi_block **blocks, **stack;
+   unsigned nr_blocks, nr_stack;
+};
+
+static void
+bi_ra_walk_add(struct bi_ra_walk *w, bi_block *block, uint8_t mask)
+{
+   const unsigned b = block->index;
+
+   mask &= ~w->live[b];
+   if (!mask)
+      return;
+   if (!w->live[b])
+      w->blocks[w->nr_blocks++] = block;
+   if (!w->todo[b])
+      w->stack[w->nr_stack++] = block;
+
+   w->live[b] |= mask;
+   w->todo[b] |= mask;
+}
+
+/* Liveness analysis. The instructions are read once, for the effect of each block. From each block
+ * that reads a node before it writes it, the node is then live in every block on the way back to
+ * where it is written. That touches just the blocks where it is live, while sets of all nodes for
+ * every block are nearly empty.
  */
 static void
 bi_compute_liveness_ra(bi_context *ctx, struct bi_ra_liveness *liveness)
 {
-   struct util_dynarray transfers = UTIL_DYNARRAY_INIT;
-   unsigned *first = calloc(ctx->num_blocks + 1, sizeof(*first));
-   unsigned *last = calloc(ctx->num_blocks + 1, sizeof(*last));
-
-   unsigned *current = calloc(ctx->ssa_alloc, sizeof(*current));
-
-   liveness->place = calloc(ctx->ssa_alloc, sizeof(liveness->place[0]));
-   liveness->nodes = malloc(ctx->ssa_alloc * sizeof(liveness->nodes[0]));
-   liveness->count = 0;
+   /* Mostly there is one block for a node */
+   struct bi_scratch_block transfers = bi_scratch_take(
+      ctx->scratch, ctx->ssa_alloc * 5 / 4 * sizeof(struct bi_ra_transfer));
+   unsigned nr_transfers = 0;
+   unsigned *last = calloc(ctx->ssa_alloc, sizeof(*last));
 
    bi_foreach_block(ctx, block) {
-      const unsigned start =
-         util_dynarray_num_elements(&transfers, struct bi_ra_transfer);
-
       bi_foreach_instr_in_block_rev(block, ins) {
          bi_foreach_dest(ins, d) {
             struct bi_ra_transfer *t =
-               bi_ra_get_transfer(&transfers, current, ins->dest[d].value);
+               bi_ra_get_transfer(ctx->scratch, &transfers, &nr_transfers, last, block,
+                                  ins->dest[d].value);
             const uint8_t mask = bi_writemask(ins, d);
 
             t->gen &= ~mask;
@@ -549,87 +600,91 @@ bi_compute_liveness_ra(bi_context *ctx, struct bi_ra_liveness *liveness)
 
          bi_foreach_ssa_src(ins, s) {
             struct bi_ra_transfer *t =
-               bi_ra_get_transfer(&transfers, current, ins->src[s].value);
+               bi_ra_get_transfer(ctx->scratch, &transfers, &nr_transfers, last, block,
+                                  ins->src[s].value);
             const unsigned count = bi_count_read_registers(ins, s);
 
             t->gen |= BITFIELD_MASK(count) << ins->src[s].offset;
          }
       }
-
-      const unsigned end =
-         util_dynarray_num_elements(&transfers, struct bi_ra_transfer);
-
-      for (unsigned i = start; i < end; ++i) {
-         const struct bi_ra_transfer *t =
-            util_dynarray_element(&transfers, struct bi_ra_transfer, i);
-
-         current[t->node] = 0;
-         if (t->gen && !liveness->place[t->node]) {
-            liveness->nodes[liveness->count++] = t->node;
-            liveness->place[t->node] = liveness->count;
-         }
-      }
-
-      first[block->index] = start;
-      last[block->index] = end;
    }
 
-   const unsigned count = liveness->count;
-   liveness->in = calloc((size_t)ctx->num_blocks * count + 1, 1);
-   liveness->out = calloc((size_t)ctx->num_blocks * count + 1, 1);
-   uint8_t *live = malloc(count + 1);
+   struct found {
+      unsigned block;
+      struct bi_ra_live live;
+   };
+   struct bi_scratch_block all = {0};
+   unsigned nr_all = 0;
+   struct bi_ra_walk w = {
+      .live = calloc(ctx->num_blocks, 1),
+      .todo = calloc(ctx->num_blocks, 1),
+      .blocks = malloc(ctx->num_blocks * sizeof(bi_block *)),
+      .stack = malloc(ctx->num_blocks * sizeof(bi_block *)),
+   };
+   uint8_t *kill = calloc(ctx->num_blocks, 1);
 
-   u_worklist worklist;
-   bi_worklist_init(ctx, &worklist);
+   liveness->first = calloc(ctx->num_blocks, sizeof(unsigned));
+   liveness->count = calloc(ctx->num_blocks, sizeof(unsigned));
 
-   bi_foreach_block(ctx, block)
-      bi_worklist_push_tail(&worklist, block);
+   for (unsigned node = 0; node < ctx->ssa_alloc; ++node) {
+      const struct bi_ra_transfer *t;
 
-   while (!u_worklist_is_empty(&worklist)) {
-      /* Pop off in reverse order since liveness is backwards */
-      bi_block *blk = bi_worklist_pop_tail(&worklist);
-      uint8_t *restrict in = liveness->in + (size_t)blk->index * count;
-      uint8_t *restrict out = liveness->out + (size_t)blk->index * count;
-
-      /* live_out[s] = sum { p in succ[s] } ( live_in[p] ) */
-      bi_foreach_successor(blk, succ) {
-         const uint8_t *succ_in = liveness->in + (size_t)succ->index * count;
-
-         if (succ == blk) {
-            for (unsigned i = 0; i < count; ++i)
-               out[i] |= in[i];
-         } else {
-            const uint8_t *restrict other = succ_in;
-            for (unsigned i = 0; i < count; ++i)
-               out[i] |= other[i];
-         }
+      for (unsigned i = last[node]; i; i = t->next) {
+         t = (const struct bi_ra_transfer *)transfers.mem + i - 1;
+         kill[t->block->index] = t->kill;
+         bi_ra_walk_add(&w, t->block, t->gen);
       }
 
-      memcpy(live, out, count);
+      while (w.nr_stack) {
+         bi_block *block = w.stack[--w.nr_stack];
+         const uint8_t mask = w.todo[block->index];
 
-      for (unsigned i = first[blk->index]; i < last[blk->index]; ++i) {
-         const struct bi_ra_transfer *t =
-            util_dynarray_element(&transfers, struct bi_ra_transfer, i);
-         const unsigned place = liveness->place[t->node];
-
-         if (place)
-            live[place - 1] = t->gen | (live[place - 1] & ~t->kill);
+         w.todo[block->index] = 0;
+         bi_foreach_predecessor(block, pred)
+            bi_ra_walk_add(&w, *pred, mask & ~kill[(*pred)->index]);
       }
 
-      /* If we made progress, we need to reprocess the predecessors */
-      if (memcmp(live, in, count)) {
-         memcpy(in, live, count);
-         bi_foreach_predecessor(blk, pred)
-            bi_worklist_push_head(&worklist, *pred);
+      for (unsigned i = last[node]; i; i = t->next) {
+         t = (const struct bi_ra_transfer *)transfers.mem + i - 1;
+         kill[t->block->index] = 0;
       }
+
+      for (unsigned i = 0; i < w.nr_blocks; ++i) {
+         const unsigned b = w.blocks[i]->index;
+
+         if ((nr_all + 1) * sizeof(struct found) > all.size)
+            bi_scratch_grow(ctx->scratch, &all);
+         ((struct found *)all.mem)[nr_all++] = (struct found){b, {node, w.live[b]}};
+         liveness->count[b]++;
+         w.live[b] = 0;
+      }
+      w.nr_blocks = 0;
    }
 
-   u_worklist_fini(&worklist);
-   util_dynarray_fini(&transfers);
-   free(live);
-   free(current);
-   free(first);
+   /* By block */
+   unsigned total = 0;
+   for (unsigned b = 0; b < ctx->num_blocks; ++b) {
+      liveness->first[b] = total;
+      total += liveness->count[b];
+      liveness->count[b] = 0;
+   }
+
+   liveness->scratch = ctx->scratch;
+   liveness->mem = bi_scratch_take(ctx->scratch, total * sizeof(liveness->live[0]));
+   liveness->live = liveness->mem.mem;
+   for (unsigned i = 0; i < nr_all; ++i) {
+      const struct found *f = (const struct found *)all.mem + i;
+      liveness->live[liveness->first[f->block] + liveness->count[f->block]++] = f->live;
+   }
+
+   bi_scratch_give(ctx->scratch, all);
+   bi_scratch_give(ctx->scratch, transfers);
    free(last);
+   free(kill);
+   free(w.live);
+   free(w.todo);
+   free(w.blocks);
+   free(w.stack);
 }
 
 /* Construct an affinity mask such that the vector with `count` elements does
@@ -746,8 +801,8 @@ bi_mark_interference(struct lcra_graph *g, const struct bi_live_set *live,
 static void
 lcra_graph_add_block(struct lcra_graph *g, bi_block *block)
 {
-   bi_live_set_add(&g->live, &g->liveness,
-                   g->liveness.out + (size_t)block->index * g->liveness.count);
+   bi_foreach_successor(block, succ)
+      bi_live_set_add(&g->live, &g->liveness, succ);
 
    bi_foreach_instr_in_block_rev(block, ins) {
       bi_mark_interference(g, &g->live, ins);
@@ -766,10 +821,7 @@ lcra_graph_add_block(struct lcra_graph *g, bi_block *block)
 static void
 lcra_graph_fini(struct lcra_graph *g)
 {
-   for (unsigned i = 0; i < g->node_count; ++i)
-      nodearray_reset(&g->dense, &g->linear[i]);
-
-   nodearray_pool_fini(&g->dense);
+   bi_pool_fini(&g->pool);
    bi_ra_liveness_fini(&g->liveness);
    bi_live_set_fini(&g->live);
    free(g->linear);
@@ -786,6 +838,7 @@ lcra_graph_init(bi_context *ctx, struct lcra_graph *g)
 {
    g->node_count = ctx->ssa_alloc;
    g->capacity = ALIGN_POT(ctx->ssa_alloc + ctx->ssa_alloc / 8 + 64, 16);
+   bi_pool_init(&g->pool, ctx->scratch);
    g->linear = calloc(g->capacity, sizeof(g->linear[0]));
    g->changed = calloc(g->capacity, sizeof(g->changed[0]));
    g->live_at_blend = calloc(g->capacity, sizeof(g->live_at_blend[0]));
@@ -1252,7 +1305,7 @@ bi_choose_spill_node(bi_context *ctx, struct lcra_state *l)
 
       /* Only spill nodes that interfere with the node failing
        * register allocation. It's pointless to spill anything else */
-      if (!sparse && !row->dense[i])
+      if (!sparse && !nodearray_dense_get(row, i))
          continue;
 
       if (BITSET_TEST(no_spill, i))
@@ -1502,7 +1555,7 @@ lcra_graph_update_spill(bi_context *ctx, struct lcra_graph *g, unsigned spilled)
    for (unsigned e = 0; e < size; ++e) {
       const unsigned i = sparse ? nodearray_sparse_key(&row->sparse[e]) : e;
 
-      if (!sparse && !row->dense[i])
+      if (!sparse && !nodearray_dense_get(row, i))
          continue;
 
       const nodearray_value was = nodearray_clear(&g->linear[i], spilled);
@@ -1510,14 +1563,17 @@ lcra_graph_update_spill(bi_context *ctx, struct lcra_graph *g, unsigned spilled)
          g->constraint_count[i] -= util_bitcount(was);
    }
 
-   nodearray_reset(&g->dense, row);
+   nodearray_reset(&g->pool, row);
    g->constraint_count[spilled] = -1;
    g->live_at_blend[spilled] = false;
 
-   const unsigned place = g->liveness.place[spilled];
-   for (unsigned b = 0; place && b < ctx->num_blocks; ++b) {
-      g->liveness.in[(size_t)b * g->liveness.count + place - 1] = 0;
-      g->liveness.out[(size_t)b * g->liveness.count + place - 1] = 0;
+   for (unsigned b = 0; b < ctx->num_blocks; ++b) {
+      struct bi_ra_live *in = &g->liveness.live[g->liveness.first[b]];
+
+      for (unsigned i = 0; i < g->liveness.count[b]; ++i) {
+         if (in[i].node == spilled)
+            in[i].mask = 0;
+      }
    }
 
    /* Fill the rows of the nodes that changed */
@@ -1547,7 +1603,7 @@ lcra_graph_update_spill(bi_context *ctx, struct lcra_graph *g, unsigned spilled)
       for (unsigned e = 0; e < own_size; ++e) {
          const unsigned other = own_sparse ? nodearray_sparse_key(&own->sparse[e]) : e;
          const nodearray_value value =
-            own_sparse ? g->scratch[other] : own->dense[other];
+            own_sparse ? g->scratch[other] : nodearray_dense_get(own, other);
 
          if (own_sparse)
             g->scratch[other] = 0;
@@ -1630,12 +1686,8 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
    bi_live_set_init(&live, ctx->ssa_alloc);
 
    bi_foreach_block_rev(ctx, block) {
-      uint8_t *live_in = liveness.in + (size_t)block->index * liveness.count;
-
-      bi_foreach_successor(block, succ) {
-         bi_live_set_add(&live, &liveness,
-                         liveness.in + (size_t)succ->index * liveness.count);
-      }
+      bi_foreach_successor(block, succ)
+         bi_live_set_add(&live, &liveness, succ);
 
       bi_foreach_instr_in_block_safe_rev(block, ins) {
          bool all_null = true;
@@ -1651,8 +1703,13 @@ bi_lower_vector(bi_context *ctx, unsigned first_reg)
             bi_liveness_ins_update_ra(&live, ins);
       }
 
-      for (unsigned p = 0; p < liveness.count; ++p)
-         live_in[p] = live.mask[liveness.nodes[p]];
+      /* Without the removed instructions no more is live than before */
+      assert(live.count <= liveness.count[block->index]);
+      liveness.count[block->index] = live.count;
+      for (unsigned i = 0; i < live.count; ++i) {
+         liveness.live[liveness.first[block->index] + i] =
+            (struct bi_ra_live){live.nodes[i], live.mask[live.nodes[i]]};
+      }
 
       bi_live_set_clear(&live);
    }
@@ -2373,7 +2430,10 @@ bi_register_allocate(bi_context *ctx)
 
          /* g2_try_slack() goes up to 30; a register cap can be as low as 16. */
          const unsigned k = regs_to_use - MIN2(ctx->g2_ssa_slack, regs_to_use / 2);
-         bi_spill_ssa(ctx, k);
+         if (!bi_spill_ssa(ctx, k)) {
+            ctx->g2_lcra_gave_up = true;
+            return;
+         }
          if (bi_g2_spill_paths(ctx) && (pan_g2_spill() & BITFIELD_BIT(14)))
             bi_sink_spills(ctx, k);
          spill_count += bi_lower_spill(ctx, spill_count);
@@ -2410,6 +2470,8 @@ bi_register_allocate(bi_context *ctx)
       ctx->g2_lcra_gave_up = true;
       return;
    }
+
+   bi_drop_liveness_ssa(ctx);
 
    struct lcra_graph graph = {0};
    lcra_graph_init(ctx, &graph);

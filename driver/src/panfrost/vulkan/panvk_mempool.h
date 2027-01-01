@@ -17,6 +17,12 @@
 struct panvk_bo_pool {
    struct list_head free_bos;
 
+   /* PANVK_G2_MEM_SAVE bit 4: length of free_bos, the shortest it got since the last look at it, and
+    * when that was. */
+   unsigned nr_free, low;
+   unsigned returns;
+   int64_t looked_ns;
+
    /* With PANVK_G2_RECORD_THREAD one command buffer of a command pool is reset
     * while another one is still recorded on the driver's thread. */
    simple_mtx_t lock;
@@ -26,6 +32,8 @@ static inline void
 panvk_bo_pool_init(struct panvk_bo_pool *bo_pool)
 {
    list_inithead(&bo_pool->free_bos);
+   bo_pool->nr_free = bo_pool->low = bo_pool->returns = 0;
+   bo_pool->looked_ns = 0;
    simple_mtx_init(&bo_pool->lock, mtx_plain);
 }
 
@@ -121,6 +129,16 @@ panvk_pool_num_bos(struct panvk_pool *pool)
 void panvk_pool_get_bo_handles(struct panvk_pool *pool, uint32_t *handles);
 
 void panvk_pool_flush_maps(struct panvk_pool *pool);
+
+/* A BO of which only the first size bytes were written, by its address. */
+struct panvk_pool_end {
+   const void *host;
+   size_t size;
+};
+
+/* The same for a pool whose users take whole BOs and know how much of some of them they wrote. */
+void panvk_pool_flush_maps_ends(struct panvk_pool *pool, const struct panvk_pool_end *ends,
+                                unsigned count);
 void panvk_pool_invalidate_maps(struct panvk_pool *pool);
 
 enum panvk_priv_mem_flags {

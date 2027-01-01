@@ -551,6 +551,18 @@ panvk_init_pool_memory(struct panvk_device *device,
 }
 
 VkResult
+panvk_per_arch(CreateSamplerYcbcrConversion)(
+   VkDevice _device, const VkSamplerYcbcrConversionCreateInfo *pCreateInfo,
+   const VkAllocationCallbacks *pAllocator, VkSamplerYcbcrConversion *pYcbcrConversion)
+{
+   VK_FROM_HANDLE(panvk_device, device, _device);
+
+   p_atomic_set(&device->ycbcr_seen, 1);
+   return vk_common_CreateSamplerYcbcrConversion(_device, pCreateInfo, pAllocator,
+                                                 pYcbcrConversion);
+}
+
+VkResult
 panvk_per_arch(CreateDescriptorPool)(
    VkDevice _device, const VkDescriptorPoolCreateInfo *pCreateInfo,
    const VkAllocationCallbacks *pAllocator, VkDescriptorPool *pDescriptorPool)
@@ -570,18 +582,35 @@ panvk_per_arch(CreateDescriptorPool)(
                               VK_OBJECT_TYPE_DESCRIPTOR_POOL))
       return panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* PANVK_G2_MEM_SAVE bit 5: a combined image sampler takes more than a texture and a sampler only
+    * with a YCbCr conversion. The application is told to ask for more then
+    * (combinedImageSamplerDescriptorCount); one that does not still gets the room once there is a
+    * conversion. The size of inline uniform blocks is in bytes. A pool that frees single sets keeps
+    * the room, it hides fragmentation. */
+   const bool exact = linear && (panvk_g2_mem_save() & 32);
+   const bool ycbcr = !exact || p_atomic_read(&device->ycbcr_seen);
+   const VkDescriptorPoolInlineUniformBlockCreateInfo *iub_info = vk_find_struct_const(
+      pCreateInfo->pNext, DESCRIPTOR_POOL_INLINE_UNIFORM_BLOCK_CREATE_INFO);
+
    uint32_t desc_count = 0;
    for (unsigned i = 0; i < pCreateInfo->poolSizeCount; ++i) {
-      if (!vk_descriptor_type_is_dynamic(pCreateInfo->pPoolSizes[i].type)) {
+      if (exact && iub_info &&
+          pCreateInfo->pPoolSizes[i].type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         /* panvk_get_iub_desc_count() of every block, each rounded up */
+         desc_count += pCreateInfo->pPoolSizes[i].descriptorCount / PANVK_DESCRIPTOR_SIZE;
+      } else if (!vk_descriptor_type_is_dynamic(pCreateInfo->pPoolSizes[i].type)) {
          const struct panvk_descriptor_set_binding_layout layout = {
             .type = pCreateInfo->pPoolSizes[i].type,
-            .textures_per_desc = PANVK_MAX_PLANES,
-            .samplers_per_desc = PANVK_MAX_DESCS_PER_SAMPLER,
+            .textures_per_desc = ycbcr ? PANVK_MAX_PLANES : 1,
+            .samplers_per_desc = ycbcr ? PANVK_MAX_DESCS_PER_SAMPLER : 1,
          };
          desc_count += panvk_get_desc_stride(&layout) *
                        pCreateInfo->pPoolSizes[i].descriptorCount;
       }
    }
+
+   if (exact && iub_info)
+      desc_count += 2 * iub_info->maxInlineUniformBlockBindings;
 
    /* initialize to all ones to indicate all sets are free */
    if (!linear)

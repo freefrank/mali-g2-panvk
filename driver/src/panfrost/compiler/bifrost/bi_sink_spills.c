@@ -39,6 +39,7 @@ struct sink_ctx {
    bi_block **blocks;
    BITSET_WORD **loops;
    unsigned *pressure; /* highest in the block */
+   unsigned *live_in;  /* count_live() of ssa_live_in, UINT_MAX where that has changed */
    unsigned *uses;     /* of each register value */
    bi_instr **defs;
 
@@ -121,6 +122,14 @@ block_pressure(struct sink_ctx *c, bi_block *block, const BITSET_WORD *is_mem, b
    return max;
 }
 
+static unsigned
+count_live_in(struct sink_ctx *c, bi_block *block, const BITSET_WORD *is_mem)
+{
+   if (c->live_in[block->index] == UINT_MAX)
+      c->live_in[block->index] = count_live(c, block->ssa_live_in, is_mem);
+   return c->live_in[block->index];
+}
+
 /* Is the register available at the start of the block? Collects the blocks whose live-out sets
  * grow in out and those whose live-in sets grow in in. */
 static bool
@@ -130,10 +139,10 @@ can_extend(struct sink_ctx *c, bi_block *to, const BITSET_WORD *is_mem, BITSET_W
    const unsigned r = c->reg.value;
 
    if (c->reload)
-      return count_live(c, to->ssa_live_in, is_mem) + c->size <= c->limit;
+      return count_live_in(c, to, is_mem) + c->size <= c->limit;
    if (BITSET_TEST(to->ssa_live_in, r))
       return true;
-   if (count_live(c, to->ssa_live_in, is_mem) + c->size > c->limit)
+   if (count_live_in(c, to, is_mem) + c->size > c->limit)
       return false;
 
    bi_block **stack = ralloc_array(c->mem, bi_block *, c->nr_blocks + 1);
@@ -287,6 +296,8 @@ bi_sink_spills(bi_context *ctx, unsigned limit)
    c.sizes = rzalloc_array(mem, uint32_t, nr_ssa);
    bi_record_sizes(ctx, c.sizes);
    c.pressure = rzalloc_array(mem, unsigned, ctx->num_blocks);
+   c.live_in = ralloc_array(mem, unsigned, ctx->num_blocks);
+   memset(c.live_in, 0xff, ctx->num_blocks * sizeof(unsigned));
    c.uses = rzalloc_array(mem, unsigned, nr_ssa);
    c.defs = rzalloc_array(mem, bi_instr *, nr_ssa);
 
@@ -422,8 +433,10 @@ bi_sink_spills(bi_context *ctx, unsigned limit)
             bi_remove_instruction(def);
       } else {
          bi_foreach_block(ctx, block) {
-            if (BITSET_TEST(in, block->index))
+            if (BITSET_TEST(in, block->index)) {
                BITSET_SET(block->ssa_live_in, c.reg.value);
+               c.live_in[block->index] = UINT_MAX;
+            }
             if (BITSET_TEST(ext, block->index))
                BITSET_SET(block->ssa_live_out, c.reg.value);
          }

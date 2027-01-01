@@ -255,6 +255,9 @@ void pan_kmod_kbase_csf_idle_flush(int flush);
  * submission is handed over, so the GPU is not idle in between and does not power down. */
 void pan_kmod_kbase_csf_keep_awake_queue(bool want);
 void pan_kmod_kbase_csf_keep_awake(uint32_t us);
+/* Time threads have slept until work of this process was done, in ns. Counted once a group with a
+ * keep-awake queue was asked for. */
+uint64_t pan_kmod_kbase_own_wait_ns(void);
 
 /* Writes the calls into the rings in order, then a completion signal on every queue that has a
  * call or is in signal_queue_mask, and kicks them. done runs on the kmod's event thread once all

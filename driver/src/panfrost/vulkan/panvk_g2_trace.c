@@ -55,6 +55,15 @@ panvk_g2_live_init(void)
    close(fd);
 }
 
+DEBUG_GET_ONCE_NUM_OPTION(g2_rec_opt, "PANVK_G2_REC_OPT",
+                          PANVK_G2_REC_OPT_CS_FLUSH | PANVK_G2_REC_OPT_VIEW_MEMO)
+
+unsigned
+panvk_g2_rec_opt(void)
+{
+   return panvk_g2_live(PANVK_G2_LIVE_REC_OPT, debug_get_option_g2_rec_opt());
+}
+
 DEBUG_GET_ONCE_NUM_OPTION(g2_fsreq, "PANVK_G2_FSREQ", 0)
 
 unsigned panvk_g2_ubo_buffers[2];

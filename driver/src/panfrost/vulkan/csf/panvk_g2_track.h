@@ -18,6 +18,7 @@
 #include "panvk_cmd_desc_state.h"
 #include "panvk_descriptor_set.h"
 #include "panvk_g2_trace.h"
+#include "panvk_g2_view_memo.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
 #include "panvk_shader.h"
@@ -325,6 +326,36 @@ g2_track_shader_hits(struct panvk_device *dev, struct g2_ranges *w, const struct
    return 0;
 }
 
+/* The memory panvk_device::g2_views has for key, into a place of the command buffer's own cache.
+ * False: none. */
+static inline ATTRIBUTE_NOINLINE bool
+g2_view_lookup(struct panvk_device *dev, struct panvk_g2_view_memo *memo, uint64_t key,
+               __typeof__(((struct panvk_g2_view_cache *)0)->e[0]) *e)
+{
+   uint64_t lo, hi;
+
+   if (memo && panvk_g2_view_memo_get(memo, key, &lo, &hi)) {
+      e->key = key;
+      e->lo = lo;
+      e->hi = hi;
+      return true;
+   }
+
+   simple_mtx_lock(&dev->g2_views.lock);
+   const struct panvk_image_view *view = _mesa_hash_table_u64_search(dev->g2_views.ht, key);
+   if (view) {
+      const bool plain = view->has_g2_plain &&
+                         (key == view->g2_mem.key[1] || key == view->g2_mem.sto_key);
+      e->key = key;
+      e->lo = plain ? view->g2_plain.lo : view->g2_mem.lo;
+      e->hi = plain ? view->g2_plain.hi : view->g2_mem.hi;
+      if (memo)
+         panvk_g2_view_memo_set(memo, key, e->lo, e->hi);
+   }
+   simple_mtx_unlock(&dev->g2_views.lock);
+   return view != NULL;
+}
+
 /* The memory of the image behind a texture or storage image descriptor. False: not known. An
  * empty range (PANVK_G2_VT_TRACK bit 15) means nothing is bound: a partially bound array starts
  * out as null descriptors, and whoever loads from or stores to one touches no memory. Call
@@ -352,20 +383,8 @@ g2_track_desc_view(struct panvk_device *dev, struct panvk_g2_view_cache *vc,
 
    const uint64_t key = desc.surfaces;
    __typeof__(vc->e[0]) *e = &vc->e[((key >> 6) ^ (key >> 12)) % ARRAY_SIZE(vc->e)];
-   if (e->key != key) {
-      simple_mtx_lock(&dev->g2_views.lock);
-      const struct panvk_image_view *view = _mesa_hash_table_u64_search(dev->g2_views.ht, key);
-      if (view) {
-         const bool plain = view->has_g2_plain &&
-                            (key == view->g2_mem.key[1] || key == view->g2_mem.sto_key);
-         e->key = key;
-         e->lo = plain ? view->g2_plain.lo : view->g2_mem.lo;
-         e->hi = plain ? view->g2_plain.hi : view->g2_mem.hi;
-      }
-      simple_mtx_unlock(&dev->g2_views.lock);
-      if (!view)
-         return false;
-   }
+   if (e->key != key && !g2_view_lookup(dev, vc->memo, key, e))
+      return false;
    *lo = e->lo;
    *hi = e->hi;
    return true;

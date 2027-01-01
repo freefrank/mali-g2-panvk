@@ -56,11 +56,14 @@ void panvk_g2_ledger_report(const char *when);
 /* At a submission: a report when one is due. */
 void panvk_g2_ledger_tick(void);
 
-/* PANVK_G2_MEM_SAVE (debug.mesa.panvk.g2.mem.save), default 1, kbase only. Bit 0, v15 with the core mask
+/* PANVK_G2_MEM_SAVE (debug.mesa.panvk.g2.mem.save), default 57. Bits 0 to 2 are for kbase only. Bit 0, v15 with the core mask
  * of XRing O3, bit 2, v15 with any mask: thread stacks and
  * workgroup memory for as many cores as there are, not for every core ID up to the highest
  * (local_storage_cores). Bit 1: the heap for geometry shaders and tessellation gets memory as the GPU uses it, not
- * 128 MiB at the first such draw. */
+ * 128 MiB at the first such draw. Bit 3: one block of thread stacks, as large as the largest stack so far
+ * needs, and not one for every stack size; smaller stacks use its stride. Bit 4: command pools give back
+ * blocks they had no use for over some seconds. Live slot 19 changes these two. Bit 5:
+ * descriptor pools are as large as their sets can need without YCbCr conversions. */
 unsigned panvk_g2_mem_save(void);
 
 /* G2 diagnostics: with debug.mesa.panvk.g2.log.alloc=1 (or PANVK_G2_LOG_ALLOC=1),

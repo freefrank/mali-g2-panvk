@@ -98,16 +98,35 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
    if (cmdbuf->state.tls.info.tls.size) {
       unsigned thread_tls_alloc =
          pan_query_thread_tls_alloc(&phys_dev->kmod.dev->props);
-      unsigned size = pan_get_total_stack_size(cmdbuf->state.tls.info.tls.size,
-                                               thread_tls_alloc, cores);
       unsigned shift = pan_get_stack_shift(cmdbuf->state.tls.info.tls.size);
+      const bool one_stride =
+         panvk_g2_live(PANVK_G2_LIVE_MEM_SAVE, panvk_g2_mem_save()) & 8;
+      struct panvk_priv_bo *old = cmdbuf->tls_bo;
       uint64_t gpu = 0;
+
+      cmdbuf->tls_bo = NULL;
 
       /* One block per stack shift for the whole device (panvk_device::wls).
        * Per command buffer, a game recording many command buffers that spill
-       * kept 54 MiB in each. */
+       * kept 54 MiB in each. Work with different shifts runs at the same time, so
+       * a block is only ever used with its own. With one_stride the largest
+       * there is serves all smaller stacks as well, by its shift, and the device
+       * lets go of the others: they stay until the last command buffer finished
+       * with them is reset. */
       if (shift < ARRAY_SIZE(dev->wls.tls)) {
+         struct panvk_priv_bo *drop[ARRAY_SIZE(dev->wls.tls)];
+         unsigned nr_drop = 0;
+
          simple_mtx_lock(&dev->wls.lock);
+         for (unsigned i = ARRAY_SIZE(dev->wls.tls) - 1; one_stride && i > shift; i--) {
+            if (dev->wls.tls[i]) {
+               shift = i;
+               cmdbuf->state.tls.info.tls.size = 16u << shift;
+               break;
+            }
+         }
+         const unsigned size = pan_get_total_stack_size(
+            cmdbuf->state.tls.info.tls.size, thread_tls_alloc, cores);
          if (!dev->wls.tls[shift]) {
             struct panvk_priv_bo *bo;
             if (panvk_priv_bo_create_for(
@@ -116,13 +135,26 @@ emit_tls(struct panvk_cmd_buffer *cmdbuf)
                    VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &bo) == VK_SUCCESS)
                dev->wls.tls[shift] = bo;
          }
-         if (dev->wls.tls[shift])
-            gpu = dev->wls.tls[shift]->addr.dev;
+         if (dev->wls.tls[shift]) {
+            cmdbuf->tls_bo = panvk_priv_bo_ref(dev->wls.tls[shift]);
+            gpu = cmdbuf->tls_bo->addr.dev;
+            for (unsigned i = 0; one_stride && i < shift; i++) {
+               if (dev->wls.tls[i])
+                  drop[nr_drop++] = dev->wls.tls[i];
+               dev->wls.tls[i] = NULL;
+            }
+         }
          simple_mtx_unlock(&dev->wls.lock);
+         while (nr_drop)
+            panvk_priv_bo_unref(drop[--nr_drop]);
       }
+      panvk_priv_bo_unref(old);
 
-      if (!gpu)
+      if (!gpu) {
+         const unsigned size = pan_get_total_stack_size(
+            cmdbuf->state.tls.info.tls.size, thread_tls_alloc, cores);
          gpu = panvk_cmd_alloc_dev_mem(cmdbuf, tls, size, 4096).gpu;
+      }
       cmdbuf->state.tls.info.tls.ptr = gpu;
    }
 
@@ -478,7 +510,21 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
       }
    }
 
-   panvk_pool_flush_maps(&cmdbuf->cs_pool);
+   if (panvk_g2_rec_opt() & PANVK_G2_REC_OPT_CS_FLUSH) {
+      /* A chunk is a whole BO (alloc_cs_buffer()), and a subqueue rarely fills its last one. */
+      struct panvk_pool_end ends[PANVK_SUBQUEUE_COUNT];
+      unsigned count = 0;
+
+      for (uint32_t i = 0; i < ARRAY_SIZE(cmdbuf->state.cs); i++) {
+         const struct cs_builder *b = &cmdbuf->state.cs[i].builder;
+
+         if (b->end_chunk)
+            ends[count++] = (struct panvk_pool_end){b->end_chunk, b->end_pos * sizeof(uint64_t)};
+      }
+      panvk_pool_flush_maps_ends(&cmdbuf->cs_pool, ends, count);
+   } else {
+      panvk_pool_flush_maps(&cmdbuf->cs_pool);
+   }
    panvk_pool_flush_maps(&cmdbuf->desc_pool);
 
    return vk_command_buffer_end(&cmdbuf->vk);
@@ -3953,6 +3999,8 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    panvk_pool_reset(&cmdbuf->cs_pool);
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
+   panvk_priv_bo_unref(cmdbuf->tls_bo);
+   cmdbuf->tls_bo = NULL;
    cmdbuf->wls.count = 0;
    cmdbuf->wls.shared_busy = 0;
    cmdbuf->wls.active_bytes = 0;
@@ -3992,6 +4040,7 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_pool_cleanup(&cmdbuf->cs_pool);
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
+   panvk_priv_bo_unref(cmdbuf->tls_bo);
    simple_mtx_lock(&pool->push_sets_lock);
    list_splicetail(&cmdbuf->push_sets, &pool->push_sets);
    simple_mtx_unlock(&pool->push_sets_lock);
@@ -4132,6 +4181,9 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
       idvs_mode == 0 ? panvk_g2_live(PANVK_G2_LIVE_IDVS_EARLY, 0) == 1
                      : cmdbuf->state.g2_idvs_early && !(idvs_mode & 4);
    cmdbuf->state.g2_small_tile = panvk_per_arch(g2_small_tile)();
+   cmdbuf->g2_view_cache.memo =
+      panvk_g2_rec_opt() & PANVK_G2_REC_OPT_VIEW_MEMO
+         ? to_panvk_device(cmdbuf->vk.base.device)->g2_views.memo : NULL;
    cmdbuf->state.g2_fs_warp_level = panvk_per_arch(g2_fs_warp_level)();
 #endif
 
