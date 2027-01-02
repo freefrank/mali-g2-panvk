@@ -24,7 +24,6 @@
 from mako.template import Template
 from isa import ISA, BitSetDerivedField, BitSetAssertField
 import argparse
-import sys
 import re
 
 # Encoding is driven by the display template that would be used

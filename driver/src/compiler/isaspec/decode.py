@@ -25,7 +25,6 @@ from mako.template import Template
 from isa import ISA
 import argparse
 import os
-import sys
 
 class FieldDecode(object):
     def __init__(self, name, map_expr):
